@@ -363,7 +363,8 @@ def expr_type(target: Any, text: Any, frame: Any = None) -> str:
         "    el.dispatchEvent(new Event('change', { bubbles: true }));\n"
         '    return { found: true, value: el.value };\n'
         '  } catch (e) { '
-        'return { found: true, error: String((e && e.message) || e) }; }\n'
+        'return { ok: false, found: true, '
+        'error: String((e && e.message) || e) }; }\n'
         '})()'
     )
 
@@ -400,6 +401,7 @@ def expr_read_value(target: Any, frame: Any = None) -> str:
     return (
         f'{PAGE_PRELUDE};(() => {{\n'
         f'  const hit = window.__rpa.find({_j(target)}, {_j(frame)});\n'
+        '  if (hit.blocked) return { blocked: true };\n'
         "  if (!hit.el) return { found: false, text: '' };\n"
         '  const el = hit.el;\n'
         "  const own = el.value !== undefined && el.value !== null ? String(el.value) : '';\n"
@@ -459,7 +461,7 @@ def expr_query_all(
         f'    const cap = {cap};\n'
         '    let nodes = [];\n'
         "    if (by === 'xpath') {\n"
-        '      const r = document.evaluate(value, document, null, '
+        '      const r = document.evaluate(cleanXPath(value), document, null, '
         'XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);\n'
         '      for (let i = 0; i < r.snapshotLength && i < cap; i += 1) {\n'
         '        const el = r.snapshotItem(i);\n'

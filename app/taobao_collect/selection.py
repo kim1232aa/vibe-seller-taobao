@@ -236,14 +236,18 @@ def _refusal_details(
     inventory: Sequence[Mapping[str, Any]],
     skipped: Mapping[str, list[str]],
     auto_params: bool,
+    include_download: bool,
+    include_unverified: bool,
+    allow_needs_params: bool,
 ) -> tuple[str, str]:
     platform_runnable = sum(
         1
         for m in inventory
         if m.get('platform') == platform
-        and m.get('verified') is True
+        and (m.get('verified') is True or include_unverified)
         and m.get('unsupported') is not True
-        and (not _needs_params(m) or auto_params)
+        and (include_download or not _has_download(m))
+        and (not _needs_params(m) or allow_needs_params or auto_params)
     )
     by_domain = bool(skipped['domain']) and platform_runnable > 0
     domains_label = ' / '.join(account_domains) if account_domains else '(none)'
@@ -347,6 +351,9 @@ def select_recipes_for_account(
         inventory=items,
         skipped=skipped,
         auto_params=can_auto_params,
+        include_download=include_download,
+        include_unverified=include_unverified,
+        allow_needs_params=allow_needs_params,
     )
     return {
         'ok': False,
