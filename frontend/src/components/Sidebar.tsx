@@ -7,7 +7,7 @@ import { LanguageSwitcher, WsFileItem } from './ui'
 import { SkillItem } from './SkillItem'
 import { StoreFilesSection } from './WorkspaceStoreSections'
 import { api } from '../api'
-import type { Store, AuthUser, AppView, ServerPlatform, UpdateStatus, WsStructured, YuehulianStore, ZiniaoAccount, ZiniaoBrowserProfile } from '../types'
+import type { Store, AuthUser, AppView, ServerPlatform, UpdateStatus, WsStructured, YuehulianStore, ZiniaoAccount, ZiniaoBrowserProfile, WsFile } from '../types'
 import { InstallIdBadge } from './InstallIdBadge'
 import { YuehulianSection, ZiniaoSection } from './StorePickers'
 import { UpdateChip } from './UpdateChip'
@@ -419,6 +419,23 @@ function StoreCreationForm(props: {
 
 
 // ─── Reusable skill item renderer ─────────────────────
+/** Resolve display name for an official knowledge file, or null if unmapped. */
+function getKnowledgeDisplayName(file: WsFile, t: (key: string, opts?: { defaultValue?: string }) => string): string | null {
+  const name = file.name || file.path.split('/').pop() || file.path
+  const key = `workspace.knowledgeFiles.${name}`
+  const res = t(key, { defaultValue: '' })
+  if (res && res !== key) return res
+  if (name === 'zinia-block-page.md') {
+    const alias = t('workspace.knowledgeFiles.ziniao-block-page.md', { defaultValue: '' })
+    if (alias && alias !== 'workspace.knowledgeFiles.ziniao-block-page.md') return alias
+  }
+  if (name === 'zinia-browser.md') {
+    const alias = t('workspace.knowledgeFiles.ziniao-browser.md', { defaultValue: '' })
+    if (alias && alias !== 'workspace.knowledgeFiles.ziniao-browser.md') return alias
+  }
+  return null
+}
+
 // ─── Workspace sidebar tree ──────────────────────────
 function WorkspaceSidebar(props: {
   wsStructured: WsStructured | null; wsSelectedFile: string | null
@@ -598,9 +615,23 @@ function WorkspaceSidebar(props: {
             </p>
           </div>
         )}
-        {p.wsStructured?.project_knowledge.map(f => (
-          <WsFileItem key={f.path} file={f} selected={p.wsSelectedFile === f.path} onSelect={p.openWsFile} onDelete={p.deleteWsFile} displayPrefix="knowledge/project/" />
-        ))}
+        {p.wsStructured?.project_knowledge.map(f => {
+          const mappedName = getKnowledgeDisplayName(f, t)
+          const displayName = mappedName ?? (
+            f.path.startsWith('knowledge/project/')
+              ? f.path.slice('knowledge/project/'.length)
+              : f.name
+          )
+          return (
+            <WsFileItem
+              key={f.path}
+              file={{ ...f, name: displayName }}
+              selected={p.wsSelectedFile === f.path}
+              onSelect={p.openWsFile}
+              onDelete={p.deleteWsFile}
+            />
+          )
+        })}
         {p.wsStructured && p.wsStructured.project_knowledge.length === 0 && (
           <div className="px-4 py-2 text-xs text-gray-400 italic">{t('workspace.noProjectKnowledge')}</div>
         )}
