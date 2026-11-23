@@ -72,6 +72,7 @@ ALLOWED_TRANSITIONS: dict[
 ] = {
     WorkbenchItemStatus.UNSCANNED: frozenset({
         WorkbenchItemStatus.MISSING_3_4,
+        WorkbenchItemStatus.GENERATING,
         WorkbenchItemStatus.DONE,
     }),
     WorkbenchItemStatus.MISSING_3_4: frozenset({
@@ -209,29 +210,36 @@ def require_transition(
                 'Cannot enter pending_writeback without human approval'
             )
 
-    if target == WorkbenchItemStatus.WRITING:
+    if target in (
+        WorkbenchItemStatus.WRITING,
+        WorkbenchItemStatus.PENDING_PUBLISH,
+        WorkbenchItemStatus.READBACK_CHECKING,
+    ):
         if snapshot.human_decision != HumanDecision.APPROVE:
             raise StateTransitionError(
-                'Cannot start writeback before human approval is recorded'
+                'Cannot start writeback or readback before human approval '
+                'is recorded'
             )
+    if target == WorkbenchItemStatus.WRITING:
         if current == WorkbenchItemStatus.READBACK_FAILED:
             raise StateTransitionError(
                 'Readback failure forbids re-entering writeback directly'
             )
 
     if target == WorkbenchItemStatus.DONE:
-        if (
-            current
-            in (
-                WorkbenchItemStatus.PENDING_PUBLISH,
-                WorkbenchItemStatus.READBACK_CHECKING,
-                WorkbenchItemStatus.READBACK_FAILED,
-            )
-            and snapshot.readback_outcome != ReadbackOutcome.MATCHED
+        if current not in (
+            WorkbenchItemStatus.UNSCANNED,
+            WorkbenchItemStatus.MISSING_3_4,
+            WorkbenchItemStatus.DONE,
         ):
-            raise StateTransitionError(
-                'Readback that does not match can never become done'
-            )
+            if snapshot.human_decision != HumanDecision.APPROVE:
+                raise StateTransitionError(
+                    'Cannot mark done before human approval is recorded'
+                )
+            if snapshot.readback_outcome != ReadbackOutcome.MATCHED:
+                raise StateTransitionError(
+                    'Readback that does not match can never become done'
+                )
 
     if (
         current == WorkbenchItemStatus.AI_REJECTED

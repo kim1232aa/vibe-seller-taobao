@@ -76,6 +76,12 @@ class WritebackOut(BaseModel):
     before_snapshot: dict[str, Any]
     after_snapshot: dict[str, Any]
     status: str
+    gate_resolution: str | None = None
+    gate_code: str | None = None
+    download_url: str
+    manual_upload_url: str
+    expected_url: str | None = None
+    expected_image_id: str | None = None
     auto_reupload_allowed: bool
     error: str | None
     created_at: str

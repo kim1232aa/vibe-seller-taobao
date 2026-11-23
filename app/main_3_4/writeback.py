@@ -209,6 +209,8 @@ class WritebackOutcome:
     auto_reupload_allowed: bool = True
     before_snapshot: QianniuItemSnapshot | None = None
     after_snapshot: QianniuItemSnapshot | None = None
+    expected_url: str | None = None
+    expected_image_id: str | None = None
     gate: WritebackGate | None = None
     error: str | None = None
     state: ItemStateSnapshot | None = field(default=None, repr=False)
@@ -269,6 +271,16 @@ def verify_readback_snapshot(
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
 ) -> tuple[ReadbackStatus, str | None]:
     """Verify ``td[3] img.image-item`` src/count after a full page reload."""
+    if (
+        before_snapshot is None
+        and not (expected_url and expected_url.strip())
+        and not (expected_image_id and expected_image_id.strip())
+    ):
+        return (
+            ReadbackStatus.MISMATCH,
+            'Readback requires a baseline before_snapshot or expected '
+            'uploaded image identity',
+        )
     if require_reload and not snapshot.reloaded:
         return (
             ReadbackStatus.MISMATCH,
@@ -564,6 +576,8 @@ async def execute_writeback(
                 readback_status=ReadbackStatus.NOT_RUN,
                 auto_reupload_allowed=False,
                 before_snapshot=before,
+                expected_url=outcome.uploaded_url,
+                expected_image_id=outcome.uploaded_image_id,
                 gate=_human_gate(
                     WritebackGateCode.PUBLISH_CONFIRMATION_REQUIRED,
                     detail,
@@ -573,9 +587,13 @@ async def execute_writeback(
                 error=detail,
                 state=pending_pub,
             )
+    elif write_error is None:
+        write_error = 'Writeback transport returned no execution result'
 
     readback_state = enter_readback(writing_state)
     after: QianniuItemSnapshot | None = None
+    expected_url = write_result.uploaded_url if write_result else None
+    expected_image_id = write_result.uploaded_image_id if write_result else None
     try:
         after = await _read_after_reload(
             contract.transport, request.store_id, request.item_id
@@ -591,6 +609,8 @@ async def execute_writeback(
             auto_reupload_allowed=False,
             before_snapshot=before,
             after_snapshot=None,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
             gate=_human_gate(
                 WritebackGateCode.READBACK_MISMATCH_LOCKED,
                 err,
@@ -606,10 +626,8 @@ async def execute_writeback(
         expected_item_id=request.item_id,
         expected_store_name=request.store_name,
         before_snapshot=before,
-        expected_url=write_result.uploaded_url if write_result else None,
-        expected_image_id=(
-            write_result.uploaded_image_id if write_result else None
-        ),
+        expected_url=expected_url,
+        expected_image_id=expected_image_id,
         require_reload=True,
         tolerance=contract.aspect_tolerance,
     )
@@ -623,6 +641,8 @@ async def execute_writeback(
             auto_reupload_allowed=False,
             before_snapshot=before,
             after_snapshot=after,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
             state=done_state,
         )
 
@@ -636,6 +656,8 @@ async def execute_writeback(
         auto_reupload_allowed=False,
         before_snapshot=before,
         after_snapshot=after,
+        expected_url=expected_url,
+        expected_image_id=expected_image_id,
         gate=_human_gate(
             WritebackGateCode.READBACK_MISMATCH_LOCKED,
             mismatch_detail,
@@ -651,6 +673,7 @@ async def execute_readback(
     request: WritebackRequest,
     contract: WritebackContract | None = None,
     *,
+    before_snapshot: QianniuItemSnapshot | None = None,
     expected_url: str | None = None,
     expected_image_id: str | None = None,
 ) -> WritebackOutcome:
@@ -675,6 +698,8 @@ async def execute_readback(
         wb_status = (
             WritebackStatus.READBACK_FAILED
             if request.state.status == WorkbenchItemStatus.READBACK_FAILED
+            else WritebackStatus.PENDING_PUBLISH
+            if request.state.status == WorkbenchItemStatus.PENDING_PUBLISH
             else WritebackStatus.PENDING_WRITEBACK
         )
         return WritebackOutcome(
@@ -683,6 +708,9 @@ async def execute_readback(
             writeback_status=wb_status,
             readback_status=ReadbackStatus.NOT_RUN,
             auto_reupload_allowed=False,
+            before_snapshot=before_snapshot,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
             gate=gate_outcome.gate,
             error=gate_outcome.error,
             state=request.state,
@@ -702,6 +730,7 @@ async def execute_readback(
         after,
         expected_item_id=request.item_id,
         expected_store_name=request.store_name,
+        before_snapshot=before_snapshot,
         expected_url=expected_url,
         expected_image_id=expected_image_id,
         require_reload=True,
@@ -715,7 +744,10 @@ async def execute_readback(
             writeback_status=WritebackStatus.DONE,
             readback_status=ReadbackStatus.MATCHED,
             auto_reupload_allowed=False,
+            before_snapshot=before_snapshot,
             after_snapshot=after,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
             state=done_state,
         )
 
@@ -726,7 +758,10 @@ async def execute_readback(
         writeback_status=WritebackStatus.READBACK_FAILED,
         readback_status=ReadbackStatus.MISMATCH,
         auto_reupload_allowed=False,
+        before_snapshot=before_snapshot,
         after_snapshot=after,
+        expected_url=expected_url,
+        expected_image_id=expected_image_id,
         gate=_human_gate(
             WritebackGateCode.READBACK_MISMATCH_LOCKED,
             rb_error or 'Readback mismatch',

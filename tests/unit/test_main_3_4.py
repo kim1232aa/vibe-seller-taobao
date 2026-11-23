@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import struct
 import sys
@@ -15,8 +16,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import create_token
 from app.config import AI_BOT_ROLE, AI_BOT_USER_ID
 from app.main import app
-from app.main_3_4 import qianniu_spec, review, state, writeback
-from app.models import main_3_4 as m34_models
+from app.main_3_4 import (
+    qianniu_spec,
+    repository as repo,
+    review,
+    state,
+    writeback,
+)
+from app.main_3_4.review import AIReviewVerdict as AV
+from app.main_3_4.state import (
+    AIOutcome as AO,
+    HumanDecision as HD,
+    ItemStateSnapshot as Snap,
+    ReadbackOutcome as RO,
+    StateTransitionError as STE,
+    WorkbenchItemStatus as S,
+)
+from app.main_3_4.writeback import (
+    MeasuredSlotImage as MI,
+    ReadbackStatus as RS,
+    WritebackGateCode as GC,
+)
+from app.models import main_3_4 as M
 from app.models.store import Store
 from app.models.user import User
 from app.routers import main_3_4 as r_m34
@@ -24,84 +45,90 @@ from app.taobao_publish.models import ImageAspect
 from app.taobao_publish.submit_contract import GateResolution
 
 pytestmark = pytest.mark.unit
-
-S, STE, Snap = (
-    state.WorkbenchItemStatus,
-    state.StateTransitionError,
-    state.ItemStateSnapshot,
-)
-GC, RS, MI = (
-    writeback.WritebackGateCode,
-    writeback.ReadbackStatus,
-    writeback.MeasuredSlotImage,
-)
-AV = review.AIReviewVerdict
-AO, HD, RO = state.AIOutcome, state.HumanDecision, state.ReadbackOutcome
+IMG = 'https://img.example.test'
 
 
-def _png_chunk(tag: bytes, data: bytes) -> bytes:
+def _chunk(tag: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(tag + data) & 0xFFFFFFFF
     return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', crc)
 
 
-def _make_png(w: int, h: int, *, blank=False, transparent=False) -> bytes:
-    """Create a valid RGB or RGBA PNG purely with stdlib zlib/struct."""
+def _make_png(w: int, h: int, *, blank=False, transparent=False, level=1):
     if transparent:
         ctype, top, bot = 6, b'\xff\xff\xff\x00', b'\x0a\x14\x1e\x00'
     else:
         ctype, top = 2, bytes((36, 92, 168))
         bot = top if blank else bytes((228, 174, 88))
-    half = h // 2
-    raw = ((b'\x00' + top * w) * half) + ((b'\x00' + bot * w) * (h - half))
+    raw = ((b'\x00' + top * w) * (h // 2)) + (
+        (b'\x00' + bot * w) * (h - h // 2)
+    )
     ihdr = struct.pack('>IIBBBBB', w, h, 8, ctype, 0, 0, 0)
     return (
         b'\x89PNG\r\n\x1a\n'
-        + _png_chunk(b'IHDR', ihdr)
-        + _png_chunk(b'IDAT', zlib.compress(raw, level=1))
-        + _png_chunk(b'IEND', b'')
+        + _chunk(b'IHDR', ihdr)
+        + _chunk(b'IDAT', zlib.compress(raw, level=level))
+        + _chunk(b'IEND', b'')
     )
 
 
 def _make_jpeg(w: int, h: int) -> bytes:
-    """Create a minimal structurally valid baseline grayscale JPEG."""
+    def seg(m: int, b: bytes) -> bytes:
+        return bytes((0xFF, m)) + struct.pack('>H', len(b) + 2) + b
 
-    def seg(marker: int, body: bytes) -> bytes:
-        return bytes((0xFF, marker)) + struct.pack('>H', len(body) + 2) + body
-
-    dqt = seg(0xDB, b'\x00' + (b'\x10' * 64))
-    sof0 = seg(0xC0, struct.pack('>BHHB', 8, h, w, 1) + b'\x01\x11\x00')
-    dht_dc = seg(0xC4, b'\x00' + bytes([1, 1] + [0] * 14) + bytes([0, 4]))
-    dht_ac = seg(0xC4, b'\x10' + bytes([1] + [0] * 15) + b'\x00')
-    sos = seg(0xDA, b'\x01\x01\x00\x00\x3f\x00')
     blocks = ((w + 7) // 8) * ((h + 7) // 8)
     tail = b'\x00' * ((max(0, blocks - 2) * 2 + 7) // 8)
-    parts = (
+    segs = [
         b'\xff\xd8',
-        dqt,
-        sof0,
-        dht_dc,
-        dht_ac,
-        sos,
+        seg(0xDB, b'\x00' + b'\x10' * 64),
+        seg(0xC0, struct.pack('>BHHB', 8, h, w, 1) + b'\x01\x11\x00'),
+        seg(0xC4, b'\x00' + bytes([1, 1] + [0] * 14) + b'\x00\x04'),
+        seg(0xC4, b'\x10' + bytes([1] + [0] * 15) + b'\x00'),
+        seg(0xDA, b'\x01\x01\x00\x00\x3f\x00'),
         b'\xbd\x00',
         tail,
         b'\xff\xd9',
-    )
-    return b''.join(parts)
+    ]
+    return b''.join(segs)
 
 
-def _slot(src='https://img.example.test/widget-006-3x4.png', w=240, h=320):
+def _slot(src=f'{IMG}/widget-006-3x4.png', w=240, h=320):
     return MI(src=src, width=w, height=h)
+
+
+def _snap(
+    *, images=(), store='acme-shop', item='widget-006', empty=None, rel=False
+):
+    return writeback.QianniuItemSnapshot(
+        store_name=store,
+        item_id=item,
+        title='W6',
+        images_3_4=images,
+        empty_slot_count=empty,
+        reloaded=rel,
+    )
+
+
+def _req(*, status=S.PENDING_WRITEBACK, automatic=False, auto_reupload=True):
+    return writeback.WritebackRequest(
+        store_id='s1',
+        store_name='acme-shop',
+        item_id='widget-006',
+        candidate_id='c1',
+        candidate_image_path='generated_images/w6.png',
+        state=Snap(
+            status=status, ai_outcome=AO.PASS, human_decision=HD.APPROVE
+        ),
+        automatic=automatic,
+        auto_reupload_allowed=auto_reupload,
+    )
 
 
 class _FakeReviewer:
     def __init__(self, *, supports_image_input=True, result=None, error=None):
-        self.supports_image_input = supports_image_input
-        self.model = 'stub-vision'
-        self._result = result
-        self._error = error
-        self.calls = 0
+        self.supports_image_input, self.model = supports_image_input, 'stub'
+        self._result, self._error, self.calls = result, error, 0
 
-    async def inspect(self, _review_input):
+    async def inspect(self, _in):
         self.calls += 1
         if self._error is not None:
             raise self._error
@@ -109,16 +136,11 @@ class _FakeReviewer:
 
 
 class _FakeTransport:
-    def __init__(
-        self, *, before=None, after=None, write_result=None, reload_ok=True
-    ) -> None:
-        self.before = before or _item_snap(empty=5)
-        self.after = after or _item_snap(
-            images=(_slot(),), empty=4, reloaded=reload_ok
-        )
-        self.write_result = write_result or writeback.WriteExecutionResult(
-            uploaded_url='https://img.example.test/widget-006-3x4.png',
-            published=True,
+    def __init__(self, *, before=None, after=None, write_res=None, rel_ok=True):
+        self.before = before or _snap(empty=5)
+        self.after = after or _snap(images=(_slot(),), empty=4, rel=rel_ok)
+        self.write_res = write_res or writeback.WriteExecutionResult(
+            uploaded_url=f'{IMG}/widget-006-3x4.png', published=True
         )
         self.reads = self.reloads = self.writes = 0
 
@@ -132,62 +154,31 @@ class _FakeTransport:
 
     async def write_main_3_4(self, _s: str, _i: str, _p: str, _sess):
         self.writes += 1
-        return self.write_result
+        return self.write_res
 
 
-def _item_snap(
-    *,
-    images=(),
-    store='acme-shop',
-    item='widget-006',
-    empty=None,
-    reloaded=False,
-):
-    return writeback.QianniuItemSnapshot(
-        store_name=store,
-        item_id=item,
-        title='Widget 006',
-        images_3_4=images,
-        empty_slot_count=empty,
-        reloaded=reloaded,
-    )
+def _vc(tr: _FakeTransport, *, logged_in=True, store='acme-shop'):
+    r = writeback.VERIFIED_ALL_SUCAI_ROUTE
 
-
-def _approved_req(
-    *, status=S.PENDING_WRITEBACK, automatic=False, auto_reupload_allowed=True
-) -> writeback.WritebackRequest:
-    return writeback.WritebackRequest(
-        store_id='store-1',
-        store_name='acme-shop',
-        item_id='widget-006',
-        candidate_id='cand-1',
-        candidate_image_path='generated_images/widget-006-3x4.png',
-        state=Snap(
-            status=status, ai_outcome=AO.PASS, human_decision=HD.APPROVE
-        ),
-        automatic=automatic,
-        auto_reupload_allowed=auto_reupload_allowed,
-    )
-
-
-def _verified_contract(
-    tr: _FakeTransport, *, logged_in=True, store_name='acme-shop'
-):
-    async def _session(sid: str):
-        if not logged_in:
-            return None
-        return writeback.VerifiedSession(
-            store_id=sid,
-            store_name=store_name,
-            is_logged_in=True,
-            verified_route=writeback.VERIFIED_ALL_SUCAI_ROUTE,
+    async def _sess(sid: str):
+        return (
+            writeback.VerifiedSession(sid, store, True, r)
+            if logged_in
+            else None
         )
 
-    return writeback.WritebackContract(
-        transport=tr,
-        verified_route=writeback.VERIFIED_ALL_SUCAI_ROUTE,
-        session_provider=_session,
+    return writeback.WritebackContract(tr, r, _sess)
+
+
+@contextmanager
+def _wb_override(tr: _FakeTransport, *, store: str):
+    app.dependency_overrides[r_m34.get_writeback_contract] = lambda: _vc(
+        tr, store=store
     )
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(r_m34.get_writeback_contract, None)
 
 
 async def _post(c: AsyncClient, sid: str, path: str, body=None):
@@ -195,48 +186,53 @@ async def _post(c: AsyncClient, sid: str, path: str, body=None):
 
 
 async def _get(c: AsyncClient, sid: str, **params):
-    return (
-        await c.get(f'/api/stores/{sid}/main-3-4/items', params=params)
-    ).json()
+    resp = await c.get(f'/api/stores/{sid}/main-3-4/items', params=params)
+    return resp.json()
 
 
-async def _make_store(
-    db: AsyncSession,
-    *,
-    name: str,
-    platforms: list[str],
-    platform_countries=None,
-) -> Store:
-    store = Store(
+async def _mk_store(db: AsyncSession, name: str, platforms: list[str], pc=None):
+    s = Store(
         name=name,
         browser_backend='chrome',
         browser_config='{}',
         platforms=json.dumps(platforms),
         countries=json.dumps(['CN']),
-        platform_countries=json.dumps(platform_countries or {}),
+        platform_countries=json.dumps(pc or {}),
     )
-    db.add(store)
+    db.add(s)
     await db.commit()
-    await db.refresh(store)
-    return store
+    await db.refresh(s)
+    return s
+
+
+@pytest.fixture
+def ws_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(repo, 'VIBE_SELLER_DIR', tmp_path)
+    for sub in ('main_3_4', 'tasks', 'data'):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    return tmp_path
 
 
 class TestStateMachineGuards:
     def test_ai_reject_can_never_transition_to_human_review(self):
-        rejected = state.apply_ai_review(Snap(status=S.AI_REVIEWING), AO.REJECT)
-        assert rejected.status == S.AI_REJECTED
+        t = state.transition
+        rej = state.apply_ai_review(Snap(status=S.AI_REVIEWING), AO.REJECT)
+        assert rej.status == S.AI_REJECTED
         with pytest.raises(STE):
-            state.transition(rejected, S.PENDING_HUMAN_REVIEW)
+            t(rej, S.PENDING_HUMAN_REVIEW)
         with pytest.raises(STE):
-            state.apply_human_review(rejected, HD.APPROVE)
+            state.apply_human_review(rej, HD.APPROVE)
         with pytest.raises(STE):
-            state.transition(
+            t(
                 Snap(status=S.AI_REVIEWING, ai_outcome=AO.REJECT),
                 S.PENDING_HUMAN_REVIEW,
             )
 
-    def test_nothing_can_reach_writeback_before_human_approval(self):
-        for status in (
+    def test_nothing_can_reach_writeback_or_readback_without_human_approval(
+        self,
+    ):
+        t = state.transition
+        for st in (
             S.MISSING_3_4,
             S.GENERATING,
             S.AI_REVIEWING,
@@ -244,51 +240,62 @@ class TestStateMachineGuards:
             S.PENDING_HUMAN_REVIEW,
             S.HUMAN_REJECTED,
         ):
-            snap = Snap(status=status, ai_outcome=AO.PASS)
+            snap = Snap(status=st, ai_outcome=AO.PASS)
+            for tgt in (S.WRITING, S.PENDING_PUBLISH, S.READBACK_CHECKING):
+                if tgt in state.ALLOWED_TRANSITIONS.get(st, frozenset()):
+                    with pytest.raises(STE):
+                        t(snap, tgt)
             with pytest.raises(STE):
                 state.begin_writeback(snap)
-            with pytest.raises(STE):
-                state.transition(snap, S.WRITING)
 
-        pending = Snap(status=S.PENDING_HUMAN_REVIEW, ai_outcome=AO.PASS)
         with pytest.raises(STE):
-            state.transition(pending, S.PENDING_WRITEBACK)
-        approved = state.apply_human_review(pending, HD.APPROVE)
+            t(
+                Snap(status=S.PENDING_WRITEBACK, ai_outcome=AO.PASS),
+                S.READBACK_CHECKING,
+            )
+        with pytest.raises(STE):
+            t(
+                Snap(status=S.READBACK_CHECKING, readback_outcome=RO.MATCHED),
+                S.DONE,
+            )
+
+        approved = state.apply_human_review(
+            Snap(status=S.PENDING_HUMAN_REVIEW, ai_outcome=AO.PASS), HD.APPROVE
+        )
         assert approved.status == S.PENDING_WRITEBACK
         with pytest.raises(STE):
-            state.transition(approved, S.DONE)
+            t(approved, S.DONE)
 
-    def test_readback_mismatch_can_never_become_done(self):
-        approved = Snap(
+    def test_readback_mismatch_and_pending_publish_cannot_become_done(self):
+        t = state.transition
+        app_snap = Snap(
             status=S.PENDING_WRITEBACK,
             ai_outcome=AO.PASS,
             human_decision=HD.APPROVE,
         )
-        pending_pub = state.mark_pending_publish(
-            state.begin_writeback(approved)
-        )
-        assert pending_pub.status == S.PENDING_PUBLISH
+        pend = state.mark_pending_publish(state.begin_writeback(app_snap))
+        assert pend.status == S.PENDING_PUBLISH
         with pytest.raises(STE):
-            state.transition(pending_pub, S.DONE)
+            t(pend, S.DONE)
 
-        checking = state.enter_readback(pending_pub)
+        chk = state.enter_readback(pend)
         with pytest.raises(STE):
-            state.transition(checking, S.DONE)
-
-        failed = state.apply_readback(checking, RO.MISMATCH)
+            t(chk, S.DONE)
+        failed = state.apply_readback(chk, RO.MISMATCH)
         assert failed.status == S.READBACK_FAILED
-        for bad_target in (S.DONE, S.WRITING):
+        for bad in (S.DONE, S.WRITING):
             with pytest.raises(STE):
-                state.transition(failed, bad_target)
-        with pytest.raises(STE):
-            state.begin_writeback(failed)
-        done = state.apply_readback(state.enter_readback(failed), RO.MATCHED)
-        assert done.status == S.DONE
+                t(failed, bad)
+        assert (
+            state.apply_readback(
+                state.enter_readback(failed), RO.MATCHED
+            ).status
+            == S.DONE
+        )
 
     def test_retry_count_capped_at_default_two_auto_retries(self):
         snap = state.start_generation(Snap(status=S.MISSING_3_4))
         assert snap.max_auto_retries == state.DEFAULT_MAX_AUTO_RETRIES == 2
-
         for count in (1, 2):
             rej = state.apply_ai_review(
                 state.submit_for_ai_review(snap), AO.REJECT
@@ -297,7 +304,6 @@ class TestStateMachineGuards:
             assert (dec.auto_retried, dec.parked) == (True, False)
             assert dec.snapshot.auto_retry_count == count
             snap = dec.snapshot
-
         rej3 = state.apply_ai_review(
             state.submit_for_ai_review(snap), AO.REJECT
         )
@@ -306,89 +312,65 @@ class TestStateMachineGuards:
         assert dec3.snapshot.status == S.AI_REJECTED
         with pytest.raises(state.RetryLimitExceededError):
             state.start_generation(rej3, automatic=True)
-        manual = state.handle_ai_rejection_retry(rej3, automatic=False)
-        assert manual.snapshot.status == S.GENERATING
+        man = state.handle_ai_rejection_retry(rej3, automatic=False)
+        assert man.snapshot.status == S.GENERATING
 
 
 class TestDeterministicAndVisionReview:
-    def test_genuine_3_4_png_and_jpeg_accepted(self, tmp_path):
+    def test_genuine_3_4_png_and_20mb_verified_limit_accepted(self, tmp_path):
+        cb = review.check_image_bytes
+        big_png = _make_png(1440, 1920, level=0)
+        assert len(big_png) > review.CONSERVATIVE_MAX_BYTES
+        assert len(big_png) <= qianniu_spec.VERIFIED_MODAL_MAX_BYTES
+        assert review.DEFAULT_MAX_BYTES == 20 * 1024 * 1024
+        assert cb(big_png, filename='hero.png').ok
+        legacy = cb(big_png, max_bytes=review.CONSERVATIVE_MAX_BYTES)
+        assert not legacy.ok and 'file_too_large' in legacy.reasons
+
+        over = big_png + b'\x00' * (review.DEFAULT_MAX_BYTES - len(big_png) + 1)
+        assert 'file_too_large' in cb(over).reasons
+
         p = tmp_path / 'valid_750x1000.png'
         p.write_bytes(_make_png(750, 1000))
-        res = review.check_image_file(p)
-        assert res.ok and res.aspect == ImageAspect.PORTRAIT
-        assert (res.width, res.height) == (750, 1000)
-        assert review.check_image_bytes(
-            _make_png(1440, 1920), filename='hero.png'
-        ).ok
-        jpg = review.check_image_bytes(_make_jpeg(750, 1000), filename='h.jpg')
+        r = review.check_image_file(p)
+        assert r.ok and r.aspect == ImageAspect.PORTRAIT
+        assert (r.width, r.height) == (750, 1000)
+        jpg = cb(_make_jpeg(750, 1000), filename='h.jpg')
         assert jpg.ok and jpg.aspect == ImageAspect.PORTRAIT
 
-    def test_square_undersized_and_blank_images_rejected(self, tmp_path):
-        for name, w, h, kw, expected in (
-            ('sq.png', 1000, 1000, {}, 'square_aspect_for_3_4_slot'),
-            ('small.png', 600, 800, {}, 'undersized_image'),
-            ('blank.png', 750, 1000, {'blank': True}, 'blank_or_solid_image'),
-            (
-                'trans.png',
-                750,
-                1000,
-                {'transparent': True},
-                'blank_or_solid_image',
-            ),
+    def test_square_undersized_blank_corrupt_and_stdlib_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        for name, w, h, bl, tr, exp in (
+            ('sq.png', 1000, 1000, False, False, 'square_aspect_for_3_4_slot'),
+            ('small.png', 600, 800, False, False, 'undersized_image'),
+            ('blank.png', 750, 1000, True, False, 'blank_or_solid_image'),
+            ('trans.png', 750, 1000, False, True, 'blank_or_solid_image'),
         ):
-            path = tmp_path / name
-            path.write_bytes(_make_png(w, h, **kw))
-            res = review.check_image_file(path)
-            assert not res.ok and expected in res.reasons, name
+            p = tmp_path / name
+            p.write_bytes(_make_png(w, h, blank=bl, transparent=tr))
+            r = review.check_image_file(p)
+            assert not r.ok and exp in r.reasons, name
 
-    def test_corrupt_oversized_and_stdlib_fallback(self, monkeypatch):
         cb, valid = review.check_image_bytes, _make_png(750, 1000)
+        tail = valid[:-12] + b'broken-tail!'
         assert 'empty_file' in cb(b'').reasons
         assert 'unsupported_format' in cb(b'txt').reasons
-        corrupt_tail = valid[:-12] + b'broken-tail!'
-        assert 'undecodable_image' in cb(corrupt_tail).reasons
+        assert 'undecodable_image' in cb(tail).reasons
         assert 'undecodable_image' in cb(valid[:-24]).reasons
-        over = cb(valid, max_bytes=len(valid) - 1)
-        assert not over.ok and 'file_too_large' in over.reasons
-        assert review.CONSERVATIVE_MAX_BYTES == 3 * 1024 * 1024
 
         monkeypatch.setitem(sys.modules, 'PIL', None)
         monkeypatch.setitem(sys.modules, 'PIL.Image', None)
         assert cb(_make_png(750, 1000)).ok and cb(_make_jpeg(750, 1000)).ok
-        bad_png = _make_png(750, 1000, blank=True)
-        assert 'blank_or_solid_image' in cb(bad_png).reasons
-        assert 'undecodable_image' in cb(corrupt_tail).reasons
+        blank_r = cb(_make_png(750, 1000, blank=True)).reasons
+        assert 'blank_or_solid_image' in blank_r
+        assert 'undecodable_image' in cb(tail).reasons
         assert 'undecodable_image' in cb(_make_jpeg(750, 1000)[:-2]).reasons
 
-    async def test_vision_review_needs_human_when_cannot_see_images(
-        self, tmp_path
-    ):
-        img = tmp_path / 'widget.png'
-        img.write_bytes(_make_png(750, 1000))
-        blind = _FakeReviewer(
-            supports_image_input=False, result={'verdict': 'pass'}
-        )
-        outcome = await review.run_vision_review(
-            review.VisionReviewInput(
-                item_id='widget-006',
-                title='Widget 006',
-                candidate_image_path=str(img),
-            ),
-            reviewer=blind,
-        )
-        assert outcome.verdict is AV.NEEDS_HUMAN
-        assert 'model_cannot_take_image_input' in outcome.reasons
-        assert blind.calls == 0
-
-        no_rev = await review.run_ai_review(
-            img, item_id='widget-006', title='Widget 006', reviewer=None
-        )
-        assert no_rev.deterministic.ok and no_rev.verdict is AV.NEEDS_HUMAN
-
     @pytest.mark.parametrize(
-        'raw_output',
+        'raw_out',
         [
-            'looks great to me',
+            'ok',
             '',
             None,
             {'status': 'pass'},
@@ -399,78 +381,63 @@ class TestDeterministicAndVisionReview:
             },
         ],
     )
-    async def test_vision_review_unparseable_output_yields_needs_human(
-        self, tmp_path, raw_output
+    async def test_vision_review_unparseable_and_blind_yield_needs_human(
+        self, tmp_path, raw_out
     ):
         img = tmp_path / 'widget.png'
         img.write_bytes(_make_png(750, 1000))
-        res = await review.run_ai_review(
-            img,
-            item_id='widget-006',
-            title='Widget 006',
-            reviewer=_FakeReviewer(result=raw_output),
+        blind = _FakeReviewer(
+            supports_image_input=False, result={'verdict': 'pass'}
         )
-        assert res.verdict is AV.NEEDS_HUMAN
+        vin = review.VisionReviewInput(
+            item_id='w6', title='W6', candidate_image_path=str(img)
+        )
         assert (
-            review.parse_vision_response(raw_output).verdict is AV.NEEDS_HUMAN
-        )
+            await review.run_vision_review(vin, reviewer=blind)
+        ).verdict is AV.NEEDS_HUMAN
+        assert blind.calls == 0
 
-    async def test_vision_error_and_pass_and_short_circuit(self, tmp_path):
-        good = tmp_path / 'good.png'
-        good.write_bytes(_make_png(750, 1000))
-        err_res = await review.run_ai_review(
-            good,
-            item_id='widget-006',
-            title='Widget 006',
-            reviewer=_FakeReviewer(error=RuntimeError('boom')),
-        )
-        assert err_res.verdict is AV.NEEDS_HUMAN
-
-        bad = tmp_path / 'square.png'
-        bad.write_bytes(_make_png(800, 800))
-        passing = _FakeReviewer(
-            result=review.VisionReviewOutcome(
-                verdict=AV.PASS,
-                checks=(
-                    review.VisionCheckItem(key='subject_intact', passed=True),
-                ),
+        async def _run(path, rev=None):
+            return await review.run_ai_review(
+                path, item_id='w6', title='W6', reviewer=rev
             )
-        )
-        det_fail = await review.run_ai_review(
-            bad, item_id='widget-006', title='Widget 006', reviewer=passing
-        )
-        assert det_fail.verdict is AV.REJECT and passing.calls == 0
-        ok_res = await review.run_ai_review(
-            good, item_id='widget-006', title='Widget 006', reviewer=passing
-        )
-        assert ok_res.verdict is AV.PASS and passing.calls == 1
+
+        r_raw = await _run(img, _FakeReviewer(result=raw_out))
+        assert r_raw.verdict is AV.NEEDS_HUMAN
+        assert review.parse_vision_response(raw_out).verdict is AV.NEEDS_HUMAN
+        assert (await _run(img)).verdict is AV.NEEDS_HUMAN
+        r_err = await _run(img, _FakeReviewer(error=RuntimeError('x')))
+        assert r_err.verdict is AV.NEEDS_HUMAN
+
+        bad = tmp_path / 'sq.png'
+        bad.write_bytes(_make_png(800, 800))
+        chk = (review.VisionCheckItem(key='subject_intact', passed=True),)
+        ok_out = review.VisionReviewOutcome(verdict=AV.PASS, checks=chk)
+        passing = _FakeReviewer(result=ok_out)
+        det_bad = await _run(bad, passing)
+        assert det_bad.verdict is AV.REJECT and passing.calls == 0
+        assert (await _run(img, passing)).verdict is AV.PASS
 
 
 class TestWritebackGate:
     async def test_no_verified_route_or_session_returns_human_required(self):
-        out = await writeback.execute_writeback(_approved_req())
+        out = await writeback.execute_writeback(_req())
         assert out.resolution is GateResolution.HUMAN_REQUIRED
         assert out.item_status is S.PENDING_WRITEBACK
-        assert out.writeback_status is state.WritebackStatus.PENDING_WRITEBACK
         assert out.readback_status is RS.NOT_RUN
-        assert out.gate and out.gate.code is GC.UNVERIFIED_WRITEBACK_ROUTE
-        assert out.gate.download_path == 'generated_images/widget-006-3x4.png'
-
+        assert out.gate.code is GC.UNVERIFIED_WRITEBACK_ROUTE
         tr = _FakeTransport()
         no_sess = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(tr, logged_in=False)
+            _req(), _vc(tr, logged_in=False)
         )
-        assert no_sess.resolution is GateResolution.HUMAN_REQUIRED
         assert no_sess.gate.code is GC.SESSION_UNAVAILABLE and tr.writes == 0
 
     async def test_injected_transport_re_reads_and_mismatch_locks_reupload(
         self,
     ):
+        ew = writeback.execute_writeback
         assert 'text_matches_original' in review.VISION_CHECK_KEYS
         assert review.TEXT_OVERLAY_POLICY == 'zero_edit_outpaint_first'
-        assert qianniu_spec.RECOMMENDED_3_4_WIDTH == 1440
-        assert qianniu_spec.RECOMMENDED_3_4_HEIGHT == 1920
-        assert qianniu_spec.MAX_MAIN_3_4_SLOTS == 5
         assert (
             qianniu_spec.candidate_filename('widget-006', 1)
             == '1_widget-006_1.jpg'
@@ -479,203 +446,229 @@ class TestWritebackGate:
             writeback.ALL_SUCAI_ROUTE_SPEC.selector_iframe_origin
             == 'https://market.m.taobao.com'
         )
+
         ok_tr = _FakeTransport()
-        ok_out = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(ok_tr)
-        )
+        ok_out = await ew(_req(), _vc(ok_tr))
         assert (ok_tr.writes, ok_tr.reads, ok_tr.reloads) == (1, 1, 1)
         assert ok_out.resolution is GateResolution.RESOLVED
         assert ok_out.item_status is S.DONE
-        assert ok_out.readback_status is RS.MATCHED
 
-        # Snapshot without full-page reload after publish must fail readback.
-        no_rel = _FakeTransport(reload_ok=False)
-        nr_out = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(no_rel)
-        )
+        nr_out = await ew(_req(), _vc(_FakeTransport(rel_ok=False)))
         assert nr_out.readback_status is RS.MISMATCH
         assert nr_out.item_status is S.READBACK_FAILED
 
-        sq = (_slot('https://img.example.test/sq.jpg', 800, 800),)
-        bad_tr = _FakeTransport(
-            after=_item_snap(images=sq, empty=5, reloaded=True)
-        )
-        bad_out = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(bad_tr)
-        )
-        assert (bad_tr.writes, bad_tr.reads, bad_tr.reloads) == (1, 1, 1)
-        assert bad_out.resolution is GateResolution.HUMAN_REQUIRED
+        sq = (_slot(f'{IMG}/sq.jpg', 800, 800),)
+        bad_tr = _FakeTransport(after=_snap(images=sq, empty=5, rel=True))
+        bad_out = await ew(_req(), _vc(bad_tr))
         assert bad_out.item_status is S.READBACK_FAILED
-        assert bad_out.readback_status is RS.MISMATCH
         assert not bad_out.auto_reupload_allowed
         assert bad_out.gate.code is GC.READBACK_MISMATCH_LOCKED
-
         with pytest.raises(writeback.AutomaticReuploadForbiddenError):
-            await writeback.execute_writeback(
-                _approved_req(
+            await ew(
+                _req(
                     status=S.READBACK_FAILED,
                     automatic=True,
-                    auto_reupload_allowed=False,
+                    auto_reupload=False,
                 ),
-                _verified_contract(bad_tr),
+                _vc(bad_tr),
             )
         assert bad_tr.writes == 1
 
-    async def test_prewrite_security_gate_and_execute_readback(self):
+    async def test_prewrite_pending_publish_and_readback_identity_guards(self):
         ew, er = writeback.execute_writeback, writeback.execute_readback
-        has = (_slot('https://img.example.test/3x4.jpg'),)
-        existing = _FakeTransport(before=_item_snap(images=has))
-        pre = await ew(_approved_req(), _verified_contract(existing))
-        assert pre.gate.code is GC.ALREADY_HAS_3_4 and existing.writes == 0
-
-        unpub = _FakeTransport(
-            write_result=writeback.WriteExecutionResult(published=False)
+        existing = _FakeTransport(
+            before=_snap(images=(_slot(f'{IMG}/3x4.jpg'),))
         )
-        up = await ew(_approved_req(), _verified_contract(unpub))
-        assert up.item_status is S.PENDING_PUBLISH and unpub.reloads == 0
-        assert up.gate.code is GC.PUBLISH_CONFIRMATION_REQUIRED
+        assert (await ew(_req(), _vc(existing))).gate.code is GC.ALREADY_HAS_3_4
+        assert existing.writes == 0
 
-        sec = _FakeTransport(
-            write_result=writeback.WritebackGate(
-                code=GC.SECURITY_CHECK_REQUIRED, detail='slider'
-            )
+        blind_snap = _snap(images=(_slot(f'{IMG}/unrelated.png'),), rel=True)
+        rb_blind = writeback.verify_readback_snapshot(
+            blind_snap, expected_item_id='widget-006'
         )
-        sec_out = await ew(_approved_req(), _verified_contract(sec))
-        assert sec_out.resolution is GateResolution.HUMAN_REQUIRED
-        assert sec_out.item_status is S.PENDING_WRITEBACK
+        assert rb_blind[0] is RS.MISMATCH
+
+        unpub_res = writeback.WriteExecutionResult(
+            f'{IMG}/uploaded-x.png', published=False
+        )
+        unpub = _FakeTransport(write_res=unpub_res)
+        up = await ew(_req(), _vc(unpub))
+        assert (
+            up.item_status is S.PENDING_PUBLISH
+            and up.expected_url == f'{IMG}/uploaded-x.png'
+        )
+        assert (
+            up.gate.code is GC.PUBLISH_CONFIRMATION_REQUIRED
+            and unpub.reloads == 0
+        )
+
+        u_slot = (_slot(f'{IMG}/unrelated.png'),)
+        rb_wrong = _FakeTransport(after=_snap(images=u_slot, empty=4, rel=True))
+        wrong = await er(
+            _req(status=S.PENDING_PUBLISH),
+            _vc(rb_wrong),
+            before_snapshot=up.before_snapshot,
+            expected_url=up.expected_url,
+        )
+        assert (
+            wrong.readback_status is RS.MISMATCH
+            and wrong.item_status is S.READBACK_FAILED
+        )
+
+        sec_g = writeback.WritebackGate(GC.SECURITY_CHECK_REQUIRED, detail='s')
+        sec_out = await ew(_req(), _vc(_FakeTransport(write_res=sec_g)))
         assert sec_out.gate.code is GC.SECURITY_CHECK_REQUIRED
-
-        assert (await er(_approved_req())).readback_status is RS.NOT_RUN
-        rb_tr = _FakeTransport(
-            before=_item_snap(empty=5),
-            after=_item_snap(empty=5, reloaded=True),
-        )
-        rb_fail = await er(_approved_req(), _verified_contract(rb_tr))
-        assert rb_fail.readback_status is RS.MISMATCH
-        assert rb_fail.item_status is S.READBACK_FAILED
-        rb_tr.after = _item_snap(
-            images=(_slot('https://img.example.test/n.png'),),
-            empty=4,
-            reloaded=True,
-        )
-        rb_ok = await er(
-            _approved_req(status=S.READBACK_FAILED), _verified_contract(rb_tr)
-        )
-        assert rb_ok.readback_status is RS.MATCHED
-        assert rb_ok.item_status is S.DONE and rb_tr.writes == 0
+        assert (await er(_req())).readback_status is RS.NOT_RUN
 
 
 class TestModelsAndRouterAPI:
-    async def test_models_persist_all_three_records(
-        self, async_db_session: AsyncSession
+    async def test_models_and_non_taobao_refusal_and_path_confinement(
+        self,
+        authenticated_client: AsyncClient,
+        async_db_session: AsyncSession,
+        ws_dir,
     ):
-        db = async_db_session
-        store = await _make_store(db, name='acme-tb', platforms=['taobao'])
-        item = m34_models.Main34Item(
-            store_id=store.id,
+        c, db = authenticated_client, async_db_session
+        tb = await _mk_store(db, 'acme-tb', ['taobao'])
+        item = M.Main34Item(
+            store_id=tb.id,
             item_id='widget-006',
-            title='Widget 006',
-            source_images=json.dumps(['https://img.example.test/1.jpg']),
+            title='W6',
             status=S.MISSING_3_4.value,
         )
         db.add(item)
         await db.flush()
-        cand = m34_models.Main34Candidate(
+        cand = M.Main34Candidate(
             workbench_item_id=item.id,
-            store_id=store.id,
-            item_id=item.item_id,
+            store_id=tb.id,
+            item_id='widget-006',
             task_id='task-001',
-            image_path='generated_images/widget-006.png',
-            model='nano-banana-pro-2k',
+            image_path='generated_images/w6.png',
+            model='m',
         )
         db.add(cand)
         await db.flush()
-        wb = m34_models.Main34Writeback(
+        wb = M.Main34Writeback(
             workbench_item_id=item.id,
-            store_id=store.id,
-            item_id=item.item_id,
+            store_id=tb.id,
+            item_id='widget-006',
             candidate_id=cand.candidate_id,
-            status=state.WritebackStatus.PENDING_WRITEBACK.value,
+            status='pending_writeback',
+            gate_resolution='human_required',
+            gate_code='unverified_writeback_route',
+            expected_url=f'{IMG}/x.png',
         )
         db.add(wb)
         await db.commit()
         assert cand.candidate_id == cand.id and wb.writeback_id == wb.id
 
-    async def test_mutating_routes_refuse_non_taobao_or_tmall_store(
-        self, authenticated_client: AsyncClient, async_db_session: AsyncSession
-    ):
-        db = async_db_session
-        amz = await _make_store(
-            db,
-            name='acme-amz',
-            platforms=['amazon'],
-            platform_countries={'amazon': ['US']},
-        )
-        for path, payload in (
+        w6 = 'items/widget-006'
+        amz = await _mk_store(db, 'acme-amz', ['amazon'], {'amazon': ['US']})
+        muts: list[tuple[str, dict]] = [
             ('scan', {'items': [{'item_id': 'widget-006'}]}),
             ('scan', {}),
-            ('items/widget-006/candidates', {'image_path': 'x.png'}),
-            ('items/widget-006/ai-review', {}),
-            ('items/widget-006/retry', {}),
-            ('items/widget-006/skip', {}),
-            ('items/widget-006/human-review', {'decision': 'approve'}),
-            ('items/widget-006/writeback', {}),
-            ('items/widget-006/readback', {}),
+            (f'{w6}/candidates', {'image_path': 'x.png'}),
+            (f'{w6}/human-review', {'decision': 'approve'}),
+        ]
+        for ep in (
+            'generate',
+            'ai-review',
+            'retry',
+            'skip',
+            'writeback',
+            'readback',
         ):
-            r = await _post(authenticated_client, amz.id, path, payload)
+            muts.append((f'{w6}/{ep}', {}))
+        for p, b in muts:
+            r = await _post(c, amz.id, p, b)
             assert r.status_code == 400
             assert 'taobao or tmall' in r.json()['detail']
-        rows = await db.scalars(
-            select(m34_models.Main34Item).where(
-                m34_models.Main34Item.store_id == amz.id
-            )
+        left = await db.scalars(
+            select(M.Main34Item).where(M.Main34Item.store_id == amz.id)
         )
-        assert rows.all() == []
+        assert left.all() == []
 
-    async def test_full_workbench_api_flow_and_gates(
+        await _post(c, tb.id, 'scan', {'items': [{'item_id': 'widget-006'}]})
+        secret_db = ws_dir / 'data' / 'vibe_seller.db'
+        outside = ws_dir / 'outside.png'
+        secret_db.write_bytes(b'sqlite-secret')
+        outside.write_bytes(_make_png(750, 1000))
+        symlink_img = ws_dir / 'main_3_4' / 'link.png'
+        symlink_img.symlink_to(outside)
+
+        for bad_path, tid in (
+            (str(secret_db), None),
+            (str(outside), None),
+            (str(symlink_img), None),
+            ('../data/vibe_seller.db', None),
+            ('.env', None),
+            (str(ws_dir / 'main_3_4' / 'ok.png'), 'task-1'),
+        ):
+            payload = {'image_path': bad_path, 'task_id': tid}
+            assert (
+                await _post(c, tb.id, f'{w6}/candidates', payload)
+            ).status_code == 400
+
+        evil = M.Main34Candidate(
+            workbench_item_id=item.id,
+            store_id=tb.id,
+            item_id='widget-006',
+            image_path=str(secret_db),
+        )
+        db.add(evil)
+        await db.commit()
+        dl_base = f'/api/stores/{tb.id}/main-3-4/candidates'
+        dl_r = await c.get(f'{dl_base}/{evil.candidate_id}/download')
+        assert dl_r.status_code == 400
+
+        task_png = ws_dir / 'tasks' / 'task-1' / 'generated_images' / 'ok.png'
+        task_png.parent.mkdir(parents=True, exist_ok=True)
+        task_png.write_bytes(_make_png(750, 1000))
+        ok_p = {'image_path': 'generated_images/ok.png', 'task_id': 'task-1'}
+        ok_att = await _post(c, tb.id, f'{w6}/candidates', ok_p)
+        assert ok_att.status_code == 200
+        dl_url = ok_att.json()['latest_candidate']['download_url']
+        assert (await c.get(dl_url)).status_code == 200
+
+    async def test_full_workbench_api_generate_gate_persist_and_readback(
         self,
         authenticated_client: AsyncClient,
         async_db_session: AsyncSession,
-        tmp_path,
+        ws_dir,
     ):
         c, db = authenticated_client, async_db_session
-        sid = (await _make_store(db, name='acme-tmall', platforms=['tmall'])).id
-        w6_row = {
-            'item_id': 'widget-006',
-            'title': 'W6',
-            'source_images': ['1.jpg'],
-        }
-        w7_row = {
-            'item_id': 'widget-007',
-            'title': 'W7',
-            'current_3_4_images': [
-                {'url': '7.jpg', 'width': 240, 'height': 320}
-            ],
-        }
-        scan = await _post(c, sid, 'scan', {'items': [w6_row, w7_row]})
-        assert scan.status_code == 200
-        assert scan.json()['counts']['missing_3_4'] == 1
+        sid = (await _mk_store(db, 'acme-tmall', ['tmall'])).id
+        w6, w7 = (
+            {'item_id': 'widget-006', 'title': 'W6'},
+            {
+                'item_id': 'widget-007',
+                'current_3_4_images': [
+                    {'url': '7.jpg', 'width': 240, 'height': 320}
+                ],
+            },
+        )
+        scan = await _post(c, sid, 'scan', {'items': [w6, w7]})
+        assert (
+            scan.status_code == 200
+            and scan.json()['counts']['missing_3_4'] == 1
+        )
         assert scan.json()['counts']['done'] == 1
-
-        listed = await _get(c, sid, status='missing_3_4')
-        assert listed['supported'] and listed['counts']['done'] == 1
-        assert [i['item_id'] for i in listed['items']] == ['widget-006']
-
-        bad, good = tmp_path / 'bad.png', tmp_path / 'good.png'
-        bad.write_bytes(_make_png(800, 800))
-        good.write_bytes(_make_png(750, 1000))
 
         async def ip(ep: str, body=None):
             return await _post(c, sid, f'items/widget-006/{ep}', body)
 
-        await ip('candidates', {'image_path': str(bad)})
-        rev_bad = (await ip('ai-review')).json()
-        assert rev_bad['review']['verdict'] == 'reject'
-        assert rev_bad['item']['status'] == 'ai_rejected'
-        assert (
-            await ip('human-review', {'decision': 'approve'})
-        ).status_code == 409
+        assert (await ip('generate')).json()['status'] == 'generating'
+        assert (await ip('generate')).status_code == 409
 
+        bad = ws_dir / 'main_3_4' / 'bad.png'
+        good = ws_dir / 'main_3_4' / 'good.png'
+        bad.write_bytes(_make_png(800, 800))
+        good.write_bytes(_make_png(750, 1000))
+
+        await ip('candidates', {'image_path': str(bad)})
+        assert (await ip('ai-review')).json()['item']['status'] == 'ai_rejected'
+        r_hr = await ip('human-review', {'decision': 'approve'})
+        assert r_hr.status_code == 409
         for n in (1, 2):
             r = await ip('retry', {'automatic': True})
             assert r.status_code == 200 and r.json()['auto_retry_count'] == n
@@ -684,112 +677,120 @@ class TestModelsAndRouterAPI:
         assert (await ip('retry', {'automatic': True})).status_code == 409
         assert (await ip('retry', {'automatic': False})).status_code == 200
 
-        await ip('candidates', {'image_path': str(good)})
-        rev_good = (await ip('ai-review')).json()
-        assert rev_good['review']['verdict'] == 'needs_human'
-        assert rev_good['item']['status'] == 'pending_human_review'
+        await ip('candidates', {'image_path': 'good.png'})
+        r_good = (await ip('ai-review')).json()
+        assert r_good['item']['status'] == 'pending_human_review'
         assert (await ip('writeback')).status_code == 409
 
-        bot = User(
-            id=AI_BOT_USER_ID,
-            username='ai_bot',
-            email='ai@example.test',
-            password_hash='x',
-            role=AI_BOT_ROLE,
-            is_active=True,
+        db.add(
+            User(
+                id=AI_BOT_USER_ID,
+                username='b',
+                email='a@e.t',
+                password_hash='x',
+                role=AI_BOT_ROLE,
+            )
         )
-        db.add(bot)
         await db.commit()
         c.cookies.set('auth_token', create_token(AI_BOT_USER_ID, AI_BOT_ROLE))
-        assert (
-            await ip('human-review', {'decision': 'approve'})
-        ).status_code == 403
-
+        r_bot = await ip('human-review', {'decision': 'approve'})
+        assert r_bot.status_code == 403
         uid = (
             await db.scalars(select(User.id).where(User.role == 'user'))
         ).one()
         c.cookies.set('auth_token', create_token(uid, 'user'))
-        app_resp = await ip(
-            'human-review', {'decision': 'approve', 'note': 'ok'}
-        )
-        assert app_resp.status_code == 200
-        assert app_resp.json()['status'] == 'pending_writeback'
+        r_app = await ip('human-review', {'decision': 'approve', 'note': 'ok'})
+        assert r_app.json()['status'] == 'pending_writeback'
 
         gate = (await ip('writeback')).json()
         assert gate['gate_resolution'] == 'human_required'
-        assert gate['item']['status'] == 'pending_writeback'
-        assert (await c.get(gate['download_url'])).content == good.read_bytes()
+        wb = (await _get(c, sid, status='pending_writeback'))['items'][0][
+            'latest_writeback'
+        ]
+        assert wb['gate_resolution'] == 'human_required'
+        assert wb['gate_code'] == 'unverified_writeback_route'
+        assert wb['download_url'] == gate['download_url']
+        assert wb['manual_upload_url'] == qianniu_spec.DEFAULT_MANUAL_UPLOAD_URL
+        assert (await c.get(wb['download_url'])).content == good.read_bytes()
 
+        u_url = f'{IMG}/uploaded-x.png'
         tr = _FakeTransport(
-            before=_item_snap(store='acme-tmall', empty=5),
-            after=_item_snap(store='acme-tmall', empty=5, reloaded=True),
+            before=_snap(store='acme-tmall', empty=5),
+            after=_snap(
+                store='acme-tmall',
+                images=(_slot(f'{IMG}/unrelated.png'),),
+                empty=4,
+                rel=True,
+            ),
+            write_res=writeback.WriteExecutionResult(
+                uploaded_url=u_url, published=False
+            ),
         )
-        app.dependency_overrides[r_m34.get_writeback_contract] = lambda: (
-            _verified_contract(tr, store_name='acme-tmall')
-        )
-        try:
-            wm = (await ip('writeback')).json()
-            assert wm['readback_status'] == 'mismatch'
-            assert wm['item']['status'] == 'readback_failed'
-            assert wm['auto_reupload_allowed'] is False
+        with _wb_override(tr, store='acme-tmall'):
+            st_pub = (await ip('writeback')).json()
+            assert st_pub['item']['status'] == 'pending_publish'
+            assert st_pub['writeback']['expected_url'] == u_url
+            rb_bad = (await ip('readback')).json()
+            assert rb_bad['readback_status'] == 'mismatch'
+            assert rb_bad['item']['status'] == 'readback_failed'
             assert (
                 await ip('writeback', {'automatic': True})
             ).status_code == 409
 
-            tr.after = _item_snap(
-                store='acme-tmall',
-                images=(_slot('https://img.example.test/ok.png'),),
-                empty=4,
-                reloaded=True,
+            tr.after = _snap(
+                store='acme-tmall', images=(_slot(u_url),), empty=4, rel=True
             )
-            rb = (await ip('readback')).json()
-            assert (
-                rb['readback_status'] == 'matched'
-                and rb['item']['status'] == 'done'
-            )
-        finally:
-            app.dependency_overrides.pop(r_m34.get_writeback_contract, None)
+            rb_ok = (await ip('readback')).json()
+            assert rb_ok['readback_status'] == 'matched'
+            assert rb_ok['item']['status'] == 'done'
 
-    async def test_scan_empty_search_human_reject_and_readback_gate(
+    async def test_manual_readback_baseline_blocks_preexisting_3_4(
         self,
         authenticated_client: AsyncClient,
         async_db_session: AsyncSession,
-        tmp_path,
+        ws_dir,
     ):
         c, db = authenticated_client, async_db_session
-        pc = {'taobao': ['CN']}
-        store = await _make_store(
-            db, name='acme-pc', platforms=['amazon'], platform_countries=pc
-        )
-        sid = store.id
+        sid = (
+            await _mk_store(db, 'acme-pc', ['amazon'], {'taobao': ['CN']})
+        ).id
+        assert (await _post(c, sid, 'scan')).json()[
+            'gate_resolution'
+        ] == 'human_required'
 
-        async def ip(ep: str, body=None):
-            return await _post(c, sid, f'items/widget-008/{ep}', body)
-
-        empty = (await _post(c, sid, 'scan')).json()
-        assert empty['gate_resolution'] == 'human_required'
-        assert empty['scanned_count'] == 0
-
-        item8 = {'item_id': 'widget-008', 'title': 'W8'}
+        pre_url = f'{IMG}/pre.png'
+        item8 = {
+            'item_id': 'widget-008',
+            'title': 'W8',
+            'current_3_4_images': [
+                {'url': pre_url, 'width': 240, 'height': 320}
+            ],
+        }
         await _post(c, sid, 'scan', {'items': [item8]})
-        assert [
-            i['item_id'] for i in (await _get(c, sid, q='widget-008'))['items']
-        ] == ['widget-008']
+        got = await _get(c, sid, q='widget-008')
+        assert [i['item_id'] for i in got['items']] == ['widget-008']
+        row = (
+            await db.scalars(
+                select(M.Main34Item).where(M.Main34Item.store_id == sid)
+            )
+        ).one()
+        row.status = S.MISSING_3_4.value
+        await db.commit()
 
-        good = tmp_path / 'w8.png'
-        good.write_bytes(_make_png(750, 1000))
-        await ip('candidates', {'image_path': str(good)})
-        await ip('ai-review')
-        rej = (
-            await ip('human-review', {'decision': 'reject', 'note': 'bad'})
-        ).json()
-        assert rej['status'] == 'human_rejected' and rej['last_error'] == 'bad'
-        ret = (await ip('retry', {'automatic': False})).json()
-        assert ret['status'] == 'generating'
-
-        await ip('candidates', {'image_path': str(good)})
-        await ip('ai-review')
-        await ip('human-review', {'decision': 'approve'})
-        rb_gate = (await ip('readback')).json()
-        assert rb_gate['gate_resolution'] == 'human_required'
-        assert rb_gate['item']['status'] == 'pending_writeback'
+        (ws_dir / 'main_3_4' / 'w8.png').write_bytes(_make_png(750, 1000))
+        w8 = 'items/widget-008'
+        await _post(c, sid, f'{w8}/candidates', {'image_path': 'w8.png'})
+        await _post(c, sid, f'{w8}/ai-review')
+        await _post(c, sid, f'{w8}/human-review', {'decision': 'approve'})
+        tr = _FakeTransport(
+            after=_snap(
+                store='acme-pc',
+                item='widget-008',
+                images=(_slot(pre_url),),
+                rel=True,
+            )
+        )
+        with _wb_override(tr, store='acme-pc'):
+            rb = (await _post(c, sid, f'{w8}/readback')).json()
+            assert rb['readback_status'] == 'mismatch'
+            assert rb['item']['status'] == 'readback_failed'

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -242,6 +241,46 @@ async def trigger_scan(
     )
 
 
+@router.post('/items/{item_id}/generate', response_model=WorkbenchItemOut)
+async def start_item_generation(
+    store_id: str,
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    """Transition an unscanned or missing_3_4 item into GENERATING."""
+    await repo.require_taobao_store(db, store_id)
+    item = await repo.find_item(db, store_id, item_id)
+    candidate = await repo.latest_candidate(db, item.id)
+    snap = repo.snapshot_from_records(item, candidate)
+    if snap.status == WorkbenchItemStatus.GENERATING:
+        raise HTTPException(
+            status_code=409, detail='Item generation is already in progress'
+        )
+    if snap.status not in (
+        WorkbenchItemStatus.UNSCANNED,
+        WorkbenchItemStatus.MISSING_3_4,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                'Start generation is only allowed from unscanned or '
+                f'missing_3_4 status; got {snap.status.value}'
+            ),
+        )
+    next_snap = start_generation(snap, automatic=False)
+    item.status = next_snap.status.value
+    item.last_error = None
+    item.updated_at = repo.now_iso()
+    await db.commit()
+    await db.refresh(item)
+    return repo.item_to_out(
+        item,
+        latest_candidate=candidate,
+        latest_writeback=await repo.latest_writeback(db, item.id),
+    )
+
+
 @router.post('/items/{item_id}/candidates', response_model=WorkbenchItemOut)
 async def attach_candidate(
     store_id: str,
@@ -259,10 +298,9 @@ async def attach_candidate(
         raise HTTPException(
             status_code=400, detail='image_path cannot be blank'
         )
-    if not Path(image_path).is_absolute() and '..' in Path(image_path).parts:
-        raise HTTPException(
-            status_code=400, detail='Path traversal is not allowed'
-        )
+    await asyncio.to_thread(
+        repo.contain_candidate_path, image_path, task_id=body.task_id
+    )
 
     snap = repo.snapshot_from_records(
         item, await repo.latest_candidate(db, item.id)
@@ -566,6 +604,15 @@ async def request_writeback(
             ensure_ascii=False,
         ),
         status=outcome.writeback_status.value,
+        gate_resolution=outcome.resolution.value,
+        gate_code=(outcome.gate.code.value if outcome.gate else None),
+        manual_upload_url=(
+            outcome.gate.manual_upload_url
+            if outcome.gate and outcome.gate.manual_upload_url
+            else contract.manual_upload_url
+        ),
+        expected_url=outcome.expected_url,
+        expected_image_id=outcome.expected_image_id,
         auto_reupload_allowed=outcome.auto_reupload_allowed,
         error=outcome.error,
         created_at=now,
@@ -622,6 +669,9 @@ async def request_readback(
     wb = await repo.latest_writeback(db, item.id, candidate.candidate_id)
 
     snap = repo.snapshot_from_records(item, candidate)
+    before_snap = repo.baseline_before_snapshot(store, item, wb)
+    expected_url = wb.expected_url if wb is not None else None
+    expected_image_id = wb.expected_image_id if wb is not None else None
     req = WritebackRequest(
         store_id=store_id,
         store_name=store.name,
@@ -634,7 +684,13 @@ async def request_readback(
         ),
     )
     try:
-        outcome = await execute_readback(req, contract)
+        outcome = await execute_readback(
+            req,
+            contract,
+            before_snapshot=before_snap,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
+        )
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
@@ -646,9 +702,16 @@ async def request_readback(
                 store_id=store_id,
                 item_id=item.item_id,
                 candidate_id=candidate.candidate_id,
-                before_snapshot='{}',
+                before_snapshot=json.dumps(
+                    before_snap.model_dump(mode='json'), ensure_ascii=False
+                ),
                 after_snapshot='{}',
                 status=outcome.writeback_status.value,
+                gate_resolution=outcome.resolution.value,
+                gate_code=(outcome.gate.code.value if outcome.gate else None),
+                manual_upload_url=contract.manual_upload_url,
+                expected_url=expected_url,
+                expected_image_id=expected_image_id,
                 auto_reupload_allowed=outcome.auto_reupload_allowed,
                 error=outcome.error,
                 created_at=now,
@@ -662,6 +725,13 @@ async def request_readback(
             ensure_ascii=False,
         )
         wb.status = outcome.writeback_status.value
+        wb.gate_resolution = outcome.resolution.value
+        wb.gate_code = outcome.gate.code.value if outcome.gate else None
+        wb.manual_upload_url = (
+            outcome.gate.manual_upload_url
+            if outcome.gate and outcome.gate.manual_upload_url
+            else (wb.manual_upload_url or contract.manual_upload_url)
+        )
         wb.auto_reupload_allowed = outcome.auto_reupload_allowed
         wb.error = outcome.error
         wb.updated_at = now
@@ -709,11 +779,9 @@ async def download_candidate_image(
     candidate = await db.get(Main34Candidate, candidate_id)
     if candidate is None or candidate.store_id != store_id:
         raise HTTPException(status_code=404, detail='Candidate not found')
-    path = await asyncio.to_thread(repo.resolve_candidate_path, candidate)
-    if not path.is_file():
-        raise HTTPException(
-            status_code=404, detail='Candidate image file not found'
-        )
+    path = await asyncio.to_thread(
+        repo.resolve_candidate_path, candidate, require_exists=True
+    )
     if attachment:
         return serve_file(path, path.name, 'application/octet-stream')
     suffix = path.suffix.lower()

@@ -16,6 +16,7 @@ from app.main_3_4.image_decode import (
     ReviewFormat,
     decode_image_bytes,
 )
+from app.main_3_4.qianniu_spec import VERIFIED_MODAL_MAX_BYTES
 from app.main_3_4.state import AIOutcome
 from app.taobao_publish.models import (
     DEFAULT_ASPECT_TOLERANCE,
@@ -25,7 +26,10 @@ from app.taobao_publish.models import (
 
 MIN_WIDTH = 750
 MIN_HEIGHT = 1000
-CONSERVATIVE_MAX_BYTES = 3 * 1024 * 1024  # 3 MB
+CONSERVATIVE_MAX_BYTES = 3 * 1024 * 1024  # 3 MB legacy fallback when unhinted
+# 2026-11 真店弹层实测上限为 20MB（「比例为3:4，图片大小不超过20MB」 /
+# 「文件大小不超过20MB」），替代旧 3MB 保守假设，避免 1440x1920 高清 PNG 被误拒。
+DEFAULT_MAX_BYTES = VERIFIED_MODAL_MAX_BYTES
 SUPPORTED_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
 
 # Text-bearing main images risk character distortion (e.g. garbled quantity or
@@ -118,7 +122,7 @@ def check_image_bytes(
     data: bytes,
     *,
     filename: str | None = None,
-    max_bytes: int = CONSERVATIVE_MAX_BYTES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
 ) -> DeterministicCheckResult:
@@ -196,7 +200,7 @@ def check_image_bytes(
 def check_image_file(
     path: str | Path,
     *,
-    max_bytes: int = CONSERVATIVE_MAX_BYTES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
 ) -> DeterministicCheckResult:
@@ -411,7 +415,7 @@ async def run_ai_review(
     title: str,
     reference_images: Sequence[str] = (),
     reviewer: VisionReviewer | None = None,
-    max_bytes: int = CONSERVATIVE_MAX_BYTES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
 ) -> AIReviewResult:

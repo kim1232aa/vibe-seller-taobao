@@ -21,6 +21,7 @@ from app.main_3_4.qianniu_spec import (
 )
 from app.main_3_4.review import (
     CONSERVATIVE_MAX_BYTES,
+    DEFAULT_MAX_BYTES,
     MIN_HEIGHT,
     MIN_WIDTH,
     TEXT_OVERLAY_POLICY,
@@ -95,6 +96,7 @@ __all__ = [
     'CONSERVATIVE_MAX_BYTES',
     'DEFAULT_MANUAL_UPLOAD_URL',
     'DEFAULT_MAX_AUTO_RETRIES',
+    'DEFAULT_MAX_BYTES',
     'DeterministicCheckResult',
     'HumanDecision',
     'ItemStateSnapshot',

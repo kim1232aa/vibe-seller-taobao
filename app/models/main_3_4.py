@@ -147,6 +147,13 @@ class Main34Writeback(Base):
     status: Mapped[str] = mapped_column(
         String, nullable=False, default='pending_writeback', index=True
     )
+    gate_resolution: Mapped[str | None] = mapped_column(String, nullable=True)
+    gate_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    manual_upload_url: Mapped[str | None] = mapped_column(
+        SafeText, nullable=True
+    )
+    expected_url: Mapped[str | None] = mapped_column(SafeText, nullable=True)
+    expected_image_id: Mapped[str | None] = mapped_column(String, nullable=True)
     auto_reupload_allowed: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True
     )

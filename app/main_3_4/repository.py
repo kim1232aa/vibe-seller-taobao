@@ -26,7 +26,12 @@ from app.main_3_4.state import (
     ItemStateSnapshot,
     WorkbenchItemStatus,
 )
-from app.main_3_4.writeback import WritebackOutcome
+from app.main_3_4.writeback import (
+    DEFAULT_MANUAL_UPLOAD_URL,
+    MeasuredSlotImage,
+    QianniuItemSnapshot,
+    WritebackOutcome,
+)
 from app.models.main_3_4 import (
     Main34Candidate,
     Main34Item,
@@ -132,12 +137,24 @@ def candidate_to_out(store_id: str, candidate: Main34Candidate) -> CandidateOut:
 
 
 def writeback_to_out(writeback: Main34Writeback) -> WritebackOut:
+    download_url = (
+        f'/api/stores/{writeback.store_id}/main-3-4/candidates/'
+        f'{writeback.candidate_id}/download'
+    )
     return WritebackOut(
         writeback_id=writeback.writeback_id,
         candidate_id=writeback.candidate_id,
         before_snapshot=parse_json_dict(writeback.before_snapshot) or {},
         after_snapshot=parse_json_dict(writeback.after_snapshot) or {},
         status=writeback.status,
+        gate_resolution=writeback.gate_resolution,
+        gate_code=writeback.gate_code,
+        download_url=download_url,
+        manual_upload_url=(
+            writeback.manual_upload_url or DEFAULT_MANUAL_UPLOAD_URL
+        ),
+        expected_url=writeback.expected_url,
+        expected_image_id=writeback.expected_image_id,
         auto_reupload_allowed=writeback.auto_reupload_allowed,
         error=writeback.error,
         created_at=writeback.created_at,
@@ -357,25 +374,243 @@ def has_valid_3_4_image(entries: list[Any]) -> bool:
     return False
 
 
-def resolve_candidate_path(candidate: Main34Candidate) -> Path:
-    raw = candidate.image_path.strip()
-    candidate_path = Path(raw)
-    if candidate_path.is_absolute():
-        return candidate_path
-    if '..' in candidate_path.parts:
+_SKIP_NAMES = frozenset({'.claude', '.mcp.json', 'CLAUDE.md'})
+_AUTHORIZED_SUBDIRS = ('tasks', 'stores', 'main_3_4')
+
+
+def _has_forbidden_segment(parts: tuple[str, ...]) -> bool:
+    return any(
+        not part or part == '..' or part.startswith('.') or part in _SKIP_NAMES
+        for part in parts
+    )
+
+
+def _has_symlink_inside(root: Path, rel_parts: tuple[str, ...]) -> bool:
+    for idx in range(1, len(rel_parts) + 1):
+        if (root / Path(*rel_parts[:idx])).is_symlink():
+            return True
+    return False
+
+
+def _authorized_roots(task_id: str | None) -> list[tuple[Path, Path]]:
+    tasks_unres = VIBE_SELLER_DIR / 'tasks'
+    tasks_res = tasks_unres.resolve()
+    if task_id and task_id.strip():
+        tid = task_id.strip()
+        if (
+            '/' in tid
+            or '\\' in tid
+            or '..' in tid
+            or tid.startswith('.')
+            or tid in _SKIP_NAMES
+        ):
+            raise HTTPException(status_code=400, detail='Invalid task id')
+        unres = tasks_unres / tid
+        if unres.is_symlink():
+            raise HTTPException(status_code=400, detail='Invalid task id')
+        res = unres.resolve()
+        if not res.is_relative_to(tasks_res) or res == tasks_res:
+            raise HTTPException(status_code=400, detail='Invalid task id')
+        return [(unres, res)]
+    roots: list[tuple[Path, Path]] = []
+    for sub in _AUTHORIZED_SUBDIRS:
+        unres = VIBE_SELLER_DIR / sub
+        if not unres.is_symlink():
+            roots.append((unres, unres.resolve()))
+    return roots
+
+
+def contain_candidate_path(
+    raw: str,
+    *,
+    task_id: str | None = None,
+    require_exists: bool = False,
+) -> Path:
+    """Resolve *raw* strictly within authorized workspace directories.
+
+    Mirrors ``app.routers.tasks_files`` (``_safe_task_file`` /
+    ``_contained_result_file``): rejects traversal, dotfiles, symlinks,
+    and paths outside ``tasks/``, ``stores/``, or ``main_3_4/``.
+    """
+    if not (
+        isinstance(raw, str)
+        and 0 < len(raw.strip()) <= 512
+        and '\n' not in raw
+        and '\x00' not in raw
+    ):
         raise HTTPException(
-            status_code=400, detail='Invalid relative candidate image path'
+            status_code=400, detail='Invalid candidate image path'
         )
-    if candidate.task_id:
-        task_rel = (
-            VIBE_SELLER_DIR / 'tasks' / candidate.task_id / candidate_path
+    probe = raw.strip()
+    if len(probe) >= 2 and probe[0] == probe[-1] and probe[0] in ('"', "'"):
+        probe = probe[1:-1].strip()
+    if not probe or '..' in Path(probe).parts:
+        raise HTTPException(
+            status_code=400, detail='Path traversal is not allowed'
         )
-        if task_rel.is_file():
-            return task_rel
-    home_rel = VIBE_SELLER_DIR / candidate_path
-    if home_rel.is_file():
-        return home_rel
-    return candidate_path
+    roots = _authorized_roots(task_id)
+    if not roots:
+        raise HTTPException(
+            status_code=400, detail='No authorized candidate image root'
+        )
+
+    cand_input = Path(probe)
+    target: Path | None = None
+    if cand_input.is_absolute():
+        if cand_input.is_symlink():
+            raise HTTPException(
+                status_code=400,
+                detail='Symlinks are not allowed in candidate image paths',
+            )
+        try:
+            resolved = cand_input.resolve()
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400, detail='Invalid candidate image path'
+            ) from exc
+        for unres_root, res_root in roots:
+            if resolved.is_relative_to(res_root) and resolved != res_root:
+                rel_res = resolved.relative_to(res_root).parts
+                if _has_forbidden_segment(rel_res):
+                    raise HTTPException(
+                        status_code=400, detail='Invalid candidate image path'
+                    )
+                if cand_input.is_relative_to(
+                    unres_root
+                ) and _has_symlink_inside(
+                    unres_root, cand_input.relative_to(unres_root).parts
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            'Symlinks are not allowed in candidate image paths'
+                        ),
+                    )
+                if cand_input.is_relative_to(res_root) and _has_symlink_inside(
+                    res_root, cand_input.relative_to(res_root).parts
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            'Symlinks are not allowed in candidate image paths'
+                        ),
+                    )
+                target = resolved
+                break
+        if target is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    'Candidate image path must stay inside an authorized '
+                    'workspace directory'
+                ),
+            )
+    else:
+        rel = probe[2:] if probe.startswith('./') else probe
+        rel_path = Path(rel)
+        if not rel_path.parts or _has_forbidden_segment(rel_path.parts):
+            raise HTTPException(
+                status_code=400, detail='Invalid relative candidate image path'
+            )
+        chosen = roots[-1]
+        if len(roots) > 1:
+            for root_pair in roots:
+                probe_path = root_pair[0] / rel_path
+                if (
+                    probe_path.is_symlink()
+                    or probe_path.exists()
+                    or (root_pair[0] / rel_path.parts[0]).exists()
+                ):
+                    chosen = root_pair
+                    break
+        unres_root, res_root = chosen
+        if _has_symlink_inside(unres_root, rel_path.parts):
+            raise HTTPException(
+                status_code=400,
+                detail='Symlinks are not allowed in candidate image paths',
+            )
+        try:
+            resolved = (unres_root / rel_path).resolve()
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400, detail='Invalid candidate image path'
+            ) from exc
+        if not resolved.is_relative_to(res_root) or resolved == res_root:
+            raise HTTPException(
+                status_code=400, detail='Invalid candidate image path'
+            )
+        if _has_forbidden_segment(resolved.relative_to(res_root).parts):
+            raise HTTPException(
+                status_code=400, detail='Invalid candidate image path'
+            )
+        target = resolved
+
+    if require_exists and not target.is_file():
+        raise HTTPException(
+            status_code=404, detail='Candidate image file not found'
+        )
+    return target
+
+
+def resolve_candidate_path(
+    candidate: Main34Candidate,
+    *,
+    require_exists: bool = False,
+) -> Path:
+    """Resolve an attached candidate path within authorized workspace roots."""
+    return contain_candidate_path(
+        candidate.image_path,
+        task_id=candidate.task_id,
+        require_exists=require_exists,
+    )
+
+
+def baseline_before_snapshot(
+    store: Store,
+    item: Main34Item,
+    writeback: Main34Writeback | None,
+) -> QianniuItemSnapshot:
+    """Return stored writeback pre-snapshot or item's scanned 3:4 baseline."""
+    if writeback is not None and writeback.before_snapshot:
+        raw = parse_json_dict(writeback.before_snapshot) or {}
+        if any(k in raw for k in ('item_id', 'images_3_4', 'empty_slot_count')):
+            try:
+                return QianniuItemSnapshot.model_validate(raw)
+            except ValueError:
+                pass
+    scanned_images: list[MeasuredSlotImage] = []
+    for entry in parse_json_list(item.current_3_4_images):
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get('url') or entry.get('src') or entry.get('picture_path')
+        if not isinstance(url, str) or not url.strip():
+            continue
+        scanned_images.append(
+            MeasuredSlotImage(
+                url=url,
+                width=(
+                    entry.get('width')
+                    if isinstance(entry.get('width'), int)
+                    else None
+                ),
+                height=(
+                    entry.get('height')
+                    if isinstance(entry.get('height'), int)
+                    else None
+                ),
+                image_id=(
+                    entry.get('image_id')
+                    if isinstance(entry.get('image_id'), str)
+                    else None
+                ),
+            )
+        )
+    return QianniuItemSnapshot(
+        store_name=store.name,
+        item_id=item.item_id,
+        title=item.title,
+        images_3_4=tuple(scanned_images),
+    )
 
 
 def writeback_action_response(
