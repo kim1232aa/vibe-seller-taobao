@@ -25,6 +25,7 @@ from app.browser.taobao_auth import (
     Cookie,
     PlatformSpec,
     domain_matches,
+    platform_of,
 )
 
 _MAGIC = b'VIBE-AES256-GCM\x01'
@@ -506,3 +507,16 @@ async def restore_session_cookies(
             'Could not restore browser cookies'
         ) from None
     return len(missing)
+
+
+def store_taobao_platforms(raw_platforms: str | None) -> list[str]:
+    """Filter a serialized ``Store.platforms`` field to managed sellers."""
+    try:
+        parsed = json.loads(raw_platforms) if raw_platforms else []
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [
+        p for p in parsed if isinstance(p, str) and platform_of(p) is not None
+    ]

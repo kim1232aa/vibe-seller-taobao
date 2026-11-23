@@ -556,12 +556,12 @@ class TestManagerBusyAndKeepaliveTab:
 
 class TestManagerTaobaoPlatforms:
     def test_taobao_platforms_from_store(self):
-        assert manager_mod.taobao_platforms(
-            _Store('s', ['amazon', 'taobao', 'tmall'])
+        assert cookie_vault.store_taobao_platforms(
+            json.dumps(['amazon', 'taobao', 'tmall'])
         ) == ['taobao', 'tmall']
 
     def test_invalid_json_yields_empty(self):
-        assert manager_mod.taobao_platforms(_Store('s', '{broken')) == []
+        assert cookie_vault.store_taobao_platforms('{broken') == []
 
     def test_no_platforms_yields_empty(self):
-        assert manager_mod.taobao_platforms(_Store('s', None)) == []
+        assert cookie_vault.store_taobao_platforms(None) == []

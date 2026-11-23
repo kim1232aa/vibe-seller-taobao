@@ -171,17 +171,9 @@ def apply_check_result(
 
 def managed_platforms(store) -> list[str]:
     """Store platforms that have a seller spec (taobao/tmall/ali1688)."""
-    try:
-        platforms = json.loads(store.platforms) if store.platforms else []
-    except ValueError:
-        return []
-    if not isinstance(platforms, list):
-        return []
-    return [
-        p
-        for p in platforms
-        if isinstance(p, str) and taobao_auth.platform_of(p) is not None
-    ]
+    return cookie_vault.store_taobao_platforms(
+        getattr(store, 'platforms', None)
+    )
 
 
 def store_slot_index(store, stores: list) -> int:
@@ -411,3 +403,19 @@ async def keepalive_tick() -> int:
                 await close()
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug('Keepalive tab close failed: %s', e)
+
+
+def register_taobao_keepalive(scheduler) -> None:
+    """Register the 20s Taobao-family login keepalive heartbeat job."""
+    scheduler.add_job(
+        keepalive_tick,
+        'interval',
+        seconds=20,
+        id='taobao_keepalive',
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    logger.info(
+        'Taobao keepalive tick registered (every 20 s, 120s slot grace)'
+    )

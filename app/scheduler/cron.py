@@ -34,6 +34,7 @@ from app.scheduler.heartbeat import register_install_heartbeat
 from app.scheduler.plan_reaper import reap_stuck_planning_tasks
 from app.scheduler.queue_reconciler import register_queue_reconciler
 from app.scheduler.stall_reaper import reap_stalled_running_tasks
+from app.scheduler.taobao_keepalive import register_taobao_keepalive
 from app.scheduler.task_cleanup import cleanup_old_tasks
 from app.scheduler.task_queue import task_queue_scheduler
 from app.scheduler.waiting import check_waiting_tasks
@@ -70,34 +71,7 @@ def start_scheduler():
     _register_task_cleanup()
     register_install_heartbeat(scheduler)
     register_ai_setup_check(scheduler)
-    _register_taobao_keepalive()
-
-
-def _register_taobao_keepalive():
-    """Add the periodic Taobao-family login keepalive tick.
-
-    Runs every 20 seconds (matching the reference scheduler heartbeat)
-    so a 120-second slot grace window is never missed. The tick itself
-    is cheap: it checks per-store slot state and only touches stores
-    whose staggered daily slot is due AND whose browser is running and
-    idle. See app/scheduler/taobao_keepalive.py.
-    """
-    from app.scheduler.taobao_keepalive import (  # noqa: PLC0415
-        keepalive_tick,
-    )
-
-    scheduler.add_job(
-        keepalive_tick,
-        'interval',
-        seconds=20,
-        id='taobao_keepalive',
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-    )
-    logger.info(
-        'Taobao keepalive tick registered (every 20 s, 120s slot grace)'
-    )
+    register_taobao_keepalive(scheduler)
 
 
 def _register_waiting_checker():
