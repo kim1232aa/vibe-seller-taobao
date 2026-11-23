@@ -10,10 +10,12 @@ fake sender 用 ``time.monotonic`` 记录每次 ``CDPSession.send`` 的调用，
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
 
+import app.browser.taobao_slider as taobao_slider
 from app.browser.taobao_slider import (
     KNOB_SELECTORS,
     SLIDER_DRAG_VARIANTS,
@@ -38,6 +40,15 @@ pytestmark = pytest.mark.unit
 async def _noop_sleep(_seconds: float) -> None:
     """No-op sleep：单测断言里不做真实等待。"""
     return None
+
+
+def _recording_sleep(recorded):
+    """记录每次 sleep 收到的毫秒数，不做真实等待。"""
+
+    async def sleep(ms: float) -> None:
+        recorded.append(ms)
+
+    return sleep
 
 
 def _fake_cdp(calls: list[dict], script: dict):
@@ -277,6 +288,129 @@ async def test_solve_slider_never_fabricates_cleared_when_knob_remains():
     dispatched = [c for c in calls if c['method'] == 'Input.dispatchMouseEvent']
     assert dispatched
     assert all('buttons' in c['params'] for c in dispatched)
+
+
+async def test_solve_slider_emits_exact_event_sequence_and_sleep_ms():
+    """断言完整事件序列与参数形状，以及注入 sleep 收到的参考毫秒数。
+
+    这一条若有人把默认 sleep 改回裸 ``asyncio.sleep``（吃秒）而调用点仍传
+    毫秒，会在这里直接暴露：sleep 记录仍应是 140/90/…/400，而不是被换算。
+    """
+    calls: list[dict] = []
+    sleeps: list[float] = []
+    send = _fake_cdp(
+        calls,
+        {
+            'Runtime.evaluate': lambda _p: _evaluate(_probe(found=True)),
+            'Page.getFrameTree': lambda _p: _frame_tree(),
+            'Page.createIsolatedWorld': _isolated_world,
+            'Input.dispatchMouseEvent': lambda _p: {},
+        },
+    )
+    await solve_slider(send, [], sleep=_recording_sleep(sleeps))
+
+    dispatched = [c['params'] for c in calls if c['method'] == 'Input.dispatchMouseEvent']
+    # 三套参数各产生一轮完整拖拽：pre-move(×2) + pressed + n 步 move +
+    # 收尾 move + released = n + 5 个事件。
+    dense_slow = dispatched[0 : SLIDER_VARIANTS[0]['steps'] + 5]
+    dense_fast = dispatched[
+        SLIDER_VARIANTS[0]['steps'] + 5 :
+        SLIDER_VARIANTS[0]['steps'] + 5 + SLIDER_VARIANTS[1]['steps'] + 5
+    ]
+    coarse = dispatched[
+        SLIDER_VARIANTS[0]['steps'] + 5 + SLIDER_VARIANTS[1]['steps'] + 5 :
+    ]
+    assert len(dense_fast) == SLIDER_VARIANTS[1]['steps'] + 5
+    assert len(coarse) == SLIDER_VARIANTS[2]['steps'] + 5
+
+    # 起点：轨道 390 宽、滑块 42 宽、无偏移 → start.x = 0 + 0 + 21 = 21，
+    # start.y = 0 + 0 + 17 = 17；distance = 390 - 42 - 2 = 346。
+    sx, sy = 21, 17
+    for segment, variant in zip(
+        (dense_slow, dense_fast, coarse), SLIDER_VARIANTS, strict=True
+    ):
+        total = 346 + variant['overshoot']
+        assert segment[0] == {
+            'type': 'mouseMoved',
+            'x': sx - 3,
+            'y': sy - 2,
+            'button': 'none',
+            'buttons': 0,
+            'clickCount': 0,
+        }
+        assert segment[1] == {
+            'type': 'mouseMoved',
+            'x': sx,
+            'y': sy,
+            'button': 'none',
+            'buttons': 0,
+            'clickCount': 0,
+        }
+        assert segment[2] == {
+            'type': 'mousePressed',
+            'x': sx,
+            'y': sy,
+            'button': 'left',
+            'buttons': 1,
+            'clickCount': 1,
+        }
+        # 每步 mouseMoved 都按住左键（buttons 1），x 单调向右（先快后慢）。
+        stream = segment[3:-2]
+        assert all(
+            p['type'] == 'mouseMoved'
+            and p['button'] == 'left'
+            and p['buttons'] == 1
+            and p['clickCount'] == 0
+            for p in stream
+        )
+        xs = [p['x'] for p in stream]
+        assert xs == sorted(xs)
+        assert xs[-1] == sx + total
+        # 收尾 move 与 released 落在 overshoot 后的终点。
+        assert segment[-2] == {
+            'type': 'mouseMoved',
+            'x': sx + total,
+            'y': sy,
+            'button': 'left',
+            'buttons': 1,
+            'clickCount': 0,
+        }
+        assert segment[-1] == {
+            'type': 'mouseReleased',
+            'x': sx + total,
+            'y': sy,
+            'button': 'left',
+            'buttons': 0,
+            'clickCount': 1,
+        }
+
+    # 每套参数的 sleep 序列：pre-move 140、90；每步 stepMs（>0 才发）；
+    # hold；轮询 400×8。
+    expected_sleeps: list[float] = []
+    for variant in SLIDER_VARIANTS:
+        expected_sleeps.append(140)
+        expected_sleeps.append(90)
+        if variant['stepMs'] > 0:
+            expected_sleeps.extend([float(variant['stepMs'])] * variant['steps'])
+        expected_sleeps.append(float(variant['holdMs']))
+        expected_sleeps.extend([400.0] * 8)
+    assert sleeps == expected_sleeps
+    assert sleeps[0] == 140
+    assert sleeps[1] == 90
+    assert 250 in sleeps
+    assert 400 in sleeps
+
+
+async def test_sleep_ms_converts_milliseconds_to_seconds(monkeypatch):
+    """默认 sleep 的换算层：``_sleep_ms(140)`` 必须把 140ms 换算成 0.14s。"""
+    seen: list[float] = []
+
+    async def fake_asyncio_sleep(seconds: float) -> None:
+        seen.append(seconds)
+
+    monkeypatch.setattr(asyncio, 'sleep', fake_asyncio_sleep)
+    await taobao_slider._sleep_ms(140)
+    assert seen == [0.14]
 
 
 async def test_solve_slider_reports_cleared_only_when_knob_gone():

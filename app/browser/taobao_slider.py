@@ -15,9 +15,16 @@
 * 一套登录最多试三套参数（dense-slow / dense-fast / coarse），试完仍不
   消失就停，不再加试。
 
+诚实声明：本移植只把参考实现的算法与判定语义原样搬过来，**没有**真实淘宝
+账号、没有可复现的 punish 页、也没有实时浏览器，因此「真实拖拽是否通过风
+控」「frame 坐标在真机 punish 页是否打准」「三套参数是否真像参考项目真机
+实测那样第三套通过」都无法在本仓库环境离线验证。可离线验证的只有纯函数与
+frame 遍历/判定语义；不声称真实拖拽成功。
+
 传输层：Playwright 的 ``CDPSession.send`` 通过 ``send`` 参数注入（协议为
 ``send(method, params) -> dict``），因此测试可传 fake sender，本模块本身不
-依赖 playwright。``sleep`` 同样注入，默认 ``asyncio.sleep``，测试可传 no-op。
+依赖 playwright。``sleep`` 同样注入：默认是 ``_sleep_ms``（参数按参考文件的
+毫秒数原样传入，内部换算成秒），测试可传 no-op 避免真实等待。
 """
 
 from __future__ import annotations
@@ -31,8 +38,19 @@ from urllib.parse import urljoin, urlparse
 
 # Playwright ``CDPSession.send(method, params) -> dict``，注入以便测试替换。
 CdpSend = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
-# 睡眠注入：默认 asyncio.sleep，测试传 no-op 避免真实等待。
+# 睡眠注入：参数是毫秒，默认由 ``_sleep_ms`` 换算成秒；测试传 no-op。
 Sleep = Callable[[float], Awaitable[None]]
+
+
+async def _sleep_ms(ms: float) -> None:
+    """按毫秒睡眠：调用点沿用参考文件的毫秒数，内部换算成秒。
+
+    参考实现 ``page.waitForTimeout(ms)`` 吃毫秒，而 ``asyncio.sleep`` 吃秒。
+    这一层换算保证移植保持 1:1（调用点不改成小数秒），又不把默认路径放大
+    1000 倍。
+    """
+    await asyncio.sleep(ms / 1000.0)
+
 
 # 滑块按钮的候选选择器（先精确后宽泛）。
 KNOB_SELECTORS = [
@@ -581,7 +599,7 @@ async def _dispatch_mouse_event(
 async def solve_slider(
     send: CdpSend,
     hints: Any = None,
-    sleep: Sleep = asyncio.sleep,
+    sleep: Sleep = _sleep_ms,
 ) -> dict[str, Any]:
     """滑一次滑块，按三套参数依次尝试；``cleared`` 只在滑块消失时置真。
 
