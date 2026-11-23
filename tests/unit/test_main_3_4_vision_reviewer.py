@@ -180,6 +180,7 @@ async def test_preamble_then_fenced_pass_maps_to_pass(tmp_path):
 
 
 async def test_refusal_that_quotes_a_pass_json_is_needs_human(tmp_path):
+    """(f) Refusal prose quoting a PASS JSON object stays NEEDS_HUMAN."""
     quoted = (
         '我无法看到图片，不能审核。示例格式：'
         '{"verdict":"PASS","text_seen":["A类","3条装"],'
@@ -359,6 +360,108 @@ async def test_genuine_reject_with_observation(tmp_path):
     out = await _reviewer(client).inspect(_vin(tmp_path))
     assert out.verdict is AV.REJECT
     assert out.reasons
+
+
+# Tower-measured magpie body (2026-11-24 real HTTP): reject + empty
+# text_seen/product, but concrete reasons and filled checks. Asymmetry:
+# PASS still needs a positive observation; REJECT may trust reasons once
+# prompt_tokens prove the image was ingested.
+_TOWER_REJECT_NO_PRODUCT = {
+    'verdict': 'reject',
+    'text_seen': [],
+    'product': '',
+    'reasons': [
+        'Image shows snowy mountain landscape under a starry sky',
+        'No product or widget visible',
+    ],
+    'checks': {
+        'subject_intact': False,
+        'same_product': False,
+        'appearance_consistent': False,
+        'text_matches_original': False,
+        'no_extra_items': True,
+        'no_prohibited_overlay': True,
+        'no_artifacts': True,
+    },
+}
+
+
+async def test_reject_empty_product_with_reasons_and_ingest_is_reject(
+    tmp_path,
+):
+    """(a) Blind-empty gate must not swallow a grounded REJECT."""
+    client = _FakeClient(
+        response=_chat(
+            json.dumps(_TOWER_REJECT_NO_PRODUCT, ensure_ascii=False),
+            prompt_tokens=4252,
+        )
+    )
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.REJECT
+    assert out.verdict is not AV.NEEDS_HUMAN
+    assert 'blind_empty_json' not in out.reasons
+    assert any('snowy mountain' in r for r in out.reasons)
+
+
+async def test_reject_empty_product_with_low_tokens_is_needs_human(tmp_path):
+    """(b) Reasons without image ingest still cannot become REJECT."""
+    client = _FakeClient(
+        response=_chat(
+            json.dumps(_TOWER_REJECT_NO_PRODUCT, ensure_ascii=False),
+            prompt_tokens=127,
+        )
+    )
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.REJECT
+    assert out.verdict is not AV.PASS
+    assert 'image_not_ingested' in out.reasons
+
+
+async def test_pass_without_observation_stays_needs_human_at_4252(tmp_path):
+    """(c) Asymmetry must not relax PASS: no text/product => NEEDS_HUMAN."""
+    body = {
+        'verdict': 'pass',
+        'text_seen': [],
+        'product': '',
+        'reasons': [],
+    }
+    client = _FakeClient(response=_chat(json.dumps(body), prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+    assert 'blind_empty_json' in out.reasons
+
+
+async def test_pass_with_text_seen_and_4252_tokens_still_passes(tmp_path):
+    """(d) Grounded PASS with ingest tokens must not regress."""
+    body = {
+        'verdict': 'pass',
+        'text_seen': ['限时特惠'],
+        'product': '',
+        'reasons': [],
+    }
+    client = _FakeClient(
+        response=_chat(json.dumps(body, ensure_ascii=False), prompt_tokens=4252)
+    )
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
+
+
+async def test_reject_without_reasons_or_observation_is_needs_human(tmp_path):
+    """(e) REJECT with no reasons and no product/text is still no evidence."""
+    body = {
+        'verdict': 'reject',
+        'text_seen': [],
+        'product': '',
+        'reasons': [],
+    }
+    client = _FakeClient(response=_chat(json.dumps(body), prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.REJECT
+    assert out.verdict is not AV.PASS
+    assert 'blind_empty_json' in out.reasons
 
 
 async def test_pass_without_observation_never_maps_to_pass(tmp_path):
