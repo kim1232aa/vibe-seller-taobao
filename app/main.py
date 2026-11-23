@@ -58,6 +58,7 @@ from app.routers.dida365_oauth import (
 from app.routers.email_accounts import router as email_accounts_router
 from app.routers.email_polling import router as email_polling_router
 from app.routers.events import router as events_router
+from app.routers.main_3_4 import router as main_3_4_router
 from app.routers.profiles import router as profiles_router
 from app.routers.schedule_review import router as schedule_review_router
 from app.routers.schedules import router as schedules_router
@@ -441,6 +442,7 @@ app.include_router(chat_bots_router)
 app.include_router(cli_integrations_router)
 app.include_router(system_router)
 app.include_router(vision_router)
+app.include_router(main_3_4_router)
 # Hosted MCP endpoint for external agents (see app/agent_mcp/). Mounted
 # AFTER the REST routers so /api/mcp is matched by its own route and
 # never by the SPA fallback.
