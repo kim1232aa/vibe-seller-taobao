@@ -59,7 +59,11 @@ def _fake_cdp(calls: list[dict], script: dict):
     """
 
     async def send(method, params):
-        calls.append({'t': time.monotonic(), 'method': method, 'params': params})
+        calls.append({
+            't': time.monotonic(),
+            'method': method,
+            'params': params,
+        })
         if method in script:
             return script[method](params)
         raise RuntimeError(f'fake-cdp: unexpected method {method}')
@@ -119,12 +123,38 @@ def test_constants_match_reference():
         '[id^="nc_"][id$="_n1z"]',
         '.btn_slide',
     ]
-    assert TRACK_SELECTORS == ['#nc_1_n1t', '.nc_scale', '#nc_1_wrapper', '.nc-container']
+    assert TRACK_SELECTORS == [
+        '#nc_1_n1t',
+        '.nc_scale',
+        '#nc_1_wrapper',
+        '.nc-container',
+    ]
     assert SLIDER_DRAG_VARIANTS is SLIDER_VARIANTS
     assert SLIDER_VARIANTS == [
-        {'label': 'dense-slow', 'steps': 90, 'stepMs': 12, 'jitter': 2, 'overshoot': 8, 'holdMs': 250},
-        {'label': 'dense-fast', 'steps': 150, 'stepMs': 0, 'jitter': 1, 'overshoot': 0, 'holdMs': 180},
-        {'label': 'coarse', 'steps': 40, 'stepMs': 25, 'jitter': 1, 'overshoot': 6, 'holdMs': 200},
+        {
+            'label': 'dense-slow',
+            'steps': 90,
+            'stepMs': 12,
+            'jitter': 2,
+            'overshoot': 8,
+            'holdMs': 250,
+        },
+        {
+            'label': 'dense-fast',
+            'steps': 150,
+            'stepMs': 0,
+            'jitter': 1,
+            'overshoot': 0,
+            'holdMs': 180,
+        },
+        {
+            'label': 'coarse',
+            'steps': 40,
+            'stepMs': 25,
+            'jitter': 1,
+            'overshoot': 6,
+            'holdMs': 200,
+        },
     ]
 
 
@@ -165,17 +195,46 @@ def test_flatten_frame_tree_with_parents():
 
 def test_pick_child_iframe_by_pathname_then_largest_area():
     frames = [
-        {'left': 1135, 'top': 243, 'w': 456, 'h': 603, 'src': 'https://havanalogin.taobao.com/mini_login.htm?x=1'},
-        {'left': 0, 'top': 0, 'w': 0, 'h': 0, 'src': 'https://assets.example.com/page/io.html'},
+        {
+            'left': 1135,
+            'top': 243,
+            'w': 456,
+            'h': 603,
+            'src': 'https://havanalogin.taobao.com/mini_login.htm?x=1',
+        },
+        {
+            'left': 0,
+            'top': 0,
+            'w': 0,
+            'h': 0,
+            'src': 'https://assets.example.com/page/io.html',
+        },
     ]
-    hit = pick_child_iframe(frames, 'https://havanalogin.taobao.com/mini_login.htm?lang=zh_CN')
+    hit = pick_child_iframe(
+        frames, 'https://havanalogin.taobao.com/mini_login.htm?lang=zh_CN'
+    )
     assert hit['left'] == 1135
     # 小尺寸验证码框按 pathname 命中（390x34 也要命中）。
     small = [
-        {'left': 33, 'top': 259, 'w': 390, 'h': 34, 'src': 'https://havanalogin.taobao.com/newlogin/_____tmd_____/punish'},
-        {'left': 0, 'top': 0, 'w': 300, 'h': 40, 'src': 'https://example.invalid/other.html'},
+        {
+            'left': 33,
+            'top': 259,
+            'w': 390,
+            'h': 34,
+            'src': 'https://havanalogin.taobao.com/newlogin/_____tmd_____/punish',
+        },
+        {
+            'left': 0,
+            'top': 0,
+            'w': 300,
+            'h': 40,
+            'src': 'https://example.invalid/other.html',
+        },
     ]
-    hit2 = pick_child_iframe(small, 'https://havanalogin.taobao.com/newlogin/login.do/_____tmd_____/punish?x5step=2')
+    hit2 = pick_child_iframe(
+        small,
+        'https://havanalogin.taobao.com/newlogin/login.do/_____tmd_____/punish?x5step=2',
+    )
     assert hit2['w'] == 390
 
 
@@ -191,7 +250,10 @@ def test_accumulate_frame_offset_sums_every_layer():
 
 
 def test_drag_plan_and_moves_match_reference_math():
-    probe = _probe(knob={'x': 0, 'y': 0, 'w': 42, 'h': 34}, track={'x': 0, 'y': 0, 'w': 390, 'h': 34})
+    probe = _probe(
+        knob={'x': 0, 'y': 0, 'w': 42, 'h': 34},
+        track={'x': 0, 'y': 0, 'w': 390, 'h': 34},
+    )
     offset = {'left': 1168, 'top': 502, 'scrollX': 0, 'scrollY': 0}
     variant = SLIDER_DRAG_VARIANTS[0]
     plan = slider_drag_plan(probe, offset, variant)
@@ -208,8 +270,15 @@ def test_drag_plan_and_moves_match_reference_math():
 
 
 def test_trajectory_is_deterministic_and_eased_with_final_zero_jitter():
-    probe = _probe(knob={'x': 10, 'y': 20, 'w': 42, 'h': 34}, track={'x': 0, 'y': 0, 'w': 390, 'h': 34})
-    plan = slider_drag_plan(probe, {'left': 0, 'top': 0, 'scrollX': 0, 'scrollY': 0}, SLIDER_DRAG_VARIANTS[0])
+    probe = _probe(
+        knob={'x': 10, 'y': 20, 'w': 42, 'h': 34},
+        track={'x': 0, 'y': 0, 'w': 390, 'h': 34},
+    )
+    plan = slider_drag_plan(
+        probe,
+        {'left': 0, 'top': 0, 'scrollX': 0, 'scrollY': 0},
+        SLIDER_DRAG_VARIANTS[0],
+    )
     moves_a = slider_drag_moves(plan, SLIDER_DRAG_VARIANTS[0])
     moves_b = slider_drag_moves(plan, SLIDER_DRAG_VARIANTS[0])
     assert moves_a == moves_b
@@ -221,7 +290,10 @@ def test_trajectory_is_deterministic_and_eased_with_final_zero_jitter():
 
 def test_geometry_clamps_distance_to_at_least_40_when_track_minus_knob_small():
     # 轨道比滑块还窄：distance 也要被夹到 40。
-    probe = _probe(knob={'x': 0, 'y': 0, 'w': 100, 'h': 34}, track={'x': 0, 'y': 0, 'w': 60, 'h': 34})
+    probe = _probe(
+        knob={'x': 0, 'y': 0, 'w': 100, 'h': 34},
+        track={'x': 0, 'y': 0, 'w': 60, 'h': 34},
+    )
     plan = slider_drag_plan(probe, {}, SLIDER_DRAG_VARIANTS[0])
     assert plan['distance'] == 40
 
@@ -239,11 +311,34 @@ def test_drag_plan_returns_none_when_probe_missing_knob_or_track():
 def test_event_params_pressed_move_released_shape():
     point = {'x': 1189, 'y': 519}
     down = slider_event_params('mousePressed', point)
-    assert down == {'type': 'mousePressed', 'x': 1189, 'y': 519, 'button': 'left', 'buttons': 1, 'clickCount': 1}
-    move = slider_event_params('mouseMoved', {'x': 1200, 'y': 519}, {'button': 'left', 'buttons': 1})
-    assert move == {'type': 'mouseMoved', 'x': 1200, 'y': 519, 'button': 'left', 'buttons': 1, 'clickCount': 0}
+    assert down == {
+        'type': 'mousePressed',
+        'x': 1189,
+        'y': 519,
+        'button': 'left',
+        'buttons': 1,
+        'clickCount': 1,
+    }
+    move = slider_event_params(
+        'mouseMoved', {'x': 1200, 'y': 519}, {'button': 'left', 'buttons': 1}
+    )
+    assert move == {
+        'type': 'mouseMoved',
+        'x': 1200,
+        'y': 519,
+        'button': 'left',
+        'buttons': 1,
+        'clickCount': 0,
+    }
     up = slider_event_params('mouseReleased', point)
-    assert up == {'type': 'mouseReleased', 'x': 1189, 'y': 519, 'button': 'left', 'buttons': 0, 'clickCount': 1}
+    assert up == {
+        'type': 'mouseReleased',
+        'x': 1189,
+        'y': 519,
+        'button': 'left',
+        'buttons': 0,
+        'clickCount': 1,
+    }
 
 
 # -- probe 入口 -----------------------------------------------------------------
@@ -284,7 +379,11 @@ async def test_solve_slider_never_fabricates_cleared_when_knob_remains():
     assert result['cleared'] is False
     assert result['reason'] == 'slider-not-cleared'
     assert len(result['attempts']) == len(SLIDER_VARIANTS)
-    assert [a['variant'] for a in result['attempts']] == ['dense-slow', 'dense-fast', 'coarse']
+    assert [a['variant'] for a in result['attempts']] == [
+        'dense-slow',
+        'dense-fast',
+        'coarse',
+    ]
     dispatched = [c for c in calls if c['method'] == 'Input.dispatchMouseEvent']
     assert dispatched
     assert all('buttons' in c['params'] for c in dispatched)
@@ -309,13 +408,17 @@ async def test_solve_slider_emits_exact_event_sequence_and_sleep_ms():
     )
     await solve_slider(send, [], sleep=_recording_sleep(sleeps))
 
-    dispatched = [c['params'] for c in calls if c['method'] == 'Input.dispatchMouseEvent']
+    dispatched = [
+        c['params'] for c in calls if c['method'] == 'Input.dispatchMouseEvent'
+    ]
     # 三套参数各产生一轮完整拖拽：pre-move(×2) + pressed + n 步 move +
     # 收尾 move + released = n + 5 个事件。
     dense_slow = dispatched[0 : SLIDER_VARIANTS[0]['steps'] + 5]
     dense_fast = dispatched[
-        SLIDER_VARIANTS[0]['steps'] + 5 :
-        SLIDER_VARIANTS[0]['steps'] + 5 + SLIDER_VARIANTS[1]['steps'] + 5
+        SLIDER_VARIANTS[0]['steps'] + 5 : SLIDER_VARIANTS[0]['steps']
+        + 5
+        + SLIDER_VARIANTS[1]['steps']
+        + 5
     ]
     coarse = dispatched[
         SLIDER_VARIANTS[0]['steps'] + 5 + SLIDER_VARIANTS[1]['steps'] + 5 :
@@ -391,7 +494,9 @@ async def test_solve_slider_emits_exact_event_sequence_and_sleep_ms():
         expected_sleeps.append(140)
         expected_sleeps.append(90)
         if variant['stepMs'] > 0:
-            expected_sleeps.extend([float(variant['stepMs'])] * variant['steps'])
+            expected_sleeps.extend(
+                [float(variant['stepMs'])] * variant['steps']
+            )
         expected_sleeps.append(float(variant['holdMs']))
         expected_sleeps.extend([400.0] * 8)
     assert sleeps == expected_sleeps
@@ -421,14 +526,22 @@ async def test_solve_slider_reports_cleared_only_when_knob_gone():
     def probe_expression():
         state['probes'] += 1
         # 前两次探测 found（入口 + 变体循环 fresh），松手后轮询 not found。
-        return _probe(found=True) if state['probes'] <= 2 else _probe(found=False)
+        return (
+            _probe(found=True) if state['probes'] <= 2 else _probe(found=False)
+        )
 
     def evaluate(params):
         expression = params.get('expression') or ''
         if '#nc_1_n1z' in expression:
             return _evaluate(probe_expression())
         # iframe 列表表达式（单根 frame 下不会被调用）。
-        return _evaluate({'ok': True, 'found': False, 'scrollX': 0, 'scrollY': 0, 'frames': []})
+        return _evaluate({
+            'ok': True,
+            'found': False,
+            'scrollX': 0,
+            'scrollY': 0,
+            'frames': [],
+        })
 
     send = _fake_cdp(
         calls,
@@ -463,7 +576,13 @@ async def test_solve_slider_stops_after_three_attempts_and_records_each():
     result = await solve_slider(send, [], sleep=_noop_sleep)
     assert len(result['attempts']) == 3
     for attempt in result['attempts']:
-        assert set(attempt) >= {'variant', 'start', 'distance', 'steps', 'after'}
+        assert set(attempt) >= {
+            'variant',
+            'start',
+            'distance',
+            'steps',
+            'after',
+        }
         assert attempt['distance'] >= 40
         assert attempt['steps'] >= 8
         assert attempt['after']['found'] is True

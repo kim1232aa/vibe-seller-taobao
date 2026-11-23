@@ -69,9 +69,30 @@ TRACK_SELECTORS = ['#nc_1_n1t', '.nc_scale', '#nc_1_wrapper', '.nc-container']
 #   3) 90 步 × 12ms、纵向抖动 2px、越过轨道 8px、松手前停 250ms —— 通过。
 # 所以从「密、慢一点、略超出」这套开始，失败再依次换更快的与更粗的。
 SLIDER_VARIANTS = [
-    {'label': 'dense-slow', 'steps': 90, 'stepMs': 12, 'jitter': 2, 'overshoot': 8, 'holdMs': 250},
-    {'label': 'dense-fast', 'steps': 150, 'stepMs': 0, 'jitter': 1, 'overshoot': 0, 'holdMs': 180},
-    {'label': 'coarse', 'steps': 40, 'stepMs': 25, 'jitter': 1, 'overshoot': 6, 'holdMs': 200},
+    {
+        'label': 'dense-slow',
+        'steps': 90,
+        'stepMs': 12,
+        'jitter': 2,
+        'overshoot': 8,
+        'holdMs': 250,
+    },
+    {
+        'label': 'dense-fast',
+        'steps': 150,
+        'stepMs': 0,
+        'jitter': 1,
+        'overshoot': 0,
+        'holdMs': 180,
+    },
+    {
+        'label': 'coarse',
+        'steps': 40,
+        'stepMs': 25,
+        'jitter': 1,
+        'overshoot': 6,
+        'holdMs': 200,
+    },
 ]
 
 # 原文件的别名导出：ego 端与测试共用同一套参数（顺序即优先级）。
@@ -134,10 +155,9 @@ def slider_probe_expression() -> str:
     作为「找到、可以停」的信号，这里若恒为 true，就会停在第一个 frame 而错过
     验证码那一层。
     """
-    return (
-        _PROBE_TEMPLATE.replace('__KNOB__', json.dumps(KNOB_SELECTORS))
-        .replace('__TRACK__', json.dumps(TRACK_SELECTORS))
-    )
+    return _PROBE_TEMPLATE.replace(
+        '__KNOB__', json.dumps(KNOB_SELECTORS)
+    ).replace('__TRACK__', json.dumps(TRACK_SELECTORS))
 
 
 def iframe_rects_expression() -> str:
@@ -199,15 +219,13 @@ def flatten_frame_tree_with_parents(
         return out
     frame = node['frame']
     frame_id = str(frame.get('id') or '')
-    out.append(
-        {
-            'id': frame_id,
-            'url': str(frame.get('url') or ''),
-            'name': str(frame.get('name') or ''),
-            'depth': depth,
-            'parentId': str(parent_id or ''),
-        }
-    )
+    out.append({
+        'id': frame_id,
+        'url': str(frame.get('url') or ''),
+        'name': str(frame.get('name') or ''),
+        'depth': depth,
+        'parentId': str(parent_id or ''),
+    })
     for child in node.get('childFrames') or []:
         flatten_frame_tree_with_parents(child, out, depth + 1, frame_id)
     return out
@@ -260,7 +278,12 @@ def slider_drag_plan(
     """
     offset = offset or {}
     variant = variant or {}
-    if not probe or not probe.get('found') or not probe.get('knob') or not probe.get('track'):
+    if (
+        not probe
+        or not probe.get('found')
+        or not probe.get('knob')
+        or not probe.get('track')
+    ):
         return None
     overshoot = _num(variant.get('overshoot'))
     steps = max(8, min(200, int(_num(variant.get('steps')) or 90)))
@@ -285,7 +308,9 @@ def slider_drag_plan(
     }
 
 
-def slider_drag_moves(plan: dict[str, Any], variant: Any = None) -> list[dict[str, int]]:
+def slider_drag_moves(
+    plan: dict[str, Any], variant: Any = None
+) -> list[dict[str, int]]:
     """把轨迹拆成折线移动：先快后慢 + 纵向抖动（纯函数）。
 
     前 85% 走完主要距离，最后 15% 慢慢收尾（人手松手前的减速）；最后一步抖
@@ -338,7 +363,9 @@ def slider_event_params(
     }
 
 
-def _frame_order(frames: list[dict[str, Any]], hints: Any) -> list[dict[str, Any]]:
+def _frame_order(
+    frames: list[dict[str, Any]], hints: Any
+) -> list[dict[str, Any]]:
     """候选 frame 的优先顺序：命中提示串的子 frame（深优先）→ 主 frame →
     其余 http(s) 子 frame（最多 3 个）。
 
@@ -365,9 +392,7 @@ def _frame_order(frames: list[dict[str, Any]], hints: Any) -> list[dict[str, Any
         (
             f
             for f in frames
-            if is_child(f)
-            and not matched(f)
-            and url_of(f).startswith('http')
+            if is_child(f) and not matched(f) and url_of(f).startswith('http')
         ),
         key=lambda f: -_num(f.get('depth')),
     )[:3]
@@ -394,7 +419,11 @@ async def _eval_in_frames(
         try:
             r = await send(
                 'Runtime.evaluate',
-                {'expression': expression, 'returnByValue': True, 'awaitPromise': False},
+                {
+                    'expression': expression,
+                    'returnByValue': True,
+                    'awaitPromise': False,
+                },
             )
             value = ((r or {}).get('result') or {}).get('value')
             return {
@@ -415,16 +444,16 @@ async def _eval_in_frames(
                 'tried': [{'error': str(exc)}],
             }
 
-    def flatten(node: Any, out: list[dict[str, Any]], depth: int) -> list[dict[str, Any]]:
+    def flatten(
+        node: Any, out: list[dict[str, Any]], depth: int
+    ) -> list[dict[str, Any]]:
         if not node or not node.get('frame'):
             return out
-        out.append(
-            {
-                'id': str(node['frame'].get('id') or ''),
-                'url': str(node['frame'].get('url') or ''),
-                'depth': depth,
-            }
-        )
+        out.append({
+            'id': str(node['frame'].get('id') or ''),
+            'url': str(node['frame'].get('url') or ''),
+            'depth': depth,
+        })
         for child in node.get('childFrames') or []:
             flatten(child, out, depth + 1)
         return out
@@ -460,10 +489,19 @@ async def _eval_in_frames(
             )
             value = ((r or {}).get('result') or {}).get('value')
         except Exception as exc:  # 单个 frame 失败则试下一个
-            tried.append({'frameId': f['id'], 'url': f['url'], 'error': str(exc)})
+            tried.append({
+                'frameId': f['id'],
+                'url': f['url'],
+                'error': str(exc),
+            })
             continue
         tried.append({'frameId': f['id'], 'url': f['url']})
-        last = {'value': value, 'frameUrl': f['url'], 'frameId': f['id'], 'depth': f['depth']}
+        last = {
+            'value': value,
+            'frameUrl': f['url'],
+            'frameId': f['id'],
+            'depth': f['depth'],
+        }
         if want_filled:
             if (
                 value
@@ -557,9 +595,7 @@ async def compute_frame_offset(send: CdpSend, frame_id: str) -> dict[str, int]:
     }
 
 
-async def _probe_once(
-    send: CdpSend, hints: Any
-) -> dict[str, Any]:
+async def _probe_once(send: CdpSend, hints: Any) -> dict[str, Any]:
     """探一次滑块；返回 ``{res, value}``，``res`` 是 frame 遍历结果。"""
     try:
         res = await _eval_in_frames(send, _PROBE_EXPR, hints or [], True)
@@ -642,10 +678,16 @@ async def solve_slider(
         knob = fresh['value']['knob']
         track = fresh['value']['track']
         sx = round(
-            _num(offset['left']) + knob['x'] + knob['w'] / 2 - _num(offset['scrollX'])
+            _num(offset['left'])
+            + knob['x']
+            + knob['w'] / 2
+            - _num(offset['scrollX'])
         )
         sy = round(
-            _num(offset['top']) + knob['y'] + knob['h'] / 2 - _num(offset['scrollY'])
+            _num(offset['top'])
+            + knob['y']
+            + knob['h'] / 2
+            - _num(offset['scrollY'])
         )
         distance = max(40, round(track['w'] - knob['w'] - 2))
         total = distance + _num(variant['overshoot'])
@@ -657,7 +699,9 @@ async def solve_slider(
             'steps': n,
         }
         try:
-            await _dispatch_mouse_event(send, 'mouseMoved', sx - 3, sy - 2, 0, 'none')
+            await _dispatch_mouse_event(
+                send, 'mouseMoved', sx - 3, sy - 2, 0, 'none'
+            )
             await sleep(140)
             await _dispatch_mouse_event(send, 'mouseMoved', sx, sy, 0, 'none')
             await sleep(90)
@@ -667,17 +711,29 @@ async def solve_slider(
                 local = t / 0.85 if t < 0.85 else 1
                 eased = 1 - (1 - local) ** 2
                 x = round(sx + total * eased)
-                dy = 0 if i == n else round(_num(variant['jitter']) * math.sin(i * 1.9))
-                await _dispatch_mouse_event(send, 'mouseMoved', x, sy + dy, 1, 'left')
+                dy = (
+                    0
+                    if i == n
+                    else round(_num(variant['jitter']) * math.sin(i * 1.9))
+                )
+                await _dispatch_mouse_event(
+                    send, 'mouseMoved', x, sy + dy, 1, 'left'
+                )
                 if _num(variant['stepMs']) > 0:
                     await sleep(_num(variant['stepMs']))
-            await _dispatch_mouse_event(send, 'mouseMoved', sx + total, sy, 1, 'left')
+            await _dispatch_mouse_event(
+                send, 'mouseMoved', sx + total, sy, 1, 'left'
+            )
             await sleep(_num(variant['holdMs']) or 200)
-            await _dispatch_mouse_event(send, 'mouseReleased', sx + total, sy, 0, 'left')
+            await _dispatch_mouse_event(
+                send, 'mouseReleased', sx + total, sy, 0, 'left'
+            )
             result['dragged'] = True
             attempt['steps'] = n
         except Exception as exc:  # 拖失败则换下一套参数
-            attempt['error'] = 'drag-failed:' + str(getattr(exc, 'message', None) or exc)
+            attempt['error'] = 'drag-failed:' + str(
+                getattr(exc, 'message', None) or exc
+            )
             result['attempts'].append(attempt)
             continue
         # 松手后轮询：滑块消失 = 通过；还在 = 判定失败、被复位，换下一套参数。
