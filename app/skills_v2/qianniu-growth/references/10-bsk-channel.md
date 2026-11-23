@@ -17,7 +17,7 @@
 
 ## 2. `bsk` 扩展通道核心命令与跨平台注意
 
-前提：Chrome 已安装对应扩展且 `bsk` 可执行文件在 `PATH` 中（例如 `~/.local/bin/bsk`，禁止在脚本中硬编码个人主机绝对路径）。
+前提：Chrome 已安装对应扩展且 `bsk` 可执行文件在 `PATH` 中（macOS/Linux 通常为 `~/.local/bin/bsk`，Windows 为 `%USERPROFILE%\.local\bin\bsk.exe`；禁止在脚本中硬编码个人主机绝对路径）。
 
 ```bash
 bsk session start --no-focus
@@ -32,7 +32,11 @@ bsk tab close --session <sid> <tabId>
 bsk session list
 ```
 
-- **跨平台 UTF-8 传参**：不要直接在终端命令里拼接含中文的长参数（Windows 旧版 Shell 易出现 GBK 乱码）。统一用 Python 或 Node.js 将 spec 写成 UTF-8 JSON 文件，通过 `subprocess.run` / `spawnSync` 以参数数组形式调用 `bsk`，JS 片段单独存放 `.js` 文件读取。
+- **跨平台 UTF-8 传参**：不要直接在终端命令里拼接含中文的长参数（Windows PowerShell 5.1 给原生 `bsk.exe` 传参会吞/乱码中文）。统一用 Python 或 Node.js 将 spec 写成 UTF-8 JSON 文件（无 BOM），通过 `subprocess.run` / `spawnSync` 以参数数组形式调用 `bsk`，JS 片段单独存放 `.js` 文件读取。
+- **`--no-focus` 窗口移出视野（防遮挡但不碰用户窗口）**：`--no-focus` 创建的 Agent 窗口仍可能出现在屏幕上，如需移到屏幕外，**只移动 title 精确匹配当前导航页的窗口**，绝不动用户自己的标签页/窗口：
+  - **Windows**：用 Win32 `SetWindowPos` 将精确匹配标题的窗口移到虚拟屏幕右侧外（`vs.Right + 400`）。
+  - **macOS**：可通过 AppleScript（`System Events` 设置窗口 `position`，需辅助功能权限）按精确标题移动；若无权限则保持窗口可见，接受不遮挡手动工作流。
+  - **Linux**：X11 下可用 `wmctrl -r "<精确标题>" -e ...` / `xdotool` 移出屏幕；Wayland 不允许程序任意改窗位，保持窗口可见即可。
 - **会话高频超时与幂等性**：`bsk` 会话在 2~3 分钟闲置或长链后可能静默失效（报 `session not registered or already stopped`）。务必把一次任务串成**单脚本串行链**，每件商品操作前执行 PRE 状态校验，失效即重建会话重跑。
 - **用户标签页保护**：`tab list` 中仅可关闭 `scope=agent` 的纯数字 `tabId`，严禁触碰 `scope=user` 的用户标签页；操作完成后用 `bsk session list` 确认无残留会话。
 

@@ -32,16 +32,16 @@
 
 ### 独立运行 Playwright `connectOverCDP`（非包装器环境参考）
 
-若在独立环境连接已登录 Chrome（Chrome 136+ 限制默认用户数据目录直接开启远程调试端口），需用独立/映射的 `--user-data-dir` 启动调试端口（跨平台均禁止硬编码个人绝对路径）：
+若在 Vibe Seller 外部的独立脚本中连接已登录 Chrome（Chrome 136+ 限制默认用户数据目录直接开启远程调试端口），可用符号链接 / 目录联接复用现有登录态后再附加调试端口（在 Vibe Seller 内请直接用上节的 `browser-use` 包装器，勿手写端口/目录）：
 
-- **macOS**：`open -na "Google Chrome" --args --user-data-dir="$HOME/.cache/chrome-cdp-profile" --remote-debugging-port=9222`
-- **Linux**：`google-chrome --user-data-dir="$HOME/.cache/chrome-cdp-profile" --remote-debugging-port=9222`
-- **Windows**：以单独目录（或目录联接）作为 `--user-data-dir` 并附加 `--remote-debugging-port=9222` 启动 Chrome
-- 连接：`chromium.connectOverCDP('http://127.0.0.1:9222')`，使用原生 `page.locator / fill / click / keyboard.insertText`。
+- **macOS**：`ln -s "$HOME/Library/Application Support/Google/Chrome" "$HOME/.cache/chrome-cdp-profile"`，然后 `open -na "Google Chrome" --args --user-data-dir="$HOME/.cache/chrome-cdp-profile" --remote-debugging-port=9222`
+- **Linux**：`ln -s "$HOME/.config/google-chrome" "$HOME/.cache/chrome-cdp-profile"`，然后 `google-chrome --user-data-dir="$HOME/.cache/chrome-cdp-profile" --remote-debugging-port=9222`
+- **Windows**：用目录联接保留原配置：`mklink /J "%LOCALAPPDATA%\Google\Chrome\UDLink" "%LOCALAPPDATA%\Google\Chrome\User Data"`，然后 `chrome.exe --user-data-dir="%LOCALAPPDATA%\Google\Chrome\UDLink" --remote-debugging-port=9222`
+- 连接：`chromium.connectOverCDP('http://127.0.0.1:9222')`，使用原生 `page.locator / fill / click / keyboard.insertText`（截屏优先用页面/CDP 截图，Windows 桌面兜底可用 `PrintWindow` 带 `PW_RENDERFULLCONTENT` 离屏截图）。
 
 ### ⛔ 铁律：绝不强杀浏览器进程
 
-淘宝登录态依赖浏览器内存中的 session Cookie，强杀进程（如 `kill -9` 或强制结束任务）会导致登录态瞬间清空、必须重新扫码。需要重启时应先提醒用户正常退出，或明确接受重新登录成本。
+淘宝登录态依赖浏览器内存中的 session Cookie，强杀进程（Windows 的 `taskkill /F` 或 macOS/Linux 的 `kill -9`）会导致登录态瞬间清空、必须重新扫码。需要重启时应先提醒用户正常退出，或明确接受重新登录成本。
 
 ### React 后台四条铁律（千牛 v2 编辑页 & 光合发布器通用）
 

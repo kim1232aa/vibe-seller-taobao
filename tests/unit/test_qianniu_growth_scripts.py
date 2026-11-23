@@ -561,19 +561,28 @@ class TestSkillPackagingAndHygiene:
         assert len(cells) == 3
         assert cells[0] == 'common/taobao-sites.md'
 
-    def test_zero_hardcoded_windows_paths_or_win_only_tools(self):
+    def test_zero_hardcoded_personal_windows_paths_and_has_cross_platform(self):
+        # Never hardcode machine-specific drive/user paths (C:\Users\...,
+        # C:\Windows\...); OS-native examples must use env vars ($HOME,
+        # %LOCALAPPDATA%) and cover macOS/Linux alongside Windows.
         win_path_re = re.compile(
             r'[A-Za-z]:\\(?:Users|Windows|Program Files|AppData|Administrator)',
-            re.IGNORECASE,
-        )
-        win_only_re = re.compile(
-            r'\b(?:bsk\.exe|chrome\.exe|click\.ps1|taskkill)\b',
             re.IGNORECASE,
         )
         for path in self._all_deliverable_files():
             text = path.read_text(encoding='utf-8')
             assert not win_path_re.search(text), f'Windows path in {path}'
-            assert not win_only_re.search(text), f'Windows-only tool in {path}'
+
+        ref_dir = _SKILL_DIR / 'references'
+        for name in (
+            '05-automation.md',
+            '09-guanghe-review-lessons.md',
+            '10-bsk-channel.md',
+        ):
+            doc = (ref_dir / name).read_text(encoding='utf-8')
+            assert 'macOS' in doc and 'Windows' in doc, (
+                f'{name} must document both macOS and Windows handling'
+            )
 
     def test_zero_real_customer_data_shapes(self):
         # No real Chinese mobile numbers (13x-19x, 11 digits with optional -).
