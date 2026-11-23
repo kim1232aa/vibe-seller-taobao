@@ -2,11 +2,12 @@ import { useTranslation } from 'react-i18next'
 import { WsFileItem } from './ui'
 import type { WsSkill } from '../types'
 
-/** Resolve display name for a skill, falling back to slug if missing or unmapped. */
-function getSkillDisplayName(slug: string, t: (key: string, opts?: { defaultValue?: string }) => string): string {
-  const key = `workspace.skillNames.${slug}`
-  const res = t(key, { defaultValue: slug })
-  return (res && res !== key) ? res : slug
+/** Resolve display name for a built-in skill, falling back to slug if missing, unmapped, or non-builtin. */
+function getSkillDisplayName(skill: WsSkill, t: (key: string, opts?: { defaultValue?: string }) => string): string {
+  if (skill.source !== 'builtin') return skill.slug
+  const key = `workspace.skillNames.${skill.slug}`
+  const res = t(key, { defaultValue: '' })
+  return (res && res !== key) ? res : skill.slug
 }
 
 /** One skill row in the workspace sidebar tree (expandable file list). */
@@ -22,7 +23,7 @@ export function SkillItem(props: {
 }) {
   const { t } = useTranslation()
   const { skill, badge, expanded, toggleExpanded, wsSelectedFile, openWsFile, deleteWsFile, onDelete } = props
-  const displayName = getSkillDisplayName(skill.slug, t)
+  const displayName = getSkillDisplayName(skill, t)
   return (
     <div className="border-b border-gray-50">
       <div className="flex items-center px-3">

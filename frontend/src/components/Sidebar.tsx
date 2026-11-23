@@ -419,28 +419,21 @@ function StoreCreationForm(props: {
 
 
 // ─── Reusable skill item renderer ─────────────────────
-/** Resolve display name for a skill, falling back to slug if missing or unmapped. */
-function getSkillDisplayName(slug: string, t: (key: string, opts?: { defaultValue?: string }) => string): string {
-  const key = `workspace.skillNames.${slug}`
-  const res = t(key, { defaultValue: slug })
-  return (res && res !== key) ? res : slug
-}
-
-/** Resolve display name for a knowledge file, falling back to original filename. */
-function getKnowledgeDisplayName(file: WsFile, t: (key: string, opts?: { defaultValue?: string }) => string): string {
+/** Resolve display name for an official knowledge file, or null if unmapped. */
+function getKnowledgeDisplayName(file: WsFile, t: (key: string, opts?: { defaultValue?: string }) => string): string | null {
   const name = file.name || file.path.split('/').pop() || file.path
   const key = `workspace.knowledgeFiles.${name}`
-  const res = t(key, { defaultValue: name })
+  const res = t(key, { defaultValue: '' })
   if (res && res !== key) return res
   if (name === 'zinia-block-page.md') {
-    const alias = t('workspace.knowledgeFiles.ziniao-block-page.md', { defaultValue: name })
+    const alias = t('workspace.knowledgeFiles.ziniao-block-page.md', { defaultValue: '' })
     if (alias && alias !== 'workspace.knowledgeFiles.ziniao-block-page.md') return alias
   }
   if (name === 'zinia-browser.md') {
-    const alias = t('workspace.knowledgeFiles.ziniao-browser.md', { defaultValue: name })
+    const alias = t('workspace.knowledgeFiles.ziniao-browser.md', { defaultValue: '' })
     if (alias && alias !== 'workspace.knowledgeFiles.ziniao-browser.md') return alias
   }
-  return name
+  return null
 }
 
 // ─── Workspace sidebar tree ──────────────────────────
@@ -466,8 +459,7 @@ function WorkspaceSidebar(props: {
   const importedSkills = p.wsStructured?.skills.filter(s => s.source === 'imported') ?? []
 
   const uninstallSkill = async (slug: string) => {
-    const displayName = getSkillDisplayName(slug, t)
-    if (!confirm(t('workspace.uninstallSkillConfirm', { name: displayName }))) return
+    if (!confirm(t('workspace.uninstallSkillConfirm', { name: slug }))) return
     await api.del(`/api/workspace/skills/${encodeURIComponent(slug)}`)
     await p.loadWsStructured()
   }
@@ -623,15 +615,23 @@ function WorkspaceSidebar(props: {
             </p>
           </div>
         )}
-        {p.wsStructured?.project_knowledge.map(f => (
-          <WsFileItem
-            key={f.path}
-            file={{ ...f, name: getKnowledgeDisplayName(f, t) }}
-            selected={p.wsSelectedFile === f.path}
-            onSelect={p.openWsFile}
-            onDelete={p.deleteWsFile}
-          />
-        ))}
+        {p.wsStructured?.project_knowledge.map(f => {
+          const mappedName = getKnowledgeDisplayName(f, t)
+          const displayName = mappedName ?? (
+            f.path.startsWith('knowledge/project/')
+              ? f.path.slice('knowledge/project/'.length)
+              : f.name
+          )
+          return (
+            <WsFileItem
+              key={f.path}
+              file={{ ...f, name: displayName }}
+              selected={p.wsSelectedFile === f.path}
+              onSelect={p.openWsFile}
+              onDelete={p.deleteWsFile}
+            />
+          )
+        })}
         {p.wsStructured && p.wsStructured.project_knowledge.length === 0 && (
           <div className="px-4 py-2 text-xs text-gray-400 italic">{t('workspace.noProjectKnowledge')}</div>
         )}
@@ -661,13 +661,7 @@ function WorkspaceSidebar(props: {
           </div>
         )}
         {p.wsStructured?.local_knowledge.map(f => (
-          <WsFileItem
-            key={f.path}
-            file={{ ...f, name: getKnowledgeDisplayName(f, t) }}
-            selected={p.wsSelectedFile === f.path}
-            onSelect={p.openWsFile}
-            onDelete={p.deleteWsFile}
-          />
+          <WsFileItem key={f.path} file={f} selected={p.wsSelectedFile === f.path} onSelect={p.openWsFile} onDelete={p.deleteWsFile} />
         ))}
         {p.wsStructured && p.wsStructured.local_knowledge.length === 0 && !p.wsNewFileSection && (
           <div className="px-4 py-2 text-xs text-gray-400 italic">{t('workspace.noLocalKnowledge')}</div>
