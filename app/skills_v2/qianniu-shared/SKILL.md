@@ -1,6 +1,6 @@
 ---
 name: qianniu-shared
-description: "Common Taobao/Tmall 千牛 (Qianniu) seller mechanics: chrome-backend login (QR scan, or slider captcha + SMS, both done by a human), the wrong-account check (the logged-in 店铺名 must match the bound store), closing promo/公告/安全提示 popups after each page load, the 千牛 / 生意参谋 (sycm) / 万相台无界 (one.alimama.com) page map and SSO, the per-store download dir, and the GB18030 CSV caveat. The other qianniu-* skills (qianniu-listing, qianniu-ads) build on it. Use before any browser-use action on a Taobao/Tmall (千牛) store."
+description: "Common Taobao/Tmall 千牛 (Qianniu) seller mechanics: chrome-backend login (QR scan as the default path, or the password form whose slide-right nc slider is dragged automatically by default and can be turned off per call, while puzzle/click-select captcha and SMS always stay human), the wrong-account check (the logged-in 店铺名 must match the bound store), closing promo/公告/安全提示 popups after each page load, the 千牛 / 生意参谋 (sycm) / 万相台无界 (one.alimama.com) page map and SSO, the per-store download dir, and the GB18030 CSV caveat. The other qianniu-* skills (qianniu-listing, qianniu-ads) build on it. Use before any browser-use action on a Taobao/Tmall (千牛) store."
 ---
 
 # Qianniu (Taobao/Tmall) — Shared (auth, navigation, common patterns)
@@ -10,9 +10,9 @@ human-in-the-loop), the 生意参谋 / 万相台无界 page map + SSO, the per-s
 download directory, and the CSV encoding caveat. Operation-specific skills
 (`qianniu-listing`, `qianniu-ads`) load this first.
 
-These stores run on the **chrome** browser backend, not Ziniao, so there
-is no autofill or auto-captcha: the slider captcha and SMS are human steps
-(§ 2).
+These stores run on the **chrome** browser backend. The slide-right nc slider
+is dragged automatically by default; puzzle, click-select and SMS codes are
+human steps and are never answered for you (§ 2).
 
 Drive the browser with the store's `browser-use` wrapper and heredoc
 helpers as described in the `browser-harness` skill. `cdp(...)` and
@@ -38,9 +38,10 @@ session (**SSO**). Once 千牛 is logged in, opening `sycm.taobao.com` or
 `one.alimama.com` does **not** need a second login. If the session is dead
 they redirect to the Taobao login — that is a **human step** (§ 2).
 
-## 2. Login (chrome backend — human-in-the-loop)
+## 2. Login (chrome backend — slider automated, captcha human)
 
-There is **no auto-captcha**. Two human paths; QR is simplest:
+Puzzle / click-select captcha and SMS codes are **never** answered for you.
+The slide-right nc slider **is** dragged automatically by default. Two paths:
 
 **QR scan (preferred).** Open `https://myseller.taobao.com/`, run the
 popup-close loop (§ 4), switch the login card to **扫码登录** (click the QR
@@ -57,20 +58,32 @@ print("url:", js("return location.href"))          # loginmyseller… = logged o
 PY
 ```
 
-Then hand off with `AskUserQuestion` ("scan the QR / complete slider+SMS in
-the visible window, then continue"), and poll `location.href` until the
-workbench loads. The default stays human-in-the-loop: automated drags burn
-the account's attempts when they fail, so the skill hands the challenge to
-the user. An OPT-IN automated solver exists for the slide-right variant
-(`app/browser/taobao_slider.py`, ported from the reference project: three
-paced drag variants per login, honest `cleared` only when the knob
-disappears, puzzle/click/SMS still human) — run it only when the store
-owner has accepted the risk; otherwise keep the human handoff above.
+Then hand off with `AskUserQuestion` ("scan the QR in the visible window,
+then continue"), and poll `location.href` until the workbench loads.
 
-Password login (fallback) fills the `havanalogin.taobao.com` iframe
-(`#fm-login-id`, `#fm-login-password`, `button[type=submit]`) via `js(...)`,
-but still lands on the slider + SMS human step. Credentials, when used, come
-from the store profile (`stores/<slug>/STORE.md`), format `店铺名:子账号名`.
+**Password login (fallback).** The live page now opens on 手机扫码, so the
+form usually appears only after switching to **账号密码登录**; `autofill_login`
+handles that (`tab_switched`) before filling `#fm-login-id` /
+`#fm-login-password` and submitting once. After submit it runs the reference
+chain: wait up to 8 × 800 ms for the `#nc_1_n1z` slider, drag it to the end
+(`app/browser/taobao_slider.py`, three paced variants, `cleared` only when the
+knob really disappears), click login once more when a drag was attempted,
+wait 3.2 s, judge the session from cookies, then tell "账号或密码不正确" apart
+from "需要验证码" and return a Chinese hint.
+
+- `solve_slider=True` is the **default**, matching the reference project.
+- Pass `solve_slider=False` to turn the drag off for one call: it then only
+  detects the slider, sends **no mouse events at all**, and hands the challenge
+  to the human. The switch is a real argument — never a module constant.
+- Puzzle, click-select and SMS always come back as
+  `needs_human_verification` with the window left open; there is no
+  auto-answer and no auto-click on captcha points.
+- Risk note: a failed drag **burns the account's attempts for the day**, so
+  this is one login at a time — at most three parameter sets per login, no
+  retry storm, and never a loop that re-runs the whole login.
+
+Credentials, when used, come from the store profile
+(`stores/<slug>/STORE.md`), format `店铺名:子账号名`.
 
 The chrome **profile persists** at `~/.vibe-seller/browser_profiles/<slug>/`,
 so login survives restarts — re-login is only needed when the session expires.
