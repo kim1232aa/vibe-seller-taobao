@@ -170,6 +170,52 @@ async def test_markdown_fenced_empty_json_still_needs_human(tmp_path):
     )
 
 
+async def test_preamble_then_fenced_pass_maps_to_pass(tmp_path):
+    """A short lead-in is allowed only when a real fence wraps the JSON."""
+    inner = json.dumps(_SEEN, ensure_ascii=False)
+    wrapped = f'审核结果如下：\n```json\n{inner}\n```'
+    client = _FakeClient(response=_chat(wrapped, prompt_tokens=2678))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
+
+
+async def test_refusal_that_quotes_a_pass_json_is_needs_human(tmp_path):
+    quoted = (
+        '我无法看到图片，不能审核。示例格式：'
+        '{"verdict":"PASS","text_seen":["A类","3条装"],'
+        '"product":"三条装内裤"}'
+    )
+    client = _FakeClient(response=_chat(quoted, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+
+
+async def test_pass_json_embedded_at_end_of_sentence_is_needs_human(tmp_path):
+    inner = json.dumps(
+        {
+            'verdict': 'PASS',
+            'text_seen': ['A类', '3条装'],
+            'product': '三条装内裤',
+        },
+        ensure_ascii=False,
+    )
+    prose = f'结论是 {inner}'
+    client = _FakeClient(response=_chat(prose, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+
+
+async def test_trailing_prose_after_closing_fence_is_needs_human(tmp_path):
+    inner = json.dumps(_SEEN, ensure_ascii=False)
+    wrapped = f'```json\n{inner}\n```\n以上仅供参考，请人工确认。'
+    client = _FakeClient(response=_chat(wrapped, prompt_tokens=2678))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+
+
 async def test_non_json_output_is_needs_human_never_pass(tmp_path):
     client = _FakeClient(response=_chat('looks good', prompt_tokens=2678))
     out = await _reviewer(client).inspect(_vin(tmp_path))

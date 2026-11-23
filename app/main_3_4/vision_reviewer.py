@@ -164,30 +164,51 @@ def _prompt_tokens(payload: Mapping[str, Any]) -> int | None:
     return int(raw)
 
 
-def _strip_markdown_fence(raw: str) -> str:
-    """Drop ```json / ``` wrappers that grok-4.6 puts around legal JSON."""
+def _fenced_json_body(raw: str) -> str | None:
+    """Return the body of a ``` / ```json fence, or None.
+
+    A short preamble before the opening fence is allowed. Anything
+    after the closing fence besides whitespace is not: that is prose
+    wrapping a quoted example, not a JSON-only reply.
+    """
+    lines = raw.strip().splitlines()
+    open_idx = None
+    for i, line in enumerate(lines):
+        marker = line.strip()
+        if not marker.startswith('```'):
+            continue
+        tag = marker[3:].strip().lower()
+        if tag in ('', 'json'):
+            open_idx = i
+            break
+    if open_idx is None:
+        return None
+    close_idx = None
+    for j in range(open_idx + 1, len(lines)):
+        if lines[j].strip() == '```':
+            close_idx = j
+            break
+    if close_idx is None:
+        return None
+    after = '\n'.join(lines[close_idx + 1 :])
+    if after.strip():
+        return None
+    return '\n'.join(lines[open_idx + 1 : close_idx]).strip() or None
+
+
+def _json_candidate(raw: str) -> str | None:
+    """Accept a JSON-only reply, optionally wrapped in a markdown fence.
+
+    Embedded JSON inside a refusal or other prose is not a candidate:
+    digging it out would turn "I cannot see the image" plus an example
+    object into a fake PASS.
+    """
     stripped = raw.strip()
-    if not stripped.startswith('```'):
+    if not stripped:
+        return None
+    if stripped[0] in '{[':
         return stripped
-    lines = stripped.splitlines()
-    if len(lines) < 2:
-        return stripped
-    if not lines[0].startswith('```'):
-        return stripped
-    if lines[-1].strip() == '```':
-        return '\n'.join(lines[1:-1]).strip()
-    return '\n'.join(lines[1:]).strip()
-
-
-def _json_candidate(raw: str) -> str:
-    stripped = _strip_markdown_fence(raw)
-    if stripped.startswith('{') or stripped.startswith('['):
-        return stripped
-    start = stripped.find('{')
-    end = stripped.rfind('}')
-    if start != -1 and end > start:
-        return stripped[start : end + 1]
-    return stripped
+    return _fenced_json_body(stripped)
 
 
 def _loads_json_object(raw: str) -> Mapping[str, Any] | None:
