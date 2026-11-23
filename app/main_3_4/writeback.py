@@ -1,4 +1,32 @@
-"""Typed writeback gate and mandatory readback verification."""
+"""Typed writeback gate and mandatory post-reload readback verification.
+
+Verified live route (路线已于 2026-11 实测):
+- Page: ``https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20``
+- Container: ``#icestarkNode``
+- Table rows: ``table tbody tr`` with 5 ``td`` cells per row:
+  - ``td[1]``: item title + ``ID:xxx``
+  - ``td[2]``: 1:1 main images (``img.image-item``)
+  - ``td[3]``: 3:4 main images (empty slot ``.image-empty``, filled ``img.image-item``)
+  - ``td[4]``: row actions (``发布`` / ``商品装修``)
+- Picker modal: clicking ``td[3] .image-empty`` opens a cross-origin iframe at
+  ``https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index?type=pic&...``
+  (correcting upstream docs that named ``sucai.wangpu.taobao.com``).
+- Upload & publish flow inside the verified route:
+  1. Click ``本地上传`` in iframe to open file chooser (``multiple=true``)
+     -> wait for ``N 个文件上传成功`` -> click ``完成``;
+  2. Click the image card body itself (clicking filename has no effect)
+     -> selection check appears and button changes to ``确定（1）`` -> click ``确定``;
+  3. Modal hard rule displayed: ``比例为3:4，图片大小不超过20MB``;
+  4. Image lands in ``td[3]`` as ``img.image-item`` (thumbnail observed at
+     240x320, exact 3:4) and ``.image-empty`` count decrements (e.g. 5 -> 4);
+  5. Click inline ``发布`` -> confirm ``提交主图修改 / 提交后，前台商详页及商品发布页
+     主图信息将同步修改`` -> click ``确定`` -> **full page reload** and
+     re-read ``td[3] img.image-item`` ``src`` and count before marking done.
+
+This module stays transport-agnostic: no browser code runs here, and when no
+verified route + logged-in session + transport are injected, ``execute_writeback``
+still fails closed with ``GateResolution.HUMAN_REQUIRED``.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +35,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from app.main_3_4.review import MIN_HEIGHT, MIN_WIDTH
 from app.main_3_4.state import (
     HumanDecision,
     ItemStateSnapshot,
@@ -30,7 +57,34 @@ from app.taobao_publish.submit_contract import GateResolution
 
 DEFAULT_MANUAL_UPLOAD_URL = (
     'https://myseller.taobao.com/home.htm/SellManage/all_sucai'
+    '?current=1&pageSize=20'
 )
+VERIFIED_ALL_SUCAI_ROUTE = 'qianniu_all_sucai_v1'
+VERIFIED_SELECTOR_IFRAME_ORIGIN = 'https://market.m.taobao.com'
+VERIFIED_SELECTOR_IFRAME_PATH = '/app/crs-qn/sucai-selector-ng/index'
+VERIFIED_MODAL_MAX_BYTES = 20 * 1024 * 1024  # 20 MB stated in picker modal
+
+
+@dataclass(frozen=True)
+class AllSucaiRouteSpec:
+    """Verified 2026-11 Qianniu all_sucai selectors and iframe contract."""
+
+    route_id: str = VERIFIED_ALL_SUCAI_ROUTE
+    page_url: str = DEFAULT_MANUAL_UPLOAD_URL
+    container_selector: str = '#icestarkNode'
+    row_selector: str = 'table tbody tr'
+    item_cell_index: int = 1
+    main_1_1_cell_index: int = 2
+    main_3_4_cell_index: int = 3
+    action_cell_index: int = 4
+    empty_slot_selector: str = '.image-empty'
+    filled_image_selector: str = 'img.image-item'
+    selector_iframe_origin: str = VERIFIED_SELECTOR_IFRAME_ORIGIN
+    selector_iframe_path: str = VERIFIED_SELECTOR_IFRAME_PATH
+    modal_max_bytes: int = VERIFIED_MODAL_MAX_BYTES
+
+
+ALL_SUCAI_ROUTE_SPEC = AllSucaiRouteSpec()
 
 
 class WritebackGateCode(StrEnum):
@@ -70,18 +124,18 @@ class WritebackGate:
 
 
 class MeasuredSlotImage(BaseModel):
-    """One 3:4 slot image observed on Qianniu during scan or readback."""
+    """One ``img.image-item`` inside ``td[3]`` observed on scan or readback."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, populate_by_name=True)
 
-    url: str
+    url: str = Field(validation_alias=AliasChoices('url', 'src'))
     width: int | None = None
     height: int | None = None
     image_id: str | None = None
 
 
 class QianniuItemSnapshot(BaseModel):
-    """Readback snapshot of an item's 3:4 slot on Qianniu."""
+    """DOM snapshot of an item's ``td[3]`` 3:4 slot on ``all_sucai``."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -89,6 +143,8 @@ class QianniuItemSnapshot(BaseModel):
     item_id: str
     title: str = ''
     images_3_4: tuple[MeasuredSlotImage, ...] = ()
+    empty_slot_count: int | None = None
+    reloaded: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,11 +163,11 @@ class WriteExecutionResult:
 
     uploaded_url: str | None = None
     uploaded_image_id: str | None = None
-    submitted: bool = True
+    published: bool = True
 
 
 class WritebackTransport(Protocol):
-    """Injected Qianniu decoration transport; never guesses unverified DOMs."""
+    """Injected Qianniu transport (see ``AllSucaiRouteSpec``)."""
 
     async def read_item_snapshot(
         self, store_id: str, item_id: str
@@ -124,6 +180,14 @@ class WritebackTransport(Protocol):
         image_path: str,
         session: VerifiedSession,
     ) -> WriteExecutionResult | WritebackGate: ...
+
+
+class AllSucaiWritebackTransport(WritebackTransport, Protocol):
+    """Verified ``all_sucai`` transport with mandatory reload-and-readback."""
+
+    async def reload_and_read_snapshot(
+        self, store_id: str, item_id: str
+    ) -> QianniuItemSnapshot: ...
 
 
 SessionProvider = Callable[[str], Awaitable[VerifiedSession | None]]
@@ -190,15 +254,27 @@ def _is_valid_3_4_slot_image(
     *,
     tolerance: float,
 ) -> bool:
+    """Validate ``td[3] img.image-item`` src and optional thumbnail ratio.
+
+    Live ``all_sucai`` list thumbnails measure 240x320 (exact 3:4), so
+    positive 3:4 dimensions are accepted here while non-3:4 images (e.g.
+    1:1) are rejected. Minimum 750x1000 is enforced on the source file in
+    ``app.main_3_4.review``.
+    """
     if not image.url or not image.url.strip():
         return False
-    if image.width is None or image.height is None:
-        return False
-    if image.width < MIN_WIDTH or image.height < MIN_HEIGHT:
-        return False
-    return image_aspect(image.width, image.height, tolerance) == (
-        ImageAspect.PORTRAIT
-    )
+    if image.width is not None or image.height is not None:
+        if (
+            image.width is None
+            or image.height is None
+            or image.width <= 0
+            or image.height <= 0
+        ):
+            return False
+        return image_aspect(image.width, image.height, tolerance) == (
+            ImageAspect.PORTRAIT
+        )
+    return True
 
 
 def verify_readback_snapshot(
@@ -206,11 +282,18 @@ def verify_readback_snapshot(
     *,
     expected_item_id: str,
     expected_store_name: str | None = None,
+    before_snapshot: QianniuItemSnapshot | None = None,
     expected_url: str | None = None,
     expected_image_id: str | None = None,
+    require_reload: bool = True,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
 ) -> tuple[ReadbackStatus, str | None]:
-    """Verify whether *snapshot* proves the 3:4 image landed properly."""
+    """Verify ``td[3] img.image-item`` src/count after a full page reload."""
+    if require_reload and not snapshot.reloaded:
+        return (
+            ReadbackStatus.MISMATCH,
+            'Readback requires a full page reload after publish',
+        )
     if snapshot.item_id != expected_item_id:
         return (
             ReadbackStatus.MISMATCH,
@@ -239,14 +322,35 @@ def verify_readback_snapshot(
     if not valid_images:
         return (
             ReadbackStatus.MISMATCH,
-            'Readback found no valid 3:4 image >= 750x1000',
+            'Readback found no valid td[3] img.image-item 3:4 image',
         )
+    if before_snapshot is not None:
+        before_urls = {img.url for img in before_snapshot.images_3_4}
+        if len(valid_images) <= len(before_snapshot.images_3_4):
+            return (
+                ReadbackStatus.MISMATCH,
+                'Readback td[3] img.image-item count did not increase',
+            )
+        if not ({img.url for img in valid_images} - before_urls):
+            return (
+                ReadbackStatus.MISMATCH,
+                'Readback td[3] img.image-item src did not change',
+            )
+        if (
+            before_snapshot.empty_slot_count is not None
+            and snapshot.empty_slot_count is not None
+            and snapshot.empty_slot_count >= before_snapshot.empty_slot_count
+        ):
+            return (
+                ReadbackStatus.MISMATCH,
+                'Readback td[3] .image-empty slot count did not decrease',
+            )
     if expected_url and not any(
         img.url == expected_url for img in valid_images
     ):
         return (
             ReadbackStatus.MISMATCH,
-            f'Readback 3:4 URLs did not include {expected_url}',
+            f'Readback td[3] img.image-item src did not include {expected_url}',
         )
     if expected_image_id and not any(
         img.image_id == expected_image_id for img in valid_images
@@ -256,6 +360,20 @@ def verify_readback_snapshot(
             f'Readback 3:4 image IDs did not include {expected_image_id}',
         )
     return ReadbackStatus.MATCHED, None
+
+
+async def _read_after_reload(
+    transport: WritebackTransport, store_id: str, item_id: str
+) -> QianniuItemSnapshot:
+    reloader = getattr(transport, 'reload_and_read_snapshot', None)
+    if callable(reloader):
+        return await reloader(store_id, item_id)
+    reload_page = getattr(transport, 'reload_page', None)
+    if callable(reload_page):
+        await reload_page(store_id)
+        snap = await transport.read_item_snapshot(store_id, item_id)
+        return snap.model_copy(update={'reloaded': True})
+    return await transport.read_item_snapshot(store_id, item_id)
 
 
 async def _resolve_verified_session(
@@ -346,7 +464,7 @@ async def execute_writeback(
     request: WritebackRequest,
     contract: WritebackContract | None = None,
 ) -> WritebackOutcome:
-    """Execute writeback through a verified gate, then re-read to confirm.
+    """Execute writeback through a verified gate, then reload and re-read.
 
     Without a verified route + logged-in session + transport, returns
     ``GateResolution.HUMAN_REQUIRED`` and keeps the item at
@@ -451,12 +569,16 @@ async def execute_writeback(
         )
     if isinstance(outcome, WriteExecutionResult):
         write_result = outcome
+        if not outcome.published:
+            write_error = (
+                'Writeback did not complete inline publish confirmation'
+            )
 
     readback_state = enter_readback(writing_state)
     after: QianniuItemSnapshot | None = None
     try:
-        after = await contract.transport.read_item_snapshot(
-            request.store_id, request.item_id
+        after = await _read_after_reload(
+            contract.transport, request.store_id, request.item_id
         )
     except Exception as exc:
         err = write_error or f'Readback failed after write attempt: {exc}'
@@ -483,10 +605,12 @@ async def execute_writeback(
         after,
         expected_item_id=request.item_id,
         expected_store_name=request.store_name,
+        before_snapshot=before,
         expected_url=write_result.uploaded_url if write_result else None,
         expected_image_id=(
             write_result.uploaded_image_id if write_result else None
         ),
+        require_reload=True,
         tolerance=contract.aspect_tolerance,
     )
     if rb_status == ReadbackStatus.MATCHED and write_error is None:
@@ -502,7 +626,7 @@ async def execute_writeback(
             state=done_state,
         )
 
-    mismatch_detail = rb_error or write_error or 'Readback mismatch'
+    mismatch_detail = write_error or rb_error or 'Readback mismatch'
     failed_state = apply_readback(readback_state, ReadbackOutcome.MISMATCH)
     return WritebackOutcome(
         resolution=GateResolution.HUMAN_REQUIRED,
@@ -530,7 +654,7 @@ async def execute_readback(
     expected_url: str | None = None,
     expected_image_id: str | None = None,
 ) -> WritebackOutcome:
-    """Re-read Qianniu 3:4 slot without performing any upload/writeback."""
+    """Reload and re-read Qianniu ``td[3]`` without re-uploading."""
     contract = contract or WritebackContract()
     if request.state.human_decision != HumanDecision.APPROVE:
         raise StateTransitionError(
@@ -570,8 +694,8 @@ async def execute_readback(
         if request.state.status == WorkbenchItemStatus.READBACK_CHECKING
         else enter_readback(request.state)
     )
-    after = await contract.transport.read_item_snapshot(
-        request.store_id, request.item_id
+    after = await _read_after_reload(
+        contract.transport, request.store_id, request.item_id
     )
     rb_status, rb_error = verify_readback_snapshot(
         after,
@@ -579,6 +703,7 @@ async def execute_readback(
         expected_store_name=request.store_name,
         expected_url=expected_url,
         expected_image_id=expected_image_id,
+        require_reload=True,
         tolerance=contract.aspect_tolerance,
     )
     if rb_status == ReadbackStatus.MATCHED:

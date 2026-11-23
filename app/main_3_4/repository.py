@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import VIBE_SELLER_DIR
-from app.main_3_4.review import MIN_HEIGHT, MIN_WIDTH
 from app.main_3_4.schemas import (
     CandidateOut,
     GateOut,
@@ -336,14 +335,19 @@ def has_valid_3_4_image(entries: list[Any]) -> bool:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        url = entry.get('url') or entry.get('picture_path') or ''
+        url = (
+            entry.get('url')
+            or entry.get('src')
+            or entry.get('picture_path')
+            or ''
+        )
         width = entry.get('width')
         height = entry.get('height')
         if not isinstance(url, str) or not url.strip():
             continue
         if not isinstance(width, int) or not isinstance(height, int):
             continue
-        if width < MIN_WIDTH or height < MIN_HEIGHT:
+        if width <= 0 or height <= 0:
             continue
         if (
             image_aspect(width, height, DEFAULT_ASPECT_TOLERANCE)

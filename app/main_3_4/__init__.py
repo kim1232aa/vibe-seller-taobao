@@ -44,7 +44,14 @@ from app.main_3_4.state import (
     transition,
 )
 from app.main_3_4.writeback import (
+    ALL_SUCAI_ROUTE_SPEC,
     DEFAULT_MANUAL_UPLOAD_URL,
+    VERIFIED_ALL_SUCAI_ROUTE,
+    VERIFIED_MODAL_MAX_BYTES,
+    VERIFIED_SELECTOR_IFRAME_ORIGIN,
+    VERIFIED_SELECTOR_IFRAME_PATH,
+    AllSucaiRouteSpec,
+    AllSucaiWritebackTransport,
     AutomaticReuploadForbiddenError,
     MeasuredSlotImage,
     QianniuItemSnapshot,
@@ -63,10 +70,13 @@ from app.main_3_4.writeback import (
 )
 
 __all__ = [
+    'ALL_SUCAI_ROUTE_SPEC',
     'ALLOWED_TRANSITIONS',
     'AIOutcome',
     'AIReviewResult',
     'AIReviewVerdict',
+    'AllSucaiRouteSpec',
+    'AllSucaiWritebackTransport',
     'AutomaticReuploadForbiddenError',
     'CONSERVATIVE_MAX_BYTES',
     'DEFAULT_MANUAL_UPLOAD_URL',
@@ -84,6 +94,10 @@ __all__ = [
     'RetryLimitExceededError',
     'ReviewFormat',
     'StateTransitionError',
+    'VERIFIED_ALL_SUCAI_ROUTE',
+    'VERIFIED_MODAL_MAX_BYTES',
+    'VERIFIED_SELECTOR_IFRAME_ORIGIN',
+    'VERIFIED_SELECTOR_IFRAME_PATH',
     'VISION_CHECK_KEYS',
     'VerifiedSession',
     'VisionCheckItem',

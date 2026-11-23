@@ -23,7 +23,7 @@ from app.models.main_3_4 import (
 )
 from app.models.store import Store
 from app.models.user import User
-from app.routers import main_3_4 as main_3_4_router
+from app.routers import main_3_4 as r_m34
 from app.taobao_publish.models import ImageAspect
 from app.taobao_publish.submit_contract import GateResolution
 
@@ -77,17 +77,22 @@ def _make_jpeg(w: int, h: int) -> bytes:
     sos = seg(0xDA, b'\x01\x01\x00\x00\x3f\x00')
     blocks = ((w + 7) // 8) * ((h + 7) // 8)
     tail = b'\x00' * ((max(0, blocks - 2) * 2 + 7) // 8)
-    return (
-        b'\xff\xd8'
-        + dqt
-        + sof0
-        + dht_dc
-        + dht_ac
-        + sos
-        + b'\xbd\x00'
-        + tail
-        + b'\xff\xd9'
+    parts = (
+        b'\xff\xd8',
+        dqt,
+        sof0,
+        dht_dc,
+        dht_ac,
+        sos,
+        b'\xbd\x00',
+        tail,
+        b'\xff\xd9',
     )
+    return b''.join(parts)
+
+
+def _slot(src='https://img.example.test/widget-006-3x4.png', w=240, h=320):
+    return MI(src=src, width=w, height=h)
 
 
 class _FakeReviewer:
@@ -106,26 +111,26 @@ class _FakeReviewer:
 
 
 class _FakeTransport:
-    def __init__(self, *, before=None, after=None, write_result=None) -> None:
-        self.before = before or _item_snap()
+    def __init__(
+        self, *, before=None, after=None, write_result=None, reload_ok=True
+    ) -> None:
+        self.before = before or _item_snap(empty=5)
         self.after = after or _item_snap(
-            images=(
-                writeback.MeasuredSlotImage(
-                    url='https://img.example.test/widget-006-3x4.png',
-                    width=750,
-                    height=1000,
-                ),
-            )
+            images=(_slot(),), empty=4, reloaded=reload_ok
         )
         self.write_result = write_result or writeback.WriteExecutionResult(
-            uploaded_url='https://img.example.test/widget-006-3x4.png'
+            uploaded_url='https://img.example.test/widget-006-3x4.png',
+            published=True,
         )
-        self.reads = 0
-        self.writes = 0
+        self.reads = self.reloads = self.writes = 0
 
     async def read_item_snapshot(self, _sid: str, _iid: str):
         self.reads += 1
         return self.before if self.reads == 1 else self.after
+
+    async def reload_and_read_snapshot(self, _sid: str, _iid: str):
+        self.reloads += 1
+        return self.after
 
     async def write_main_3_4(self, _s: str, _i: str, _p: str, _sess):
         self.writes += 1
@@ -133,10 +138,20 @@ class _FakeTransport:
 
 
 def _item_snap(
-    *, images=(), store='acme-shop', item='widget-006'
-) -> writeback.QianniuItemSnapshot:
+    *,
+    images=(),
+    store='acme-shop',
+    item='widget-006',
+    empty=None,
+    reloaded=False,
+):
     return writeback.QianniuItemSnapshot(
-        store_name=store, item_id=item, title='Widget 006', images_3_4=images
+        store_name=store,
+        item_id=item,
+        title='Widget 006',
+        images_3_4=images,
+        empty_slot_count=empty,
+        reloaded=reloaded,
     )
 
 
@@ -174,12 +189,12 @@ def _verified_contract(
             store_id=sid,
             store_name=store_name,
             is_logged_in=True,
-            verified_route='qianniu_decoration_v1',
+            verified_route=writeback.VERIFIED_ALL_SUCAI_ROUTE,
         )
 
     return writeback.WritebackContract(
         transport=transport,
-        verified_route='qianniu_decoration_v1',
+        verified_route=writeback.VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=_session,
     )
 
@@ -188,6 +203,12 @@ async def _post(client: AsyncClient, store_id: str, path: str, body=None):
     return await client.post(
         f'/api/stores/{store_id}/main-3-4/{path}', json=body or {}
     )
+
+
+async def _get(c: AsyncClient, sid: str, **params):
+    return (
+        await c.get(f'/api/stores/{sid}/main-3-4/items', params=params)
+    ).json()
 
 
 async def _make_store(
@@ -269,37 +290,28 @@ class TestStateMachineGuards:
         assert done.status == S.DONE
 
     def test_retry_count_capped_at_default_two_auto_retries(self):
-        snap = state.submit_for_ai_review(
-            state.start_generation(Snap(status=S.MISSING_3_4))
-        )
+        snap = state.start_generation(Snap(status=S.MISSING_3_4))
         assert snap.max_auto_retries == state.DEFAULT_MAX_AUTO_RETRIES == 2
 
-        rej1 = state.apply_ai_review(snap, AO.REJECT)
-        dec1 = state.handle_ai_rejection_retry(rej1, automatic=True)
-        assert (dec1.auto_retried, dec1.parked) == (True, False)
-        assert dec1.snapshot.auto_retry_count == 1
-
-        rej2 = state.apply_ai_review(
-            state.submit_for_ai_review(dec1.snapshot), AO.REJECT
-        )
-        dec2 = state.handle_ai_rejection_retry(rej2, automatic=True)
-        assert (dec2.auto_retried, dec2.parked) == (True, False)
-        assert dec2.snapshot.auto_retry_count == 2
+        for count in (1, 2):
+            rej = state.apply_ai_review(
+                state.submit_for_ai_review(snap), AO.REJECT
+            )
+            dec = state.handle_ai_rejection_retry(rej, automatic=True)
+            assert (dec.auto_retried, dec.parked) == (True, False)
+            assert dec.snapshot.auto_retry_count == count
+            snap = dec.snapshot
 
         rej3 = state.apply_ai_review(
-            state.submit_for_ai_review(dec2.snapshot), AO.REJECT
+            state.submit_for_ai_review(snap), AO.REJECT
         )
         dec3 = state.handle_ai_rejection_retry(rej3, automatic=True)
         assert (dec3.auto_retried, dec3.parked) == (False, True)
         assert dec3.snapshot.status == S.AI_REJECTED
         with pytest.raises(state.RetryLimitExceededError):
             state.start_generation(rej3, automatic=True)
-        assert (
-            state.handle_ai_rejection_retry(
-                rej3, automatic=False
-            ).snapshot.status
-            == S.GENERATING
-        )
+        manual = state.handle_ai_rejection_retry(rej3, automatic=False)
+        assert manual.snapshot.status == S.GENERATING
 
 
 class TestDeterministicAndVisionReview:
@@ -458,25 +470,39 @@ class TestWritebackGate:
     async def test_injected_transport_re_reads_and_mismatch_locks_reupload(
         self,
     ):
+        assert (
+            writeback.ALL_SUCAI_ROUTE_SPEC.selector_iframe_origin
+            == 'https://market.m.taobao.com'
+        )
         ok_tr = _FakeTransport()
         ok_out = await writeback.execute_writeback(
             _approved_req(), _verified_contract(ok_tr)
         )
-        assert (ok_tr.writes, ok_tr.reads) == (1, 2)
+        assert (ok_tr.writes, ok_tr.reads, ok_tr.reloads) == (1, 1, 1)
         assert ok_out.resolution is GateResolution.RESOLVED
         assert ok_out.item_status is S.DONE
         assert ok_out.readback_status is RS.MATCHED
 
-        sq = (MI(url='https://img.example.test/sq.jpg', width=800, height=800),)
-        bad_tr = _FakeTransport(after=_item_snap(images=sq))
+        # Snapshot without full-page reload after publish must fail readback.
+        no_rel = _FakeTransport(reload_ok=False)
+        nr_out = await writeback.execute_writeback(
+            _approved_req(), _verified_contract(no_rel)
+        )
+        assert nr_out.readback_status is RS.MISMATCH
+        assert nr_out.item_status is S.READBACK_FAILED
+
+        sq = (_slot('https://img.example.test/sq.jpg', 800, 800),)
+        bad_tr = _FakeTransport(
+            after=_item_snap(images=sq, empty=5, reloaded=True)
+        )
         bad_out = await writeback.execute_writeback(
             _approved_req(), _verified_contract(bad_tr)
         )
-        assert (bad_tr.writes, bad_tr.reads) == (1, 2)
+        assert (bad_tr.writes, bad_tr.reads, bad_tr.reloads) == (1, 1, 1)
         assert bad_out.resolution is GateResolution.HUMAN_REQUIRED
         assert bad_out.item_status is S.READBACK_FAILED
         assert bad_out.readback_status is RS.MISMATCH
-        assert bad_out.auto_reupload_allowed is False
+        assert not bad_out.auto_reupload_allowed
         assert bad_out.gate.code is GC.READBACK_MISMATCH_LOCKED
 
         with pytest.raises(writeback.AutomaticReuploadForbiddenError):
@@ -491,10 +517,11 @@ class TestWritebackGate:
         assert bad_tr.writes == 1
 
     async def test_prewrite_security_gate_and_execute_readback(self):
-        has_img = (
-            MI(url='https://img.example.test/3x4.jpg', width=750, height=1000),
+        existing = _FakeTransport(
+            before=_item_snap(
+                images=(_slot('https://img.example.test/3x4.jpg'),)
+            )
         )
-        existing = _FakeTransport(before=_item_snap(images=has_img))
         pre_out = await writeback.execute_writeback(
             _approved_req(), _verified_contract(existing)
         )
@@ -515,12 +542,20 @@ class TestWritebackGate:
         assert (
             await writeback.execute_readback(_approved_req())
         ).readback_status is RS.NOT_RUN
-        rb_tr = _FakeTransport(before=_item_snap())
+        rb_tr = _FakeTransport(
+            before=_item_snap(empty=5),
+            after=_item_snap(empty=5, reloaded=True),
+        )
         rb_fail = await writeback.execute_readback(
             _approved_req(), _verified_contract(rb_tr)
         )
         assert rb_fail.readback_status is RS.MISMATCH
         assert rb_fail.item_status is S.READBACK_FAILED
+        rb_tr.after = _item_snap(
+            images=(_slot('https://img.example.test/n.png'),),
+            empty=4,
+            reloaded=True,
+        )
         rb_ok = await writeback.execute_readback(
             _approved_req(status=S.READBACK_FAILED), _verified_contract(rb_tr)
         )
@@ -601,39 +636,25 @@ class TestModelsAndRouterAPI:
         tmp_path,
     ):
         c, db = authenticated_client, async_db_session
-        store = await _make_store(db, name='acme-tmall', platforms=['tmall'])
-        sid = store.id
-        scan = await _post(
-            c,
-            sid,
-            'scan',
-            {
-                'items': [
-                    {
-                        'item_id': 'widget-006',
-                        'title': 'Widget 006',
-                        'source_images': ['1x1.jpg'],
-                    },
-                    {
-                        'item_id': 'widget-007',
-                        'title': 'Widget 007',
-                        'current_3_4_images': [
-                            {'url': '7.jpg', 'width': 750, 'height': 1000}
-                        ],
-                    },
-                ]
-            },
-        )
+        sid = (await _make_store(db, name='acme-tmall', platforms=['tmall'])).id
+        w6_row = {
+            'item_id': 'widget-006',
+            'title': 'W6',
+            'source_images': ['1.jpg'],
+        }
+        w7_row = {
+            'item_id': 'widget-007',
+            'title': 'W7',
+            'current_3_4_images': [
+                {'url': '7.jpg', 'width': 240, 'height': 320}
+            ],
+        }
+        scan = await _post(c, sid, 'scan', {'items': [w6_row, w7_row]})
         assert scan.status_code == 200
         assert scan.json()['counts']['missing_3_4'] == 1
         assert scan.json()['counts']['done'] == 1
 
-        listed = (
-            await c.get(
-                f'/api/stores/{sid}/main-3-4/items',
-                params={'status': 'missing_3_4'},
-            )
-        ).json()
+        listed = await _get(c, sid, status='missing_3_4')
         assert listed['supported'] and listed['counts']['done'] == 1
         assert [i['item_id'] for i in listed['items']] == ['widget-006']
 
@@ -641,10 +662,8 @@ class TestModelsAndRouterAPI:
         bad.write_bytes(_make_png(800, 800))
         good.write_bytes(_make_png(750, 1000))
 
-        w6 = 'items/widget-006'
-
         async def ip(ep: str, body=None):
-            return await _post(c, sid, f'{w6}/{ep}', body)
+            return await _post(c, sid, f'items/widget-006/{ep}', body)
 
         await ip('candidates', {'image_path': str(bad)})
         rev_bad = (await ip('ai-review')).json()
@@ -668,16 +687,15 @@ class TestModelsAndRouterAPI:
         assert rev_good['item']['status'] == 'pending_human_review'
         assert (await ip('writeback')).status_code == 409
 
-        db.add(
-            User(
-                id=AI_BOT_USER_ID,
-                username='ai_bot',
-                email='ai@example.test',
-                password_hash='x',
-                role=AI_BOT_ROLE,
-                is_active=True,
-            )
+        bot = User(
+            id=AI_BOT_USER_ID,
+            username='ai_bot',
+            email='ai@example.test',
+            password_hash='x',
+            role=AI_BOT_ROLE,
+            is_active=True,
         )
+        db.add(bot)
         await db.commit()
         c.cookies.set('auth_token', create_token(AI_BOT_USER_ID, AI_BOT_ROLE))
         assert (
@@ -685,16 +703,14 @@ class TestModelsAndRouterAPI:
         ).status_code == 403
 
         uid = (
-            await db.execute(select(User.id).where(User.role == 'user'))
-        ).scalar_one()
+            await db.scalars(select(User.id).where(User.role == 'user'))
+        ).one()
         c.cookies.set('auth_token', create_token(uid, 'user'))
         app_resp = await ip(
-            'human-review', {'decision': 'approve', 'note': 'Approved'}
+            'human-review', {'decision': 'approve', 'note': 'ok'}
         )
-        assert (
-            app_resp.status_code == 200
-            and app_resp.json()['status'] == 'pending_writeback'
-        )
+        assert app_resp.status_code == 200
+        assert app_resp.json()['status'] == 'pending_writeback'
 
         gate = (await ip('writeback')).json()
         assert gate['gate_resolution'] == 'human_required'
@@ -702,11 +718,11 @@ class TestModelsAndRouterAPI:
         assert (await c.get(gate['download_url'])).content == good.read_bytes()
 
         tr = _FakeTransport(
-            before=_item_snap(store='acme-tmall'),
-            after=_item_snap(store='acme-tmall'),
+            before=_item_snap(store='acme-tmall', empty=5),
+            after=_item_snap(store='acme-tmall', empty=5, reloaded=True),
         )
-        app.dependency_overrides[main_3_4_router.get_writeback_contract] = (
-            lambda: _verified_contract(tr, store_name='acme-tmall')
+        app.dependency_overrides[r_m34.get_writeback_contract] = lambda: (
+            _verified_contract(tr, store_name='acme-tmall')
         )
         try:
             wm = (await ip('writeback')).json()
@@ -719,13 +735,9 @@ class TestModelsAndRouterAPI:
 
             tr.after = _item_snap(
                 store='acme-tmall',
-                images=(
-                    MI(
-                        url='https://img.example.test/ok.png',
-                        width=750,
-                        height=1000,
-                    ),
-                ),
+                images=(_slot('https://img.example.test/ok.png'),),
+                empty=4,
+                reloaded=True,
             )
             rb = (await ip('readback')).json()
             assert (
@@ -733,9 +745,7 @@ class TestModelsAndRouterAPI:
                 and rb['item']['status'] == 'done'
             )
         finally:
-            app.dependency_overrides.pop(
-                main_3_4_router.get_writeback_contract, None
-            )
+            app.dependency_overrides.pop(r_m34.get_writeback_contract, None)
 
     async def test_scan_empty_search_human_reject_and_readback_gate(
         self,
@@ -743,12 +753,10 @@ class TestModelsAndRouterAPI:
         async_db_session: AsyncSession,
         tmp_path,
     ):
-        c = authenticated_client
+        c, db = authenticated_client, async_db_session
+        pc = {'taobao': ['CN']}
         store = await _make_store(
-            async_db_session,
-            name='acme-pc',
-            platforms=['amazon'],
-            platform_countries={'taobao': ['CN']},
+            db, name='acme-pc', platforms=['amazon'], platform_countries=pc
         )
         sid = store.id
 
@@ -756,40 +764,25 @@ class TestModelsAndRouterAPI:
             return await _post(c, sid, f'items/widget-008/{ep}', body)
 
         empty = (await _post(c, sid, 'scan')).json()
-        assert (
-            empty['gate_resolution'] == 'human_required'
-            and empty['scanned_count'] == 0
-        )
+        assert empty['gate_resolution'] == 'human_required'
+        assert empty['scanned_count'] == 0
 
-        await _post(
-            c,
-            sid,
-            'scan',
-            {'items': [{'item_id': 'widget-008', 'title': 'Widget 008'}]},
-        )
-        q_items = (
-            await c.get(
-                f'/api/stores/{sid}/main-3-4/items', params={'q': 'widget-008'}
-            )
-        ).json()['items']
-        assert [i['item_id'] for i in q_items] == ['widget-008']
+        item8 = {'item_id': 'widget-008', 'title': 'W8'}
+        await _post(c, sid, 'scan', {'items': [item8]})
+        assert [
+            i['item_id'] for i in (await _get(c, sid, q='widget-008'))['items']
+        ] == ['widget-008']
 
         good = tmp_path / 'w8.png'
         good.write_bytes(_make_png(750, 1000))
         await ip('candidates', {'image_path': str(good)})
         await ip('ai-review')
         rej = (
-            await ip(
-                'human-review', {'decision': 'reject', 'note': 'Color shifted'}
-            )
+            await ip('human-review', {'decision': 'reject', 'note': 'bad'})
         ).json()
-        assert (
-            rej['status'] == 'human_rejected'
-            and rej['last_error'] == 'Color shifted'
-        )
-        assert (await ip('retry', {'automatic': False})).json()[
-            'status'
-        ] == 'generating'
+        assert rej['status'] == 'human_rejected' and rej['last_error'] == 'bad'
+        ret = (await ip('retry', {'automatic': False})).json()
+        assert ret['status'] == 'generating'
 
         await ip('candidates', {'image_path': str(good)})
         await ip('ai-review')
