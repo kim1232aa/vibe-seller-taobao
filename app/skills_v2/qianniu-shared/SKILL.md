@@ -59,8 +59,13 @@ PY
 
 Then hand off with `AskUserQuestion` ("scan the QR / complete slider+SMS in
 the visible window, then continue"), and poll `location.href` until the
-workbench loads. **Don't drag the slider programmatically** — Taobao flags
-automated drags and burns the account's attempts.
+workbench loads. The default stays human-in-the-loop: automated drags burn
+the account's attempts when they fail, so the skill hands the challenge to
+the user. An OPT-IN automated solver exists for the slide-right variant
+(`app/browser/taobao_slider.py`, ported from the reference project: three
+paced drag variants per login, honest `cleared` only when the knob
+disappears, puzzle/click/SMS still human) — run it only when the store
+owner has accepted the risk; otherwise keep the human handoff above.
 
 Password login (fallback) fills the `havanalogin.taobao.com` iframe
 (`#fm-login-id`, `#fm-login-password`, `button[type=submit]`) via `js(...)`,
