@@ -11,12 +11,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
+from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.schemas import (
     AttachCandidateRequest,
     GateOut,
     ReadbackRequestBody,
+    ReadbackUnlockRequestBody,
+    ReadbackUnlockResponse,
     WorkbenchItemOut,
     WorkbenchListResponse,
     WritebackActionResponse,
@@ -26,8 +29,10 @@ from app.main_3_4.state import (
     RetryLimitExceededError,
     StateTransitionError,
     WorkbenchItemStatus,
+    WritebackStatus,
     start_generation,
     submit_for_ai_review,
+    transition,
 )
 from app.main_3_4.wiring import (
     ApprovedCandidatesResolutionError,
@@ -43,10 +48,13 @@ from app.main_3_4.wiring import (
     get_source_fetcher as get_source_fetcher,
     get_vision_reviewer as get_vision_reviewer,
     get_writeback_contract as get_writeback_contract,
+    monotonic_iso_clock,
     multi_candidate_snapshot,
     parse_item_slot_occupancy,
     resolve_and_pack_archive,
+    resolve_item_readback_lock,
     resolve_target_candidates,
+    select_readback_writeback,
     serialize_after_snapshot,
     snapshot_to_slot_occupancy_json,
 )
@@ -59,6 +67,7 @@ from app.main_3_4.writeback import (
     execute_readback,
     execute_writeback,
 )
+from app.main_3_4.writeback_slots import READBACK_UNLOCK_GATE_CODE
 from app.models.main_3_4 import (
     Main34Candidate,
     Main34Item,
@@ -310,14 +319,12 @@ async def request_writeback(
         ),
         candidates[0],
     )
-    prev_wb = await repo.latest_writeback(
-        db, item.id, primary.candidate_id
-    ) or await repo.latest_writeback(db, item.id)
+    target_ids = [t.candidate_id for t in slot_targets]
+    lock_state, all_wbs = await resolve_item_readback_lock(
+        db, item.id, target_ids
+    )
 
     snap = multi_candidate_snapshot(item, candidates)
-    auto_allowed = (
-        prev_wb.auto_reupload_allowed if prev_wb is not None else True
-    )
     recorded_occ, occ_missing = parse_item_slot_occupancy(item)
     req = WritebackRequest(
         store_id=store_id,
@@ -327,7 +334,9 @@ async def request_writeback(
         candidate_image_path=primary.image_path,
         state=snap,
         automatic=body.automatic,
-        auto_reupload_allowed=auto_allowed,
+        auto_reupload_allowed=not lock_state.locked,
+        readback_locked=lock_state.locked,
+        manual_unlock_confirmed=lock_state.manual_unlock_confirmed,
         candidate_image_paths=tuple(t.image_path for t in slot_targets),
         slot_targets=slot_targets,
         recorded_slot_occupancy=recorded_occ,
@@ -340,7 +349,7 @@ async def request_writeback(
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
-    now = repo.now_iso()
+    now = monotonic_iso_clock(all_wbs[-1].created_at if all_wbs else None)()
     archive_link = archive_url(store_id, item.item_id)
     wb = Main34Writeback(
         workbench_item_id=item.id,
@@ -450,9 +459,15 @@ async def request_readback(
         ),
         candidates[0],
     )
-    wb = await repo.latest_writeback(db, item.id, primary.candidate_id)
-    if wb is None and body.candidate_id is None:
-        wb = await repo.latest_writeback(db, item.id)
+    target_ids = [t.candidate_id for t in slot_targets]
+    lock_state, all_wbs = await resolve_item_readback_lock(
+        db, item.id, target_ids
+    )
+    wb = select_readback_writeback(
+        all_wbs,
+        candidate_ids=target_ids,
+        explicit_candidate_id=body.candidate_id,
+    )
 
     snap = multi_candidate_snapshot(item, candidates)
     before_snap = repo.baseline_before_snapshot(store, item, wb)
@@ -471,9 +486,9 @@ async def request_readback(
         candidate_id=primary.candidate_id,
         candidate_image_path=primary.image_path,
         state=snap,
-        auto_reupload_allowed=(
-            wb.auto_reupload_allowed if wb is not None else False
-        ),
+        auto_reupload_allowed=False,
+        readback_locked=lock_state.locked,
+        manual_unlock_confirmed=lock_state.manual_unlock_confirmed,
         candidate_image_paths=tuple(t.image_path for t in slot_targets),
         slot_targets=slot_targets,
     )
@@ -489,10 +504,10 @@ async def request_readback(
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
-    now = repo.now_iso()
+    now = monotonic_iso_clock(all_wbs[-1].created_at if all_wbs else None)()
     archive_link = archive_url(store_id, item.item_id)
     if outcome.readback_status != ReadbackStatus.NOT_RUN:
-        if wb is None:
+        if wb is None or wb.gate_code == READBACK_UNLOCK_GATE_CODE:
             wb = Main34Writeback(
                 workbench_item_id=item.id,
                 store_id=store_id,
@@ -565,6 +580,120 @@ async def request_readback(
         item_out=item_out,
         manual_upload_url=contract.manual_upload_url,
         manual_slots=manual_slots,
+    )
+
+
+@router.post(
+    '/items/{item_id}/readback-unlock', response_model=ReadbackUnlockResponse
+)
+async def unlock_readback_mismatch(
+    store_id: str,
+    item_id: str,
+    body: ReadbackUnlockRequestBody = Body(
+        default_factory=ReadbackUnlockRequestBody
+    ),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Explicit human unlock after readback mismatch; returns to human review."""
+    if user.role == AI_BOT_ROLE:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                'Only a human user in the web UI can unlock a readback-locked '
+                '3:4 item'
+            ),
+        )
+    await repo.require_taobao_store(db, store_id)
+    item = await repo.find_item(db, store_id, item_id)
+    lock_state, all_wbs = await resolve_item_readback_lock(db, item.id)
+    if (
+        not lock_state.locked
+        and item.status != WorkbenchItemStatus.READBACK_FAILED.value
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail='Item is not locked by a readback mismatch',
+        )
+
+    latest_cand = await repo.latest_candidate(db, item.id)
+    anchor_cand_id = (
+        all_wbs[-1].candidate_id
+        if all_wbs
+        else (latest_cand.candidate_id if latest_cand is not None else None)
+    )
+    if not anchor_cand_id:
+        raise HTTPException(
+            status_code=404, detail='No candidate image attached for item'
+        )
+
+    current_status = WorkbenchItemStatus(item.status)
+    if current_status in (
+        WorkbenchItemStatus.READBACK_FAILED,
+        WorkbenchItemStatus.PENDING_WRITEBACK,
+    ):
+        snap = repo.snapshot_from_records(item, latest_cand)
+        next_status = transition(
+            snap, WorkbenchItemStatus.PENDING_HUMAN_REVIEW
+        ).status
+    elif current_status in (
+        WorkbenchItemStatus.AI_REJECTED,
+        WorkbenchItemStatus.HUMAN_REJECTED,
+        WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.AI_REVIEWING,
+    ):
+        next_status = current_status
+    else:
+        next_status = WorkbenchItemStatus.PENDING_HUMAN_REVIEW
+
+    now = monotonic_iso_clock(all_wbs[-1].created_at if all_wbs else None)()
+    note = body.note.strip()
+    unlock_wb = Main34Writeback(
+        workbench_item_id=item.id,
+        store_id=store_id,
+        item_id=item.item_id,
+        candidate_id=anchor_cand_id,
+        before_snapshot='{}',
+        after_snapshot=json.dumps(
+            {
+                'readback_unlock': {
+                    'unlocked_by': user.id,
+                    'unlocked_username': user.username,
+                    'unlocked_at': now,
+                    'note': note,
+                    'previous_status': item.status,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        status=WritebackStatus.PENDING_WRITEBACK.value,
+        gate_resolution=GateResolution.RESOLVED.value,
+        gate_code=READBACK_UNLOCK_GATE_CODE,
+        manual_upload_url=None,
+        auto_reupload_allowed=False,
+        error=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(unlock_wb)
+    item.status = next_status.value
+    item.last_error = None
+    item.updated_at = now
+    await db.commit()
+    await db.refresh(item)
+    await db.refresh(unlock_wb)
+
+    item_out = repo.item_to_out(
+        item, latest_candidate=latest_cand, latest_writeback=unlock_wb
+    )
+    return ReadbackUnlockResponse(
+        unlocked=True,
+        unlocked_by=user.id,
+        unlocked_at=now,
+        note=note,
+        readback_locked=True,
+        manual_unlock_confirmed=True,
+        item=item_out,
     )
 
 

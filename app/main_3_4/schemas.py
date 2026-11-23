@@ -68,6 +68,10 @@ class ReadbackRequestBody(BaseModel):
     candidate_ids: list[SafeStr] | None = None
 
 
+class ReadbackUnlockRequestBody(BaseModel):
+    note: SafeStr = ''
+
+
 class SlotReadbackOut(BaseModel):
     slot_index: int
     matched: bool
@@ -281,4 +285,14 @@ class WritebackActionResponse(BaseModel):
     write_mode_detail: str | None = None
     occupancy_note: str | None = None
     writeback: WritebackOut | None = None
+    item: WorkbenchItemOut
+
+
+class ReadbackUnlockResponse(BaseModel):
+    unlocked: bool
+    unlocked_by: str
+    unlocked_at: str
+    note: str
+    readback_locked: bool
+    manual_unlock_confirmed: bool
     item: WorkbenchItemOut

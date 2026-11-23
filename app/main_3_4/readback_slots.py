@@ -9,7 +9,7 @@ identity matching.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.main_3_4.qianniu_spec import MAX_MAIN_3_4_SLOTS
@@ -29,10 +29,12 @@ from app.main_3_4.writeback_slots import (
     WritebackGateCode,
     WritebackSlotTarget,
     build_error_per_slot,
+    safe_slot_filename,
 )
 from app.taobao_publish.models import DEFAULT_ASPECT_TOLERANCE
 
 MISSING_OCCUPANCY_LIVE_NOTE = '工作台无格位记录，以写入前现场读取为准'
+INFERRED_SINGLE_SLOT_NOTE = '格号未知，按第一个空位处理'
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class PrewriteSlotCheckResult:
     gate_code: WritebackGateCode | None = None
     detail: str | None = None
     occupancy_note: str | None = None
+    resolved_targets: tuple[WritebackSlotTarget, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -211,10 +214,66 @@ def check_prewrite_slots(
                 occupancy_note='工作台无格位记录且现场无法确认格位',
             )
 
+    effective_targets = tuple(targets)
+    inferred_targets = [t for t in effective_targets if t.slot_inferred]
+    has_known_occupancy = bool(recorded_slot_occupancy) or (
+        live_by_slot is not None
+    )
+    if len(effective_targets) > 1 and inferred_targets and has_known_occupancy:
+        return PrewriteSlotCheckResult(
+            ok=False,
+            gate_code=WritebackGateCode.ITEM_MISMATCH,
+            detail=(
+                f'{len(effective_targets)} candidate images lack '
+                '1_<itemId>_<n>.jpg slot indices while slot_occupancy is '
+                f'known; refusing to fabricate slot positions 1..'
+                f'{len(effective_targets)}'
+            ),
+            occupancy_note=occupancy_note,
+        )
+
+    if len(effective_targets) == 1 and effective_targets[0].slot_inferred:
+        if live_by_slot is not None:
+            occupied_slots = set(live_by_slot)
+        elif recorded_slot_occupancy:
+            occupied_slots = {
+                e.slot_index for e in recorded_slot_occupancy if e.occupied
+            }
+        else:
+            occupied_slots = set(range(1, len(before.images_3_4) + 1))
+        first_empty = next(
+            (
+                s
+                for s in range(1, MAX_MAIN_3_4_SLOTS + 1)
+                if s not in occupied_slots
+            ),
+            None,
+        )
+        if first_empty is not None:
+            t0 = effective_targets[0]
+            effective_targets = (
+                replace(
+                    t0,
+                    slot_index=first_empty,
+                    filename=safe_slot_filename(
+                        before.item_id,
+                        first_empty,
+                        fallback_path=t0.image_path,
+                    ),
+                    source_index=first_empty,
+                ),
+            )
+            slot_note = f'{INFERRED_SINGLE_SLOT_NOTE}（第{first_empty}格）'
+            occupancy_note = (
+                f'{occupancy_note}；{slot_note}'
+                if occupancy_note
+                else slot_note
+            )
+
     if live_by_slot is not None:
         collisions = sorted({
             target.slot_index
-            for target in targets
+            for target in effective_targets
             if target.slot_index in live_by_slot
         })
         if collisions:
@@ -228,7 +287,7 @@ def check_prewrite_slots(
                 occupancy_note=occupancy_note,
             )
 
-    requested_count = len(targets)
+    requested_count = len(effective_targets)
     if requested_count <= 0:
         return PrewriteSlotCheckResult(
             ok=False,
@@ -274,7 +333,11 @@ def check_prewrite_slots(
                 occupancy_note=occupancy_note,
             )
 
-    return PrewriteSlotCheckResult(ok=True, occupancy_note=occupancy_note)
+    return PrewriteSlotCheckResult(
+        ok=True,
+        occupancy_note=occupancy_note,
+        resolved_targets=effective_targets,
+    )
 
 
 def _has_expected_identity(exp: ExpectedSlotImage) -> bool:
@@ -413,14 +476,13 @@ def _evaluate_one_slot(
     exp: ExpectedSlotImage,
     obs: MeasuredSlotImage | None,
     *,
-    has_baseline: bool,
     tolerance: float,
 ) -> SlotReadbackResult:
-    has_identity = _has_expected_identity(exp)
-    if not has_identity and not has_baseline:
+    if not _has_expected_identity(exp):
         msg = (
-            f'Slot {exp.slot_index}: expected image identity missing without '
-            'baseline before_snapshot'
+            f'Slot {exp.slot_index}: missing expected_url and '
+            'expected_image_id; refusing to verify newly written slot '
+            'without uploaded image identity'
         )
         return SlotReadbackResult(
             slot_index=exp.slot_index,
@@ -428,6 +490,10 @@ def _evaluate_one_slot(
             reason='identity_unknown',
             expected_url=exp.expected_url,
             expected_image_id=exp.expected_image_id,
+            observed_url=obs.url if obs is not None else None,
+            observed_image_id=obs.image_id if obs is not None else None,
+            observed_width=obs.width if obs is not None else None,
+            observed_height=obs.height if obs is not None else None,
             detail=msg,
         )
     if obs is None:
@@ -459,27 +525,26 @@ def _evaluate_one_slot(
                 f'{obs.width}x{obs.height} ({obs.url})'
             ),
         )
-    if has_identity:
-        exp_measured = MeasuredSlotImage(
-            url=exp.expected_url or '',
-            image_id=exp.expected_image_id,
+    exp_measured = MeasuredSlotImage(
+        url=exp.expected_url or '',
+        image_id=exp.expected_image_id,
+    )
+    if not images_match_identity(exp_measured, obs):
+        return SlotReadbackResult(
+            slot_index=exp.slot_index,
+            matched=False,
+            reason='wrong_image',
+            expected_url=exp.expected_url,
+            expected_image_id=exp.expected_image_id,
+            observed_url=obs.url,
+            observed_image_id=obs.image_id,
+            observed_width=obs.width,
+            observed_height=obs.height,
+            detail=(
+                f'Slot {exp.slot_index}: expected '
+                f'{_describe_expected(exp)}, got {_describe_observed(obs)}'
+            ),
         )
-        if not images_match_identity(exp_measured, obs):
-            return SlotReadbackResult(
-                slot_index=exp.slot_index,
-                matched=False,
-                reason='wrong_image',
-                expected_url=exp.expected_url,
-                expected_image_id=exp.expected_image_id,
-                observed_url=obs.url,
-                observed_image_id=obs.image_id,
-                observed_width=obs.width,
-                observed_height=obs.height,
-                detail=(
-                    f'Slot {exp.slot_index}: expected '
-                    f'{_describe_expected(exp)}, got {_describe_observed(obs)}'
-                ),
-            )
     return SlotReadbackResult(
         slot_index=exp.slot_index,
         matched=True,
@@ -638,7 +703,6 @@ def verify_readback_slots(
         _evaluate_one_slot(
             exp,
             paired.get(exp.slot_index),
-            has_baseline=before_snapshot is not None,
             tolerance=tolerance,
         )
         for exp in slots

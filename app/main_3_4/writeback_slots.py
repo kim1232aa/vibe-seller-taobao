@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 import inspect
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -26,6 +27,7 @@ from app.main_3_4.state import StateTransitionError
 from app.taobao_publish.submit_contract import GateResolution
 
 _SLOT_FILENAME_RE = re.compile(r'^1_.+_([1-5])\.[A-Za-z0-9]+$', re.IGNORECASE)
+READBACK_UNLOCK_GATE_CODE = 'readback_unlock_confirmed'
 
 
 class WritebackGateCode(StrEnum):
@@ -150,6 +152,19 @@ class WritebackSlotTarget:
     filename: str = ''
     source_index: int | None = None
     source_image_url: str | None = None
+    slot_inferred: bool = False
+
+
+@dataclass(frozen=True)
+class ReadbackLockState:
+    """Fact-based readback lock derived from persisted Main34Writeback rows."""
+
+    locked: bool = False
+    manual_unlock_confirmed: bool = False
+    locked_writeback_id: str | None = None
+    unlocked_by: str | None = None
+    unlocked_at: str | None = None
+    unlock_note: str = ''
 
 
 @dataclass(frozen=True)
@@ -222,6 +237,7 @@ def resolve_ordered_targets(
                     filename=fname,
                     source_index=src_idx,
                     source_image_url=target.source_image_url,
+                    slot_inferred=target.slot_inferred,
                 )
             )
         normalized.sort(key=lambda item: item.slot_index)
@@ -253,6 +269,7 @@ def resolve_ordered_targets(
                         item_id, slot_idx, fallback_path=path
                     ),
                     source_index=slot_idx,
+                    slot_inferred=False,
                 )
                 for slot_idx, path in pairs
                 if slot_idx is not None
@@ -264,12 +281,14 @@ def resolve_ordered_targets(
                 image_path=path,
                 filename=safe_slot_filename(item_id, idx, fallback_path=path),
                 source_index=idx,
+                slot_inferred=True,
             )
             for idx, path in enumerate(raw_paths, start=1)
         )
 
     single_path = candidate_image_path.strip()
-    slot_idx = parse_slot_index_from_filename(single_path) or 1
+    parsed_single = parse_slot_index_from_filename(single_path)
+    slot_idx = parsed_single if parsed_single is not None else 1
     return (
         WritebackSlotTarget(
             slot_index=slot_idx,
@@ -279,6 +298,7 @@ def resolve_ordered_targets(
                 item_id, slot_idx, fallback_path=single_path
             ),
             source_index=slot_idx,
+            slot_inferred=parsed_single is None,
         ),
     )
 
@@ -369,6 +389,22 @@ def _expected_from_detail_slots(
             )
             for target, slot in zip(targets, detail_slots, strict=True)
         )
+    if (
+        isinstance(raw_result, (list, tuple))
+        and raw_result
+        and all(isinstance(r, WriteExecutionResult) for r in raw_result)
+        and len(raw_result) == len(targets)
+    ):
+        return tuple(
+            ExpectedSlotImage(
+                slot_index=target.slot_index,
+                expected_url=res.uploaded_url,
+                expected_image_id=res.uploaded_image_id,
+                candidate_id=target.candidate_id,
+                local_path=target.image_path,
+            )
+            for target, res in zip(targets, raw_result, strict=True)
+        )
     if isinstance(raw_result, WriteExecutionResult):
         if raw_result.uploaded_slots and len(raw_result.uploaded_slots) == len(
             targets
@@ -387,6 +423,19 @@ def _expected_from_detail_slots(
             )
         if raw_result.uploaded_slots:
             return raw_result.uploaded_slots
+        if len(targets) == 1:
+            return (
+                ExpectedSlotImage(
+                    slot_index=targets[0].slot_index,
+                    expected_url=raw_result.uploaded_url,
+                    expected_image_id=raw_result.uploaded_image_id,
+                    candidate_id=targets[0].candidate_id,
+                    local_path=targets[0].image_path,
+                ),
+            )
+        # Multi-slot scalar result without per-slot identities: never copy
+        # slot 0's URL to sibling slots; missing identities fail closed as
+        # ``identity_unknown`` during readback verification.
         return tuple(
             ExpectedSlotImage(
                 slot_index=target.slot_index,
@@ -491,6 +540,19 @@ async def dispatch_many_transport(
             write_mode_detail=None,
             expected_slots=expected_slots,
             pre_stage_gate=raw_result,
+        )
+
+    if (
+        isinstance(raw_result, (list, tuple))
+        and raw_result
+        and all(isinstance(r, WriteExecutionResult) for r in raw_result)
+    ):
+        return TransportDispatchResult(
+            write_mode=WriteMode.MANY.value,
+            write_mode_detail=None,
+            expected_slots=expected_slots,
+            published=all(r.published for r in raw_result),
+            preloaded_after=preloaded_after,
         )
 
     if isinstance(raw_result, WriteExecutionResult):
@@ -607,4 +669,110 @@ async def dispatch_sequential_fallback(
         write_mode_detail=mode_detail,
         expected_slots=tuple(collected),
         published=all_published,
+    )
+
+
+def _parse_after_snapshot_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def evaluate_readback_lock(records: Sequence[Any]) -> ReadbackLockState:
+    """Compute fact-based readback lock from persisted ``Main34Writeback`` rows.
+
+    Orders records deterministically by ``(created_at, writeback_id)``. A
+    ``readback_failed`` / ``readback_mismatch_locked`` record locks the scope
+    until a subsequent ``done`` (MATCHED) record supersedes it. Pure gate rows
+    (default ``auto_reupload_allowed=True``) never clear a lock. An explicit
+    human ``readback_unlock_confirmed`` record sets ``manual_unlock_confirmed``
+    while keeping ``locked=True`` so automatic re-upload stays forbidden until
+    a verified MATCHED readback succeeds.
+    """
+    ordered = sorted(
+        records,
+        key=lambda r: (
+            str(getattr(r, 'created_at', '') or ''),
+            str(getattr(r, 'writeback_id', '') or ''),
+        ),
+    )
+    locked = False
+    manual_unlock = False
+    locked_wb_id: str | None = None
+    unlocked_by: str | None = None
+    unlocked_at: str | None = None
+    unlock_note = ''
+
+    for row in ordered:
+        status = str(getattr(row, 'status', '') or '')
+        gate_code = str(getattr(row, 'gate_code', '') or '')
+        wb_id = str(getattr(row, 'writeback_id', '') or '') or None
+
+        if (
+            status == 'readback_failed'
+            or gate_code == WritebackGateCode.READBACK_MISMATCH_LOCKED.value
+        ):
+            locked = True
+            manual_unlock = False
+            locked_wb_id = wb_id
+            unlocked_by = None
+            unlocked_at = None
+            unlock_note = ''
+        elif status == 'done':
+            locked = False
+            manual_unlock = False
+            locked_wb_id = None
+            unlocked_by = None
+            unlocked_at = None
+            unlock_note = ''
+        elif locked and gate_code == READBACK_UNLOCK_GATE_CODE:
+            after = _parse_after_snapshot_dict(
+                getattr(row, 'after_snapshot', None)
+            )
+            unlock_info = after.get('readback_unlock')
+            actor = (
+                str(unlock_info.get('unlocked_by') or '').strip()
+                if isinstance(unlock_info, dict)
+                else ''
+            )
+            if actor:
+                manual_unlock = True
+                unlocked_by = actor
+                unlocked_at = str(
+                    unlock_info.get('unlocked_at')
+                    or getattr(row, 'created_at', '')
+                    or ''
+                )
+                unlock_note = str(unlock_info.get('note') or '')
+
+    return ReadbackLockState(
+        locked=locked,
+        manual_unlock_confirmed=manual_unlock,
+        locked_writeback_id=locked_wb_id,
+        unlocked_by=unlocked_by,
+        unlocked_at=unlocked_at,
+        unlock_note=unlock_note,
+    )
+
+
+def combine_readback_locks(*states: ReadbackLockState) -> ReadbackLockState:
+    """Combine item-level and candidate-level lock states without short-circuiting."""
+    locked_states = [st for st in states if st.locked]
+    if not locked_states:
+        return ReadbackLockState(locked=False)
+    all_unlocked = all(st.manual_unlock_confirmed for st in locked_states)
+    first = locked_states[0]
+    return ReadbackLockState(
+        locked=True,
+        manual_unlock_confirmed=all_unlocked,
+        locked_writeback_id=first.locked_writeback_id,
+        unlocked_by=first.unlocked_by if all_unlocked else None,
+        unlocked_at=first.unlocked_at if all_unlocked else None,
+        unlock_note=first.unlock_note if all_unlocked else '',
     )

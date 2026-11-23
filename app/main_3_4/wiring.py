@@ -58,6 +58,10 @@ from app.main_3_4.writeback import (
     WritebackSlotTarget,
 )
 from app.main_3_4.writeback_slots import (
+    READBACK_UNLOCK_GATE_CODE,
+    ReadbackLockState,
+    combine_readback_locks,
+    evaluate_readback_lock,
     parse_slot_index_from_filename,
     safe_slot_filename,
 )
@@ -698,3 +702,82 @@ def resolve_and_pack_archive(
         for file_path, arcname in resolved:
             zf.writestr(arcname, file_path.read_bytes())
     return buf.getvalue()
+
+
+def _row_touches_candidate(row: Main34Writeback, candidate_id: str) -> bool:
+    if row.gate_code == READBACK_UNLOCK_GATE_CODE:
+        return True
+    if row.candidate_id == candidate_id:
+        return True
+    after = repo.parse_json_dict(row.after_snapshot) or {}
+    batch_ids = after.get('candidate_ids')
+    return isinstance(batch_ids, list) and candidate_id in batch_ids
+
+
+async def resolve_item_readback_lock(
+    db: AsyncSession,
+    workbench_item_id: str,
+    candidate_ids: Sequence[str] = (),
+) -> tuple[ReadbackLockState, list[Main34Writeback]]:
+    """Compute fact-based readback lock across item and candidate histories.
+
+    Queries all ``Main34Writeback`` rows ordered deterministically by
+    ``(created_at, writeback_id)`` and evaluates item-level and each candidate's
+    history without ``or`` short-circuiting: if any scope is locked, the item
+    is locked.
+    """
+    rows = list(
+        (
+            await db.execute(
+                select(Main34Writeback)
+                .where(Main34Writeback.workbench_item_id == workbench_item_id)
+                .order_by(
+                    Main34Writeback.created_at.asc(),
+                    Main34Writeback.writeback_id.asc(),
+                )
+            )
+        ).scalars()
+    )
+    states = [evaluate_readback_lock(rows)]
+    for cid in candidate_ids:
+        cand_rows = [r for r in rows if _row_touches_candidate(r, cid)]
+        if cand_rows:
+            states.append(evaluate_readback_lock(cand_rows))
+    return combine_readback_locks(*states), rows
+
+
+def _is_meaningful_readback_row(row: Main34Writeback) -> bool:
+    if row.gate_code == READBACK_UNLOCK_GATE_CODE:
+        return False
+    if row.status in ('readback_failed', 'pending_publish', 'done'):
+        return True
+    if row.expected_url or row.expected_image_id:
+        return True
+    after = repo.parse_json_dict(row.after_snapshot) or {}
+    return bool(after.get('expected_slots'))
+
+
+def select_readback_writeback(
+    all_rows: Sequence[Main34Writeback],
+    *,
+    candidate_ids: Sequence[str],
+    explicit_candidate_id: str | None,
+) -> Main34Writeback | None:
+    """Pick the active writeback context for ``POST /readback`` without ``or`` gaps."""
+    desc = list(reversed(all_rows))
+    if not desc:
+        return None
+    if explicit_candidate_id:
+        cand_rows = [
+            r for r in desc if _row_touches_candidate(r, explicit_candidate_id)
+        ]
+        for row in cand_rows:
+            if _is_meaningful_readback_row(row):
+                return row
+    for row in desc:
+        if _is_meaningful_readback_row(row):
+            return row
+    for row in desc:
+        if row.gate_code != READBACK_UNLOCK_GATE_CODE:
+            return row
+    return desc[0]
