@@ -15,12 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import create_token
 from app.config import AI_BOT_ROLE, AI_BOT_USER_ID
 from app.main import app
-from app.main_3_4 import review, state, writeback
-from app.models.main_3_4 import (
-    Main34Candidate,
-    Main34Item,
-    Main34Writeback,
-)
+from app.main_3_4 import qianniu_spec, review, state, writeback
+from app.models import main_3_4 as m34_models
 from app.models.store import Store
 from app.models.user import User
 from app.routers import main_3_4 as r_m34
@@ -29,16 +25,18 @@ from app.taobao_publish.submit_contract import GateResolution
 
 pytestmark = pytest.mark.unit
 
-S = state.WorkbenchItemStatus
-GC = writeback.WritebackGateCode
-RS = writeback.ReadbackStatus
-MI = writeback.MeasuredSlotImage
+S, STE, Snap = (
+    state.WorkbenchItemStatus,
+    state.StateTransitionError,
+    state.ItemStateSnapshot,
+)
+GC, RS, MI = (
+    writeback.WritebackGateCode,
+    writeback.ReadbackStatus,
+    writeback.MeasuredSlotImage,
+)
 AV = review.AIReviewVerdict
-STE = state.StateTransitionError
-Snap = state.ItemStateSnapshot
-AO = state.AIOutcome
-HD = state.HumanDecision
-RO = state.ReadbackOutcome
+AO, HD, RO = state.AIOutcome, state.HumanDecision, state.ReadbackOutcome
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -156,12 +154,7 @@ def _item_snap(
 
 
 def _approved_req(
-    *,
-    status: state.WorkbenchItemStatus = (
-        state.WorkbenchItemStatus.PENDING_WRITEBACK
-    ),
-    automatic: bool = False,
-    auto_reupload_allowed: bool = True,
+    *, status=S.PENDING_WRITEBACK, automatic=False, auto_reupload_allowed=True
 ) -> writeback.WritebackRequest:
     return writeback.WritebackRequest(
         store_id='store-1',
@@ -169,10 +162,8 @@ def _approved_req(
         item_id='widget-006',
         candidate_id='cand-1',
         candidate_image_path='generated_images/widget-006-3x4.png',
-        state=state.ItemStateSnapshot(
-            status=status,
-            ai_outcome=state.AIOutcome.PASS,
-            human_decision=state.HumanDecision.APPROVE,
+        state=Snap(
+            status=status, ai_outcome=AO.PASS, human_decision=HD.APPROVE
         ),
         automatic=automatic,
         auto_reupload_allowed=auto_reupload_allowed,
@@ -180,8 +171,8 @@ def _approved_req(
 
 
 def _verified_contract(
-    transport: _FakeTransport, *, logged_in=True, store_name='acme-shop'
-) -> writeback.WritebackContract:
+    tr: _FakeTransport, *, logged_in=True, store_name='acme-shop'
+):
     async def _session(sid: str):
         if not logged_in:
             return None
@@ -193,16 +184,14 @@ def _verified_contract(
         )
 
     return writeback.WritebackContract(
-        transport=transport,
+        transport=tr,
         verified_route=writeback.VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=_session,
     )
 
 
-async def _post(client: AsyncClient, store_id: str, path: str, body=None):
-    return await client.post(
-        f'/api/stores/{store_id}/main-3-4/{path}', json=body or {}
-    )
+async def _post(c: AsyncClient, sid: str, path: str, body=None):
+    return await c.post(f'/api/stores/{sid}/main-3-4/{path}', json=body or {})
 
 
 async def _get(c: AsyncClient, sid: str, **params):
@@ -275,7 +264,14 @@ class TestStateMachineGuards:
             ai_outcome=AO.PASS,
             human_decision=HD.APPROVE,
         )
-        checking = state.enter_readback(state.begin_writeback(approved))
+        pending_pub = state.mark_pending_publish(
+            state.begin_writeback(approved)
+        )
+        assert pending_pub.status == S.PENDING_PUBLISH
+        with pytest.raises(STE):
+            state.transition(pending_pub, S.DONE)
+
+        checking = state.enter_readback(pending_pub)
         with pytest.raises(STE):
             state.transition(checking, S.DONE)
 
@@ -470,6 +466,15 @@ class TestWritebackGate:
     async def test_injected_transport_re_reads_and_mismatch_locks_reupload(
         self,
     ):
+        assert 'text_matches_original' in review.VISION_CHECK_KEYS
+        assert review.TEXT_OVERLAY_POLICY == 'zero_edit_outpaint_first'
+        assert qianniu_spec.RECOMMENDED_3_4_WIDTH == 1440
+        assert qianniu_spec.RECOMMENDED_3_4_HEIGHT == 1920
+        assert qianniu_spec.MAX_MAIN_3_4_SLOTS == 5
+        assert (
+            qianniu_spec.candidate_filename('widget-006', 1)
+            == '1_widget-006_1.jpg'
+        )
         assert (
             writeback.ALL_SUCAI_ROUTE_SPEC.selector_iframe_origin
             == 'https://market.m.taobao.com'
@@ -517,38 +522,35 @@ class TestWritebackGate:
         assert bad_tr.writes == 1
 
     async def test_prewrite_security_gate_and_execute_readback(self):
-        existing = _FakeTransport(
-            before=_item_snap(
-                images=(_slot('https://img.example.test/3x4.jpg'),)
-            )
-        )
-        pre_out = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(existing)
-        )
-        assert pre_out.gate.code is GC.ALREADY_HAS_3_4 and existing.writes == 0
+        ew, er = writeback.execute_writeback, writeback.execute_readback
+        has = (_slot('https://img.example.test/3x4.jpg'),)
+        existing = _FakeTransport(before=_item_snap(images=has))
+        pre = await ew(_approved_req(), _verified_contract(existing))
+        assert pre.gate.code is GC.ALREADY_HAS_3_4 and existing.writes == 0
 
-        sec_tr = _FakeTransport(
+        unpub = _FakeTransport(
+            write_result=writeback.WriteExecutionResult(published=False)
+        )
+        up = await ew(_approved_req(), _verified_contract(unpub))
+        assert up.item_status is S.PENDING_PUBLISH and unpub.reloads == 0
+        assert up.gate.code is GC.PUBLISH_CONFIRMATION_REQUIRED
+
+        sec = _FakeTransport(
             write_result=writeback.WritebackGate(
                 code=GC.SECURITY_CHECK_REQUIRED, detail='slider'
             )
         )
-        sec_out = await writeback.execute_writeback(
-            _approved_req(), _verified_contract(sec_tr)
-        )
+        sec_out = await ew(_approved_req(), _verified_contract(sec))
         assert sec_out.resolution is GateResolution.HUMAN_REQUIRED
         assert sec_out.item_status is S.PENDING_WRITEBACK
         assert sec_out.gate.code is GC.SECURITY_CHECK_REQUIRED
 
-        assert (
-            await writeback.execute_readback(_approved_req())
-        ).readback_status is RS.NOT_RUN
+        assert (await er(_approved_req())).readback_status is RS.NOT_RUN
         rb_tr = _FakeTransport(
             before=_item_snap(empty=5),
             after=_item_snap(empty=5, reloaded=True),
         )
-        rb_fail = await writeback.execute_readback(
-            _approved_req(), _verified_contract(rb_tr)
-        )
+        rb_fail = await er(_approved_req(), _verified_contract(rb_tr))
         assert rb_fail.readback_status is RS.MISMATCH
         assert rb_fail.item_status is S.READBACK_FAILED
         rb_tr.after = _item_snap(
@@ -556,7 +558,7 @@ class TestWritebackGate:
             empty=4,
             reloaded=True,
         )
-        rb_ok = await writeback.execute_readback(
+        rb_ok = await er(
             _approved_req(status=S.READBACK_FAILED), _verified_contract(rb_tr)
         )
         assert rb_ok.readback_status is RS.MATCHED
@@ -567,19 +569,18 @@ class TestModelsAndRouterAPI:
     async def test_models_persist_all_three_records(
         self, async_db_session: AsyncSession
     ):
-        store = await _make_store(
-            async_db_session, name='acme-tb', platforms=['taobao']
-        )
-        item = Main34Item(
+        db = async_db_session
+        store = await _make_store(db, name='acme-tb', platforms=['taobao'])
+        item = m34_models.Main34Item(
             store_id=store.id,
             item_id='widget-006',
             title='Widget 006',
             source_images=json.dumps(['https://img.example.test/1.jpg']),
-            status=state.WorkbenchItemStatus.MISSING_3_4.value,
+            status=S.MISSING_3_4.value,
         )
-        async_db_session.add(item)
-        await async_db_session.flush()
-        cand = Main34Candidate(
+        db.add(item)
+        await db.flush()
+        cand = m34_models.Main34Candidate(
             workbench_item_id=item.id,
             store_id=store.id,
             item_id=item.item_id,
@@ -587,24 +588,25 @@ class TestModelsAndRouterAPI:
             image_path='generated_images/widget-006.png',
             model='nano-banana-pro-2k',
         )
-        async_db_session.add(cand)
-        await async_db_session.flush()
-        wb = Main34Writeback(
+        db.add(cand)
+        await db.flush()
+        wb = m34_models.Main34Writeback(
             workbench_item_id=item.id,
             store_id=store.id,
             item_id=item.item_id,
             candidate_id=cand.candidate_id,
             status=state.WritebackStatus.PENDING_WRITEBACK.value,
         )
-        async_db_session.add(wb)
-        await async_db_session.commit()
+        db.add(wb)
+        await db.commit()
         assert cand.candidate_id == cand.id and wb.writeback_id == wb.id
 
     async def test_mutating_routes_refuse_non_taobao_or_tmall_store(
         self, authenticated_client: AsyncClient, async_db_session: AsyncSession
     ):
+        db = async_db_session
         amz = await _make_store(
-            async_db_session,
+            db,
             name='acme-amz',
             platforms=['amazon'],
             platform_countries={'amazon': ['US']},
@@ -621,13 +623,14 @@ class TestModelsAndRouterAPI:
             ('items/widget-006/readback', {}),
         ):
             r = await _post(authenticated_client, amz.id, path, payload)
-            assert (
-                r.status_code == 400 and 'taobao or tmall' in r.json()['detail']
+            assert r.status_code == 400
+            assert 'taobao or tmall' in r.json()['detail']
+        rows = await db.scalars(
+            select(m34_models.Main34Item).where(
+                m34_models.Main34Item.store_id == amz.id
             )
-        items = await async_db_session.scalars(
-            select(Main34Item).where(Main34Item.store_id == amz.id)
         )
-        assert items.all() == []
+        assert rows.all() == []
 
     async def test_full_workbench_api_flow_and_gates(
         self,

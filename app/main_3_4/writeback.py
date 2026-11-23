@@ -37,6 +37,15 @@ from typing import Protocol
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from app.main_3_4.qianniu_spec import (
+    ALL_SUCAI_ROUTE_SPEC as ALL_SUCAI_ROUTE_SPEC,
+    DEFAULT_MANUAL_UPLOAD_URL as DEFAULT_MANUAL_UPLOAD_URL,
+    VERIFIED_ALL_SUCAI_ROUTE as VERIFIED_ALL_SUCAI_ROUTE,
+    VERIFIED_MODAL_MAX_BYTES as VERIFIED_MODAL_MAX_BYTES,
+    VERIFIED_SELECTOR_IFRAME_ORIGIN as VERIFIED_SELECTOR_IFRAME_ORIGIN,
+    VERIFIED_SELECTOR_IFRAME_PATH as VERIFIED_SELECTOR_IFRAME_PATH,
+    AllSucaiRouteSpec as AllSucaiRouteSpec,
+)
 from app.main_3_4.state import (
     HumanDecision,
     ItemStateSnapshot,
@@ -47,6 +56,7 @@ from app.main_3_4.state import (
     apply_readback,
     begin_writeback,
     enter_readback,
+    mark_pending_publish,
 )
 from app.taobao_publish.models import (
     DEFAULT_ASPECT_TOLERANCE,
@@ -54,37 +64,6 @@ from app.taobao_publish.models import (
     image_aspect,
 )
 from app.taobao_publish.submit_contract import GateResolution
-
-DEFAULT_MANUAL_UPLOAD_URL = (
-    'https://myseller.taobao.com/home.htm/SellManage/all_sucai'
-    '?current=1&pageSize=20'
-)
-VERIFIED_ALL_SUCAI_ROUTE = 'qianniu_all_sucai_v1'
-VERIFIED_SELECTOR_IFRAME_ORIGIN = 'https://market.m.taobao.com'
-VERIFIED_SELECTOR_IFRAME_PATH = '/app/crs-qn/sucai-selector-ng/index'
-VERIFIED_MODAL_MAX_BYTES = 20 * 1024 * 1024  # 20 MB stated in picker modal
-
-
-@dataclass(frozen=True)
-class AllSucaiRouteSpec:
-    """Verified 2026-11 Qianniu all_sucai selectors and iframe contract."""
-
-    route_id: str = VERIFIED_ALL_SUCAI_ROUTE
-    page_url: str = DEFAULT_MANUAL_UPLOAD_URL
-    container_selector: str = '#icestarkNode'
-    row_selector: str = 'table tbody tr'
-    item_cell_index: int = 1
-    main_1_1_cell_index: int = 2
-    main_3_4_cell_index: int = 3
-    action_cell_index: int = 4
-    empty_slot_selector: str = '.image-empty'
-    filled_image_selector: str = 'img.image-item'
-    selector_iframe_origin: str = VERIFIED_SELECTOR_IFRAME_ORIGIN
-    selector_iframe_path: str = VERIFIED_SELECTOR_IFRAME_PATH
-    modal_max_bytes: int = VERIFIED_MODAL_MAX_BYTES
-
-
-ALL_SUCAI_ROUTE_SPEC = AllSucaiRouteSpec()
 
 
 class WritebackGateCode(StrEnum):
@@ -96,6 +75,7 @@ class WritebackGateCode(StrEnum):
     ITEM_MISMATCH = 'item_mismatch'
     ALREADY_HAS_3_4 = 'already_has_3_4'
     HUMAN_APPROVAL_REQUIRED = 'human_approval_required'
+    PUBLISH_CONFIRMATION_REQUIRED = 'publish_confirmation_required'
     SECURITY_CHECK_REQUIRED = 'security_check_required'
     READBACK_MISMATCH_LOCKED = 'readback_mismatch_locked'
 
@@ -570,8 +550,28 @@ async def execute_writeback(
     if isinstance(outcome, WriteExecutionResult):
         write_result = outcome
         if not outcome.published:
-            write_error = (
-                'Writeback did not complete inline publish confirmation'
+            # Slotted in td[3] form state only; refreshing without inline
+            # 发布 -> 提交主图修改 -> 确定 discards the change.
+            pending_pub = mark_pending_publish(writing_state)
+            detail = (
+                'Image slotted in td[3] form state only; click inline 发布 '
+                'and confirm 提交主图修改 to persist'
+            )
+            return WritebackOutcome(
+                resolution=GateResolution.HUMAN_REQUIRED,
+                item_status=pending_pub.status,
+                writeback_status=WritebackStatus.PENDING_PUBLISH,
+                readback_status=ReadbackStatus.NOT_RUN,
+                auto_reupload_allowed=False,
+                before_snapshot=before,
+                gate=_human_gate(
+                    WritebackGateCode.PUBLISH_CONFIRMATION_REQUIRED,
+                    detail,
+                    request,
+                    contract,
+                ),
+                error=detail,
+                state=pending_pub,
             )
 
     readback_state = enter_readback(writing_state)
@@ -662,6 +662,7 @@ async def execute_readback(
         )
     if request.state.status not in (
         WorkbenchItemStatus.PENDING_WRITEBACK,
+        WorkbenchItemStatus.PENDING_PUBLISH,
         WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.READBACK_FAILED,
     ):

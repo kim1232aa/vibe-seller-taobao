@@ -20,6 +20,7 @@ class WorkbenchItemStatus(StrEnum):
     HUMAN_REJECTED = 'human_rejected'
     PENDING_WRITEBACK = 'pending_writeback'
     WRITING = 'writing'
+    PENDING_PUBLISH = 'pending_publish'
     READBACK_CHECKING = 'readback_checking'
     READBACK_FAILED = 'readback_failed'
     DONE = 'done'
@@ -31,6 +32,7 @@ class WritebackStatus(StrEnum):
 
     PENDING_WRITEBACK = 'pending_writeback'
     WRITING = 'writing'
+    PENDING_PUBLISH = 'pending_publish'
     DONE = 'done'
     READBACK_FAILED = 'readback_failed'
 
@@ -105,9 +107,15 @@ ALLOWED_TRANSITIONS: dict[
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
     }),
     WorkbenchItemStatus.WRITING: frozenset({
+        WorkbenchItemStatus.PENDING_PUBLISH,
         WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.PENDING_WRITEBACK,
         WorkbenchItemStatus.READBACK_FAILED,
+    }),
+    WorkbenchItemStatus.PENDING_PUBLISH: frozenset({
+        WorkbenchItemStatus.READBACK_CHECKING,
+        WorkbenchItemStatus.READBACK_FAILED,
+        WorkbenchItemStatus.PENDING_WRITEBACK,
     }),
     WorkbenchItemStatus.READBACK_CHECKING: frozenset({
         WorkbenchItemStatus.DONE,
@@ -215,6 +223,7 @@ def require_transition(
         if (
             current
             in (
+                WorkbenchItemStatus.PENDING_PUBLISH,
                 WorkbenchItemStatus.READBACK_CHECKING,
                 WorkbenchItemStatus.READBACK_FAILED,
             )
@@ -349,6 +358,11 @@ def begin_writeback(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:
             f'current status is {snapshot.status.value}'
         )
     return transition(snapshot, WorkbenchItemStatus.WRITING)
+
+
+def mark_pending_publish(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:
+    """Record form slotting before inline publish (slotted != persisted)."""
+    return transition(snapshot, WorkbenchItemStatus.PENDING_PUBLISH)
 
 
 def enter_readback(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:

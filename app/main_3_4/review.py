@@ -28,10 +28,17 @@ MIN_HEIGHT = 1000
 CONSERVATIVE_MAX_BYTES = 3 * 1024 * 1024  # 3 MB
 SUPPORTED_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
 
+# Text-bearing main images risk character distortion (e.g. garbled quantity or
+# grade badges) and subject shrinkage when fed wholesale to image-edit models.
+# First version uses zero-edit border extension; any AI edit must crop text
+# bands first per upstream SOP.
+TEXT_OVERLAY_POLICY = 'zero_edit_outpaint_first'
+
 VISION_CHECK_KEYS: tuple[str, ...] = (
     'subject_intact',
     'same_product',
     'appearance_consistent',
+    'text_matches_original',
     'no_extra_items',
     'no_prohibited_overlay',
     'no_artifacts',
