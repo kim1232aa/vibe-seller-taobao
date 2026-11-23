@@ -3,7 +3,20 @@
 // `auth:expired` event so any view/button that hits an expired
 // session redirects to the login screen — no per-caller handling
 // needed (App.tsx listens once and clears auth state).
-import type { ApiToken, CreatedApiToken } from './types'
+import type {
+  ApiToken,
+  CreatedApiToken,
+  WorkbenchListResponse,
+  ScanResponse,
+  WorkbenchItemOut,
+  AIReviewRequest,
+  AIReviewResponse,
+  WritebackActionResponse,
+  AttachCandidateRequest,
+  HumanReviewRequest,
+  WritebackRequestBody,
+  ReadbackRequestBody,
+} from './types'
 import {
   DEFAULT_TIMEOUT_MS, RequestTimeoutError, type RequestOptions,
 } from './lib/requestDeadline'
@@ -58,12 +71,21 @@ const jsonInit = (method: string, body?: unknown): RequestInit => ({
 async function request(
   url: string,
   init: RequestInit,
-  opts?: RequestOptions,
+  opts?: RequestOptions & { signal?: AbortSignal },
 ) {
   const ms = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const ctrl = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, ms)
+
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      ctrl.abort()
+    } else {
+      opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+    }
+  }
+
   try {
     // The deadline covers the body too: a server can send headers and
     // then stall mid-body.
@@ -97,15 +119,15 @@ function reportFailure(url: string, method: string, kind: string, ms: number) {
 }
 
 export const api = {
-  get: (url: string, opts?: RequestOptions) =>
+  get: (url: string, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, { credentials: 'include' }, opts),
-  post: (url: string, body?: unknown, opts?: RequestOptions) =>
+  post: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('POST', body), opts),
-  put: (url: string, body?: unknown, opts?: RequestOptions) =>
+  put: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('PUT', body), opts),
-  patch: (url: string, body?: unknown, opts?: RequestOptions) =>
+  patch: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('PATCH', body), opts),
-  del: (url: string, opts?: RequestOptions) =>
+  del: (url: string, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, { method: 'DELETE', credentials: 'include' }, opts),
 }
 
@@ -157,4 +179,65 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
   form.append('file', file)
   const r = await fetch(`/api/attachments/${taskId}`, { method: 'POST', body: form, credentials: 'include' })
   if (!r.ok) throw new Error(`upload failed (${r.status})`)
+}
+
+// ─── 3:4 Main Image Workbench API (Strictly aligned with M14 Router) ───
+export const main34Api = {
+  getItems: (
+    storeId: string,
+    params?: { status?: string; q?: string; limit?: number; offset?: number; signal?: AbortSignal },
+  ): Promise<WorkbenchListResponse> => {
+    const qs = new URLSearchParams()
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit))
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset))
+    const query = qs.toString() ? `?${qs.toString()}` : ''
+    return api.get(`/api/stores/${storeId}/main-3-4/items${query}`, { signal: params?.signal })
+  },
+  scan: (storeId: string, items: unknown[] = []): Promise<ScanResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan`, { items }),
+  generate: (
+    storeId: string,
+    itemId: string,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`),
+  attachCandidate: (
+    storeId: string,
+    itemId: string,
+    body: AttachCandidateRequest,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/candidates`, body),
+  aiReview: (
+    storeId: string,
+    itemId: string,
+    body?: AIReviewRequest,
+  ): Promise<AIReviewResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/ai-review`, body || {}),
+  retry: (
+    storeId: string,
+    itemId: string,
+    body?: { automatic?: boolean },
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}),
+  skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
+  submitHumanReview: (
+    storeId: string,
+    itemId: string,
+    payload: HumanReviewRequest,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/human-review`, payload),
+  writeback: (
+    storeId: string,
+    itemId: string,
+    body?: WritebackRequestBody,
+  ): Promise<WritebackActionResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback`, body || {}),
+  readback: (
+    storeId: string,
+    itemId: string,
+    body?: ReadbackRequestBody,
+  ): Promise<WritebackActionResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
 }

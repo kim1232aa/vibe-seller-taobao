@@ -428,3 +428,238 @@ export interface StoreEmailLink {
   watermark_date: string | null
   last_polled_at: string | null
 }
+
+// ─── 3:4 Main Image Workbench (M14 Domain Layer Contract) ───
+export type WorkbenchItemStatus =
+  | 'unscanned'
+  | 'missing_3_4'
+  | 'generating'
+  | 'ai_reviewing'
+  | 'ai_rejected'
+  | 'pending_human_review'
+  | 'human_rejected'
+  | 'pending_writeback'
+  | 'writing'
+  | 'pending_publish'
+  | 'readback_checking'
+  | 'readback_failed'
+  | 'done'
+  | 'skipped'
+
+export type Main34ItemStatus = WorkbenchItemStatus
+
+export type AIReviewVerdict = 'pass' | 'reject' | 'needs_human'
+
+export interface VisionCheckItem {
+  key: string
+  passed?: boolean | null
+  reason?: string | null
+}
+
+export interface DeterministicCheckResult {
+  ok: boolean
+  reasons: string[]
+  width?: number | null
+  height?: number | null
+  image_format?: string | null
+  size_bytes?: number | null
+  aspect?: string | null
+  is_blank?: boolean | null
+}
+
+export interface VisionReviewOutcome {
+  verdict: AIReviewVerdict
+  reasons: string[]
+  checks: VisionCheckItem[]
+  model?: string | null
+  raw_output?: string | null
+}
+
+export interface AIReviewResult {
+  verdict: AIReviewVerdict
+  deterministic?: DeterministicCheckResult
+  vision?: VisionReviewOutcome | null
+  reasons?: string[]
+}
+
+export interface CandidateOut {
+  candidate_id: string
+  item_id: string
+  task_id: string | null
+  image_path: string
+  prompt_version: string
+  model: string
+  reference_images: unknown[]
+  ai_review: AIReviewResult | Record<string, unknown> | null
+  human_review: {
+    decision?: string
+    note?: string
+    reviewer_id?: string
+    reviewed_at?: string
+    checklist?: Record<string, boolean>
+  } | null
+  download_url: string
+  created_at: string
+  // Aliases for compatibility
+  id?: string
+  image_url?: string
+}
+
+export type Main34Candidate = CandidateOut
+
+export interface WritebackOut {
+  writeback_id: string
+  candidate_id: string
+  before_snapshot: Record<string, unknown>
+  after_snapshot: Record<string, unknown>
+  status: string
+  gate_resolution?: string | null
+  gate_code?: string | null
+  download_url?: string
+  manual_upload_url?: string
+  expected_url?: string | null
+  auto_reupload_allowed: boolean
+  error: string | null
+  created_at: string
+  updated_at: string
+  // Aliases for compatibility
+  id?: string
+  evidence?: string | null
+}
+
+export type Main34Writeback = WritebackOut
+
+export interface GateOut {
+  code: string
+  resolution: string
+  detail: string
+  download_path?: string | null
+  download_url?: string | null
+  manual_upload_url?: string | null
+}
+
+export interface WorkbenchItemOut {
+  id: string
+  store_id: string
+  item_id: string
+  title: string
+  source_images: unknown[]
+  current_3_4_images: unknown[]
+  status: WorkbenchItemStatus
+  auto_retry_count: number
+  max_auto_retries: number
+  last_error: string | null
+  last_scanned_at: string | null
+  created_at: string
+  updated_at: string
+  latest_candidate: CandidateOut | null
+  latest_writeback: WritebackOut | null
+  // Compatibility getters/aliases
+  candidates?: CandidateOut[]
+  current_candidate?: CandidateOut | null
+  reject_reason?: string | null
+  error?: string | null
+  task_id?: string | null
+}
+
+export type Main34Item = WorkbenchItemOut
+
+export interface WorkbenchListResponse {
+  store_id: string
+  supported: boolean
+  platforms: string[]
+  last_scanned_at: string | null
+  counts: Record<string, number>
+  items: WorkbenchItemOut[]
+  // Pagination aliases
+  total?: number
+  limit?: number
+  offset?: number
+}
+
+export type Main34ItemsResponse = WorkbenchListResponse
+export type Main34Counts = Record<string, number>
+
+export interface ScanItemInput {
+  item_id: string
+  title?: string
+  source_images?: unknown[]
+  current_3_4_images?: unknown[]
+}
+
+export interface ScanRequest {
+  items?: ScanItemInput[]
+}
+
+export interface ScanResponse {
+  ok: boolean
+  store_id: string
+  scanned_count: number
+  gate_resolution: string
+  detail?: string | null
+  last_scanned_at?: string | null
+  counts: Record<string, number>
+  items: WorkbenchItemOut[]
+}
+
+export type Main34ScanResponse = ScanResponse
+
+export interface AttachCandidateRequest {
+  image_path: string
+  task_id?: string
+  prompt_version?: string
+  model?: string
+  reference_images?: string[]
+  automatic?: boolean
+}
+
+export interface AIReviewRequest {
+  candidate_id?: string
+  auto_retry?: boolean
+}
+
+export interface AIReviewResponse {
+  item: WorkbenchItemOut
+  candidate: CandidateOut
+  review: AIReviewResult
+  auto_retry_eligible: boolean
+  auto_retried: boolean
+  parked: boolean
+}
+
+export interface RetryRequest {
+  automatic?: boolean
+}
+
+export interface HumanReviewRequest {
+  decision: 'approve' | 'reject'
+  note?: string
+  candidate_id?: string
+  checklist?: Record<string, boolean>
+}
+
+export interface WritebackRequestBody {
+  candidate_id?: string
+  automatic?: boolean
+}
+
+export interface ReadbackRequestBody {
+  candidate_id?: string
+}
+
+export interface WritebackActionResponse {
+  gate_resolution: string
+  readback_status: string
+  auto_reupload_allowed: boolean
+  gate?: GateOut | null
+  download_path?: string | null
+  download_url?: string | null
+  manual_upload_url: string
+  writeback?: WritebackOut | null
+  item: WorkbenchItemOut
+}
+
+export type Main34WritebackResponse = WritebackActionResponse
+export type Main34ReadbackResponse = WritebackActionResponse
+export type Main34CandidateResponse = WorkbenchItemOut
+export type Main34HumanReviewResponse = WorkbenchItemOut
