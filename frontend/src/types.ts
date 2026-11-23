@@ -94,11 +94,67 @@ export interface UpdateStatus {
   ready_since: number | null
   last_update: LastUpdate | null
 }
+export type ExternalBrowserOwnership = 'mine' | 'other' | 'unknown'
+export type ExternalBrowserProbeStatus =
+  | 'ready'
+  | 'login_wall'
+  | 'no_qianniu_page'
+  | 'not_browser'
+  | 'unreachable'
+  | 'unsafe_endpoint'
+export interface ExternalBrowserMeta {
+  pid: number | null
+  user_data_dir: string | null
+  bound_at: string | null
+  ownership: ExternalBrowserOwnership
+}
+export interface ExternalBrowserPage {
+  title: string
+  url: string
+  is_seller_page: boolean
+  is_login_wall: boolean
+}
+export interface ExternalBrowserProbeResult {
+  port: number
+  host: string
+  alive: boolean
+  is_cdp_browser: boolean
+  status: ExternalBrowserProbeStatus
+  browser: string | null
+  protocol_version: string | null
+  ws_url_valid: boolean
+  total_pages: number
+  taobao_pages: ExternalBrowserPage[]
+  has_qianniu_page: boolean
+  login_wall_detected: boolean
+  ownership: ExternalBrowserOwnership
+  ownership_detail: {
+    ownership: ExternalBrowserOwnership
+    pid: number | null
+    user_data_dir: string | null
+    listen_address: string | null
+    remote_allow_origins_warning: boolean
+    checked_at: string
+  }
+  error: string | null
+}
+export interface ExternalBrowserBindResult {
+  store_id: string
+  external_cdp_port: number | null
+  host: string | null
+  ownership: ExternalBrowserOwnership
+  meta: ExternalBrowserMeta | null
+  active_session_source: 'managed' | 'external' | 'none'
+  shadowed_by_managed: boolean
+  probe: ExternalBrowserProbeResult
+}
 export interface Store {
   id: string; name: string; browser_backend: string; browser_config: Record<string, unknown>;
   ziniao_account_id: string | null; browser_oauth: string | null;
   platforms: string[]; countries: string[];
   platform_countries: Record<string, string[]>;
+  external_cdp_port?: number | null;
+  external_cdp_meta?: ExternalBrowserMeta | null;
   created_at: string; updated_at: string;
 }
 export interface Task extends TaskUsage {

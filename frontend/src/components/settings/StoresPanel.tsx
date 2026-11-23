@@ -114,6 +114,7 @@ export function StoresPanel({ stores, loadStores, emailAccounts, loadEmailAccoun
                 initialValues={store}
                 onSubmit={(data) => updateStore(store.id, data)}
                 onCancel={() => { setEditingStore(null); setError('') }}
+                onExternalBrowserChanged={loadStores}
               />
             </div>
           )
@@ -143,6 +144,16 @@ export function StoresPanel({ stores, loadStores, emailAccounts, loadEmailAccoun
                   )}
                   {store.browser_backend === 'chrome' && !!bc.proxy_server && (
                     <span>{t('settings.proxyServer')}: {String(bc.proxy_server)}</span>
+                  )}
+                  {store.external_cdp_port != null && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-mono text-[11px]">
+                      {t('stores.externalBrowser.badge', { port: store.external_cdp_port })}
+                      {store.external_cdp_meta?.ownership === 'unknown' && (
+                        <span className="text-amber-700 font-sans">
+                          ({t('stores.externalBrowser.unconfirmedShort')})
+                        </span>
+                      )}
+                    </span>
                   )}
                 </div>
               </div>

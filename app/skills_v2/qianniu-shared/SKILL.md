@@ -256,6 +256,57 @@ result = editor.guarded_edit(
   pixels of the header's center X or `None` on ambiguity. X matches the
   column, not the row. This helper does not authorize a SKU or stock change.
 
+## 7. Attaching an existing running browser via external CDP
+
+When a Taobao/Tmall seller is already logged into 千牛 in their own running
+Chrome/Chromium browser, you can bind its local loopback CDP port to the store
+under **Settings → Stores → Edit → Attach Running Browser (Debug Port)** (or
+`PUT /api/stores/{store_id}/external-browser` after probing with
+`POST /api/stores/{store_id}/external-browser/probe`). Once bound and alive,
+`BrowserManager.get_cdp_port(store.id)` returns that external port and the
+3:4 main-image workbench (`session_provider.open_verified_session`) attaches
+directly with `VerifiedSession.external = True`.
+
+### Hard safety rules (mandatory)
+
+- **绝不强杀、绝不关闭外部浏览器**：淘宝登录态是存内存的 session cookie，强杀或关闭外部浏览器进程等于登录丢失。外部会话只打开独立标签页、结束时只关闭自己新建的标签页，绝不向外部浏览器发送 `Browser.close`、终止进程、重启或清理 `--user-data-dir`；解绑或调用 `stop_session` 仅解除绑定并提示「外部浏览器，请手动关闭」。
+- **仅连本机 `127.0.0.1` 且不带 `--remote-allow-origins`**：只接受 `127.0.0.1` 上 `1..65535` 端口，拒绝主机名和非回环地址，并校验 `/json/version` 返回的 `webSocketDebuggerUrl` 必须为 `ws://127.0.0.1:<port>/devtools/...`。启动外部浏览器时**严禁**携带 `--remote-allow-origins=*`（避免任意网页经 CDP 窃取登录态）。
+- **不读、不写、不导出 cookie 内容**：外部端口探测只做只读 `GET /json/version` 与 `GET /json/list`，不导航、不点击、不读 cookie 值；工作台登录态判断仅保留现有 `is_driver_logged_in`（只看 cookie 名与域），绝不落盘或导出 cookie 内容。
+- **归属明示与脱敏**：绑定记录仅保存 `pid`、`--user-data-dir`、绑定时间与归属状态（`mine` / `other` / `unknown`），不记录完整命令行。外部浏览器归属通常为 `other` 或 `unknown`（未确认归属），两者均允许绑定并在界面显式标出。
+- **与自启会话互斥**：若同一店铺已有产品自启浏览器正在运行，以自启会话为准，不与外部会话同时激活。
+
+### Launching Chrome 136+ with a local debug port
+
+> 来源说明：以下 Chrome 136+ 绕过默认用户目录限制的思路与 Windows junction 命令摘自参考项目 `refs/taobao-shop-growth/references/05-automation.md`（§ 通道二：CDP 直连 · 接入 SOP）；**所有以下带真实用户目录的启动命令均未在本项目中验证**（macOS / Linux 命令同样**未在实机验证**）。
+
+Chrome 136+ refuses to open `--remote-debugging-port` directly against the
+default `User Data` directory. Reference project verbatim guidance:
+
+> 「Chrome 136+ 禁止默认用户目录开调试端口 → 用 **junction 目录**绕过路径检查且保留原登录态：`mklink /J "<Chrome目录>\UDLink" "<Chrome目录>\User Data"`，然后 `chrome.exe --user-data-dir="<Chrome目录>\UDLink" --remote-debugging-port=9222`」
+
+Cross-platform launch examples (do **not** add `--remote-allow-origins`; verify
+on your machine before use — **未在本项目中验证**):
+
+- **Windows** (cmd.exe, adapted from `refs/taobao-shop-growth`, 未在本项目中验证):
+  ```bat
+  mklink /J "%LOCALAPPDATA%\Google\Chrome\UDLink" "%LOCALAPPDATA%\Google\Chrome\User Data"
+  chrome.exe --user-data-dir="%LOCALAPPDATA%\Google\Chrome\UDLink" --remote-debugging-port=9222
+  ```
+- **macOS** (Terminal, **未在实机验证**):
+  ```bash
+  ln -s "$HOME/Library/Application Support/Google/Chrome" "$HOME/Library/Application Support/Google/Chrome-CDP-Link"
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    --user-data-dir="$HOME/Library/Application Support/Google/Chrome-CDP-Link" \
+    --remote-debugging-port=9222
+  ```
+- **Linux** (shell, **未在实机验证**):
+  ```bash
+  ln -s "$HOME/.config/google-chrome" "$HOME/.config/google-chrome-cdp-link"
+  google-chrome \
+    --user-data-dir="$HOME/.config/google-chrome-cdp-link" \
+    --remote-debugging-port=9222
+  ```
+
 ## See also
 
 - `qianniu-listing` — CRUD listings via the Excel bulk round trip.

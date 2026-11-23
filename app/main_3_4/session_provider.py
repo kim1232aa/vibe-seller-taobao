@@ -198,10 +198,18 @@ async def open_verified_session(
 
         manager = browser_manager
 
+    refresh_ext = getattr(manager, 'refresh_external_session', None)
+    if callable(refresh_ext):
+        refresh_res = refresh_ext(store)
+        if inspect.isawaitable(refresh_res):
+            await refresh_res
+
     get_port = getattr(manager, 'get_cdp_port', None)
     port = _valid_port(get_port(store.id)) if callable(get_port) else None
     if port is None:
         return None
+    is_ext_fn = getattr(manager, 'is_external_session', None)
+    is_external = bool(is_ext_fn(store.id)) if callable(is_ext_fn) else False
 
     driver: Any = None
     try:
@@ -247,6 +255,7 @@ async def open_verified_session(
             store_name=store.name,
             is_logged_in=True,
             verified_route=verified_route,
+            external=is_external,
         ),
     )
 
