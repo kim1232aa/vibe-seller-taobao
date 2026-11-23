@@ -14,6 +14,10 @@ from app.auth import get_current_user
 from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
+from app.main_3_4.ai_generator import (
+    extract_generation_request_kwargs,
+    resolve_candidate_generation_method,
+)
 from app.main_3_4.orchestrator import (
     FetcherLike,
     OrchestrationConflictError,
@@ -29,6 +33,7 @@ from app.main_3_4.scanner import QianniuScanTransport, ScannedWorkbenchItem
 from app.main_3_4.schemas import (
     AIReviewRequest,
     AIReviewResponse,
+    GenerateRequest,
     HumanReviewRequest,
     RetryRequest,
     ScanItemInput,
@@ -125,10 +130,13 @@ async def _call_orchestrator(
     automatic: bool,
     after_iso: str | None,
     slot_opts: Mapping[str, Any] | None = None,
+    extra_kwargs: Mapping[str, Any] | None = None,
 ):
     optional: dict[str, Any] = {'clock': monotonic_iso_clock(after_iso)}
     if slot_opts:
         optional.update(slot_opts)
+    if extra_kwargs:
+        optional.update(extra_kwargs)
     kwargs = filter_supported_kwargs(
         orchestrate,
         {
@@ -178,6 +186,7 @@ async def _run_generation_step(
     allow_retry: bool,
     automatic: bool,
     slot_opts: Mapping[str, Any] | None = None,
+    generation_kwargs: Mapping[str, Any] | None = None,
 ) -> WorkbenchItemOut:
     item.status = next_snap.status.value
     item.auto_retry_count = next_snap.auto_retry_count
@@ -196,6 +205,7 @@ async def _run_generation_step(
             automatic=automatic,
             after_iso=after_iso,
             slot_opts=slot_opts,
+            extra_kwargs=generation_kwargs,
         )
     except OrchestrationConflictError as exc:
         await _revert_failed_generation(db, item, fallback_status, str(exc))
@@ -294,6 +304,7 @@ async def trigger_scan(
 async def start_item_generation(
     store_id: str,
     item_id: str,
+    body: GenerateRequest = Body(default_factory=GenerateRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     fetcher: FetcherLike = Depends(get_source_fetcher),
@@ -649,6 +660,7 @@ async def retry_item_generation(
         slot_opts=_merge_retry_plan(
             all_cands, target_slots, increment_retry=body.automatic
         ),
+        generation_kwargs=extract_generation_request_kwargs(body),
     )
 
 

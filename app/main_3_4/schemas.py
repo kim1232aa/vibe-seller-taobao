@@ -43,10 +43,27 @@ class AIReviewRequest(BaseModel):
     auto_retry: bool = False
 
 
+class GenerateRequest(BaseModel):
+    generation_method: Literal['extend', 'ai'] | None = None
+    generation_methods: dict[str, Literal['extend', 'ai']] | None = None
+    ai_mode: Literal['crop_recomposite', 'full_image'] | None = None
+    ai_modes: dict[str, Literal['crop_recomposite', 'full_image']] | None = None
+    ai_model: SafeStr | None = None
+    top_band_ratio: float | None = Field(default=None, ge=0.0, lt=0.45)
+    bottom_band_ratio: float | None = Field(default=None, ge=0.0, lt=0.45)
+
+
 class RetryRequest(BaseModel):
     automatic: bool = False
     candidate_ids: list[SafeStr] | None = None
     slot_indices: list[int] | None = None
+    generation_method: Literal['extend', 'ai'] | None = None
+    generation_methods: dict[str, Literal['extend', 'ai']] | None = None
+    ai_mode: Literal['crop_recomposite', 'full_image'] | None = None
+    ai_modes: dict[str, Literal['crop_recomposite', 'full_image']] | None = None
+    ai_model: SafeStr | None = None
+    top_band_ratio: float | None = Field(default=None, ge=0.0, lt=0.45)
+    bottom_band_ratio: float | None = Field(default=None, ge=0.0, lt=0.45)
 
 
 class HumanReviewRequest(BaseModel):
