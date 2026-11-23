@@ -45,21 +45,19 @@ from app.main_3_4.writeback import (
 )
 from app.models.store import Store
 from app.taobao_publish.submit_contract import GateResolution
-from tests.unit.test_main_3_4_cdp_driver import (
-    FakeContext,
-    FakePage,
-    FakeResponse,
-    make_writeback_cdp_driver,
-)
 from tests.unit.test_main_3_4_wiring_helpers import (
     CDN_BASE,
     ITEM_1,
     ITEM_3,
+    FakeContext,
     FakeFetcher,
+    FakePage,
+    FakeResponse,
     FakeReviewer,
     dep_overrides,
     isolate_env_and_network as isolate_env_and_network,
     make_square_png,
+    make_writeback_cdp_driver,
     mk_item,
     mk_store,
     ws_dir as ws_dir,

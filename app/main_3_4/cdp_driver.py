@@ -26,17 +26,53 @@ _INDEX_TAG_RE = re.compile(r'\b(td|th|tr)\[(\d+)\]')
 _ALL_SUCAI_SETTLE_JS = (
     '() => {'
     '  const href = window.location.href || "";'
+    '  const body = document.body ? (document.body.innerText || "") : "";'
     '  if (href.includes("login.taobao.com")'
     '      || href.includes("loginmyseller.taobao.com")'
     '      || href.includes("login.m.taobao.com")'
     '      || document.querySelector("#login, #login-box, .login-box,'
-    ' #baxia-dialog-content, #nc_1_wrapper")) return true;'
+    ' #baxia-dialog-content, #nc_1_wrapper")'
+    '      || body.includes("亲，请登录")'
+    '      || body.includes("密码登录")'
+    '      || body.includes("扫码登录")) return true;'
     '  const node = document.querySelector("#icestarkNode");'
     '  if (!node) return false;'
     '  const txt = node.innerText || "";'
-    '  return (txt.includes("共") && txt.includes("件商品"))'
-    '      || node.querySelectorAll("table tbody tr").length > 0;'
+    '  const pagMatch = txt.match(/共\\s*(\\d+)\\s*件商品/);'
+    '  if (!pagMatch) return false;'
+    '  const total = parseInt(pagMatch[1], 10);'
+    '  const trs = Array.from(node.querySelectorAll("table tbody tr"));'
+    '  const counts = trs'
+    '    .map(tr => tr.querySelectorAll("td").length)'
+    '    .filter(n => n > 0);'
+    '  if (total === 0) return counts.length === 0;'
+    '  if (counts.length < 1) return false;'
+    '  const first = counts[0];'
+    '  if (first < 2) return false;'
+    '  return counts.every(c => c === first);'
     '}'
+)
+_SETTLE_EVIDENCE_JS = (
+    '(() => {'
+    '  const href = window.location.href || "";'
+    '  const node = document.querySelector("#icestarkNode");'
+    '  if (!node) return {has_icestark: false, rows: 0, cells: 0,'
+    ' pagination: "", href};'
+    '  const trs = Array.from(node.querySelectorAll("table tbody tr"));'
+    '  const counts = trs'
+    '    .map(tr => tr.querySelectorAll("td").length)'
+    '    .filter(n => n > 0);'
+    '  const m = (node.innerText || "").match(/共\\s*\\d+\\s*件商品/);'
+    '  return {'
+    '    has_icestark: true,'
+    '    rows: counts.length,'
+    '    raw_rows: trs.length,'
+    '    cells: counts.length ? counts[0] : 0,'
+    '    cell_counts: counts.slice(0, 10),'
+    '    pagination: m ? m[0] : "",'
+    '    href'
+    '  };'
+    '})()'
 )
 
 
@@ -263,6 +299,22 @@ class CdpSucaiDriver:
             )
         return target
 
+    async def _probe_settle_evidence(self) -> str:
+        try:
+            raw = await self._page.evaluate(_SETTLE_EVIDENCE_JS)
+        except Exception as exc:
+            return f'evidence_error={type(exc).__name__}'
+        if not isinstance(raw, dict):
+            return f'evidence={raw!r}'
+        rows = raw.get('rows', 0)
+        cells = raw.get('cells', 0)
+        pag = raw.get('pagination', '')
+        has_node = raw.get('has_icestark', False)
+        return (
+            f'rows={rows} cells={cells} has_icestark={has_node} '
+            f'pagination={pag!r}'
+        )
+
     async def _settle_if_all_sucai(self, url: str) -> None:
         if self._settle_timeout_ms <= 0 or 'all_sucai' not in url:
             return
@@ -272,10 +324,20 @@ class CdpSucaiDriver:
         try:
             await wait_fn(
                 _ALL_SUCAI_SETTLE_JS,
-                timeout=min(self._settle_timeout_ms, self._timeout_ms),
+                timeout=self._settle_timeout_ms,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            evidence = await self._probe_settle_evidence()
+            raise CdpDriverError(
+                'settle_all_sucai',
+                ALL_SUCAI_ROUTE_SPEC.row_selector,
+                (
+                    f'all_sucai table did not settle within '
+                    f'{self._settle_timeout_ms}ms ({evidence}): {exc}'
+                ),
+                url=self._safe_page_url(),
+                cause=exc,
+            ) from exc
 
     async def current_url(self) -> str:
         """Return the active page URL, probing ``location.href`` if blank."""

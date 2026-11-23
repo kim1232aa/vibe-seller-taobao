@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
-from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -15,337 +15,153 @@ from app.main_3_4.qianniu_spec import (
     ALL_SUCAI_ROUTE_SPEC,
     VERIFIED_ALL_SUCAI_ROUTE,
 )
-from app.main_3_4.scan_transport import CdpScanDriver, adapt_scan_driver
-from app.main_3_4.scanner import ALL_SUCAI_SCAN_JS, QianniuScanTransport
+from app.main_3_4.scan_transport import (
+    CdpScanDriver,
+    adapt_scan_driver,
+    scan_store_inventory,
+)
+from app.main_3_4.scanner import (
+    ALL_SUCAI_SCAN_JS,
+    QianniuScanTransport,
+    ScanErrorCode,
+)
 from app.main_3_4.sucai_steps import (
-    CARD_BODY_SELECTOR,
-    CONFIRM_BUTTON_SELECTOR,
-    LOCAL_UPLOAD_SELECTOR,
-    PROBE_CONFIRM_BUTTON_JS,
-    PROBE_FRAME_URL_JS,
-    PROBE_PUBLISH_DIALOG_JS,
-    PROBE_UPLOADED_CARDS_JS,
-    PUBLISH_ACTION_SELECTOR,
-    PUBLISH_CONFIRM_SELECTOR,
-    PUBLISH_DIALOG_TITLE,
     SELECTOR_IFRAME_SUBSTRING,
-    UPLOAD_COMPLETE_SELECTOR,
-    UPLOAD_DIALOG_TEXT,
-    UPLOAD_MATERIAL_SELECTOR,
     SucaiPageDriver,
 )
 from app.main_3_4.sucai_transport import SucaiWritebackTransport
 from app.main_3_4.writeback import VerifiedSession, WriteExecutionResult
+from tests.unit.test_main_3_4_wiring_helpers import (
+    CDN_BASE,
+    ITEM_1 as ITEM_ID,
+    FakeBrowser,
+    FakeContext,
+    FakeFileChooser,
+    FakeFrame,
+    FakeLocator,
+    FakePage,
+    FakePlaywright,
+    make_writeback_cdp_driver,
+)
 
 pytestmark = pytest.mark.unit
 
-ITEM_ID = '100000000001'
-CDN_BASE = 'https://img.alicdn.test/bao/uploaded/i1'
 
-
-class FakeResponse:
-    def __init__(self, status: int = 200) -> None:
-        self.status = status
-
-
-class FakeFileChooser:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.files: list[str] = []
-        self._error = error
-
-    async def set_files(self, files: list[str]) -> None:
-        if self._error is not None:
-            raise self._error
-        self.files = list(files)
-
-
-class FakeLocator:
-    def __init__(
-        self,
-        *,
-        count_val: int = 1,
-        wait_error: Exception | None = None,
-        click_error: Exception | None = None,
-        click_log: list[str] | None = None,
-        on_click: Any = None,
-        label: str = '',
-        child_factory: Any = None,
-    ) -> None:
-        self._count = count_val
-        self._wait_error = wait_error
-        self._click_error = click_error
-        self._click_log = click_log if click_log is not None else []
-        self._on_click = on_click
-        self._label = label
-        self._child_factory = child_factory
-        self._index = 0
-
-    def locator(self, selector: str, **_kwargs: Any) -> FakeLocator:
-        if self._child_factory is not None:
-            return self._child_factory(f'{self._label}>{selector}')
-        return FakeLocator(
-            count_val=self._count,
-            click_log=self._click_log,
-            on_click=self._on_click,
-            label=f'{self._label}>{selector}',
+def _eval_settle_script_on_dom(script: str, dom: dict[str, Any]) -> bool:
+    """Evaluate ``_ALL_SUCAI_SETTLE_JS`` semantics against a fake DOM frame."""
+    href = str(dom.get('href') or '')
+    if any(
+        host in href
+        for host in (
+            'login.taobao.com',
+            'loginmyseller.taobao.com',
+            'login.m.taobao.com',
         )
+    ) or dom.get('has_login'):
+        return True
+    if not dom.get('has_icestark'):
+        return False
 
-    def nth(self, index: int) -> FakeLocator:
-        clone = FakeLocator(
-            count_val=self._count,
-            wait_error=self._wait_error,
-            click_error=self._click_error,
-            click_log=self._click_log,
-            on_click=self._on_click,
-            label=f'{self._label}[{index}]',
-            child_factory=self._child_factory,
-        )
-        clone._index = index
-        return clone
+    pag_text = str(dom.get('pagination_text') or '')
+    pag_match = re.search(r'共\s*(\d+)\s*件商品', pag_text)
+    raw_rows = list(dom.get('row_td_counts') or ())
+
+    # Distinguish new cell-consistent predicate from legacy OR predicate.
+    if 'querySelectorAll("td")' in script:
+        if not pag_match:
+            return False
+        total = int(pag_match.group(1))
+        counts = [c for c in raw_rows if c > 0]
+        if total == 0:
+            return len(counts) == 0
+        if len(counts) < 1:
+            return False
+        first = counts[0]
+        if first < 2:
+            return False
+        return all(c == first for c in counts)
+
+    return ('共' in pag_text and '件商品' in pag_text) or len(raw_rows) > 0
+
+
+class FakeTimelinePage(FakePage):
+    """FakePage whose DOM advances across ``wait_for_function`` polls."""
+
+    def __init__(self, timeline: list[dict[str, Any]], **kwargs: Any) -> None:
+        self._timeline = list(timeline)
+        self._dom_idx = 0
+        self.settle_timeouts: list[int] = []
+        super().__init__(eval_handler=self._eval_dom, **kwargs)
 
     @property
-    def first(self) -> FakeLocator:
-        return self.nth(0)
+    def current_dom(self) -> dict[str, Any]:
+        return self._timeline[self._dom_idx]
 
-    async def count(self) -> int:
-        return self._count
+    def _eval_dom(self, script: str) -> Any:
+        dom = self.current_dom
+        if 'cell_counts' in script or 'has_icestark' in script:
+            counts = [c for c in dom.get('row_td_counts', ()) if c > 0]
+            pag_m = re.search(
+                r'共\s*(\d+)\s*件商品', str(dom.get('pagination_text') or '')
+            )
+            return {
+                'has_icestark': bool(dom.get('has_icestark')),
+                'rows': len(counts),
+                'raw_rows': len(dom.get('row_td_counts', ())),
+                'cells': counts[0] if counts else 0,
+                'cell_counts': counts[:10],
+                'pagination': pag_m.group(0) if pag_m else '',
+                'href': dom.get('href', self.url),
+            }
+        if script == ALL_SUCAI_SCAN_JS:
+            if dom.get('has_login'):
+                return {'error': 'LOGIN_REQUIRED', 'evidence': 'login wall'}
+            if not dom.get('has_icestark'):
+                return {
+                    'error': 'PAGE_SHAPE_UNEXPECTED',
+                    'evidence': 'Missing #icestarkNode',
+                }
+            rows = []
+            for r_idx, td_cnt in enumerate(dom.get('row_td_counts', ())):
+                if td_cnt == 0:
+                    continue
+                if td_cnt != 5:
+                    return {
+                        'error': 'PAGE_SHAPE_UNEXPECTED',
+                        'evidence': (
+                            f'Row {r_idx} has {td_cnt} td cells, '
+                            'expected 5 cells (td[0..4])'
+                        ),
+                    }
+                item_num = 100000000001 + r_idx
+                rows.append({
+                    'td_count': 5,
+                    'td1_text': f'Acme Item {r_idx + 1}\nID:{item_num}',
+                    'td2_images': [
+                        f'{CDN_BASE}/src_{r_idx}.jpg_320x320q80_.webp'
+                    ],
+                    'td3_images': [],
+                    'td3_empty_count': 5,
+                    'td4_text': '发布',
+                })
+            return {
+                'page_url': dom.get('href', self.url),
+                'pagination_text': dom.get('pagination_text', ''),
+                'rows': rows,
+            }
+        return ''
 
-    async def wait_for(self, *, state: str = 'visible', timeout: int = 0):
-        _ = state, timeout
-        if self._wait_error is not None:
-            raise self._wait_error
-
-    async def click(self, *, timeout: int = 0) -> None:
-        _ = timeout
-        if self._click_error is not None:
-            raise self._click_error
-        if self._on_click is not None:
-            self._on_click(self._index)
-        self._click_log.append(self._label)
-
-
-class FakeFrame:
-    def __init__(
-        self,
-        url: str,
-        *,
-        locators: dict[str, FakeLocator] | None = None,
-        text_locators: dict[str, FakeLocator] | None = None,
-        eval_handler: Any = None,
-    ) -> None:
-        self.url = url
-        self._locators = locators or {}
-        self._text_locators = text_locators or {}
-        self._eval_handler = eval_handler
-
-    def locator(self, selector: str, **_kwargs: Any) -> FakeLocator:
-        if selector in self._locators:
-            return self._locators[selector]
-        return FakeLocator(count_val=0, label=selector)
-
-    def get_by_text(self, text: str) -> FakeLocator:
-        if text in self._text_locators:
-            return self._text_locators[text]
-        return FakeLocator(
-            count_val=0,
-            wait_error=TimeoutError(f'text {text!r} not visible'),
-            label=f'text={text}',
-        )
-
-    async def evaluate(self, script: str) -> Any:
-        if self._eval_handler is not None:
-            return self._eval_handler(script)
-        return None
-
-
-class FakeContext:
-    def __init__(
-        self,
-        pages: list[Any] | None = None,
-        cookies_list: list[dict[str, Any]] | None = None,
-        new_page_factory: Any = None,
-    ) -> None:
-        self.pages = list(pages) if pages is not None else []
-        self._cookies = list(cookies_list) if cookies_list is not None else []
-        self._new_page_factory = new_page_factory
-
-    async def new_page(self) -> Any:
-        if self._new_page_factory is not None:
-            p = self._new_page_factory()
-        else:
-            p = FakePage(context=self)
-        self.pages.append(p)
-        return p
-
-    async def cookies(self) -> list[dict[str, Any]]:
-        return list(self._cookies)
-
-
-class FakePage:
-    def __init__(
-        self,
-        *,
-        url: str = 'about:blank',
-        context: FakeContext | None = None,
-        goto_status: int = 200,
-        goto_error: Exception | None = None,
-        reload_status: int = 200,
-        reload_error: Exception | None = None,
-        wait_selector_error: Exception | None = None,
-        locators: dict[str, FakeLocator] | None = None,
-        text_locators: dict[str, FakeLocator] | None = None,
-        frames: list[Any] | None = None,
-        chooser: FakeFileChooser | None = None,
-        chooser_error: Exception | None = None,
-        eval_handler: Any = None,
-    ) -> None:
-        self.url = url
-        self.context = context
-        self._goto_status = goto_status
-        self._goto_error = goto_error
-        self._reload_status = reload_status
-        self._reload_error = reload_error
-        self._wait_selector_error = wait_selector_error
-        self._locators = locators or {}
-        self._text_locators = text_locators or {}
-        self.frames = list(frames) if frames is not None else []
-        self._chooser = chooser
-        self._chooser_error = chooser_error
-        self._eval_handler = eval_handler
-        self.closed = False
-        self.events: list[str] = []
-        self.seen_selectors: list[str] = []
-
-    async def goto(
-        self,
-        url: str,
-        *,
-        wait_until: str = 'domcontentloaded',
-        timeout: int = 0,
-    ) -> FakeResponse:
-        _ = wait_until, timeout
-        self.events.append(f'goto:{url}')
-        if self._goto_error is not None:
-            raise self._goto_error
-        self.url = url
-        return FakeResponse(self._goto_status)
-
-    async def reload(
-        self, *, wait_until: str = 'domcontentloaded', timeout: int = 0
-    ) -> FakeResponse:
-        _ = wait_until, timeout
-        self.events.append('reload')
-        if self._reload_error is not None:
-            raise self._reload_error
-        return FakeResponse(self._reload_status)
-
-    async def wait_for_selector(
-        self, selector: str, *, state: str = 'visible', timeout: int = 0
-    ) -> None:
-        _ = state, timeout
-        self.seen_selectors.append(selector)
-        if self._wait_selector_error is not None:
-            raise self._wait_selector_error
-
-    def locator(self, selector: str, **kwargs: Any) -> FakeLocator:
-        self.seen_selectors.append(selector)
-        key = selector
-        if 'has_text' in kwargs:
-            key = f'{selector}::has_text'
-        if key in self._locators:
-            loc = self._locators[key]
-            if callable(loc):
-                return loc(kwargs.get('has_text'))
-            return loc
-        if selector in self._locators:
-            loc = self._locators[selector]
-            if callable(loc):
-                return loc(kwargs.get('has_text'))
-            return loc
-        return FakeLocator(count_val=0, label=selector)
-
-    def get_by_text(self, text: str) -> FakeLocator:
-        if text in self._text_locators:
-            return self._text_locators[text]
-        return FakeLocator(
-            count_val=0,
-            wait_error=TimeoutError(f'text {text!r} missing'),
-            label=f'text={text}',
-        )
-
-    @asynccontextmanager
-    async def expect_file_chooser(self, *, timeout: int = 0):
-        _ = timeout
-        if self._chooser_error is not None:
-            raise self._chooser_error
-
-        class _Box:
-            def __init__(self, val: FakeFileChooser) -> None:
-                self._val = val
-
-            @property
-            async def value(self) -> FakeFileChooser:
-                return self._val
-
-        yield _Box(self._chooser or FakeFileChooser())
-
-    async def evaluate(self, script: str) -> Any:
-        if self._eval_handler is not None:
-            return self._eval_handler(script)
-        return None
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class FakeBrowser:
-    def __init__(self, contexts: list[FakeContext] | None = None) -> None:
-        self.contexts = list(contexts) if contexts is not None else []
-        self.closed = False
-        self.new_context_calls = 0
-
-    async def new_context(self) -> FakeContext:
-        self.new_context_calls += 1
-        ctx = FakeContext()
-        self.contexts.append(ctx)
-        return ctx
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class FakePlaywright:
-    def __init__(
-        self,
-        browser: FakeBrowser | None = None,
-        *,
-        connect_error: Exception | None = None,
-    ) -> None:
-        self._browser = browser or FakeBrowser()
-        self._connect_error = connect_error
-        self.endpoints: list[str] = []
-        self.stopped = False
-
-        class _Chromium:
-            def __init__(self, outer: FakePlaywright) -> None:
-                self._outer = outer
-
-            async def connect_over_cdp(
-                self, endpoint: str, *, timeout: int = 0
-            ) -> FakeBrowser:
-                _ = timeout
-                self._outer.endpoints.append(endpoint)
-                if self._outer._connect_error is not None:
-                    raise self._outer._connect_error
-                return self._outer._browser
-
-        self.chromium = _Chromium(self)
-
-    async def start(self) -> FakePlaywright:
-        return self
-
-    async def stop(self) -> None:
-        self.stopped = True
+    async def wait_for_function(self, script: str, *, timeout: int = 0) -> bool:
+        self.settle_timeouts.append(timeout)
+        while True:
+            if _eval_settle_script_on_dom(script, self.current_dom):
+                return True
+            if self._dom_idx + 1 < len(self._timeline):
+                self._dom_idx += 1
+            else:
+                raise TimeoutError(
+                    f'wait_for_function timed out after {timeout}ms'
+                )
 
 
 def test_playwright_not_imported_at_module_top_level(monkeypatch) -> None:
@@ -446,7 +262,6 @@ async def test_driver_methods_happy_and_failure_raise_selector_context(
 
     def _row_lookup(pattern: Any) -> FakeLocator:
         if pattern is not None and pattern.search(f'Item Title\nID:{ITEM_ID}'):
-            # Ensure prefix ID:1000000000010 does NOT match ID:100000000001.
             if pattern.search(f'ID:{ITEM_ID}0'):
                 return FakeLocator(count_val=2)
             return row_loc
@@ -542,173 +357,6 @@ async def test_driver_methods_happy_and_failure_raise_selector_context(
         ).wait('#missing-node')
 
 
-def make_writeback_cdp_driver(
-    *,
-    item_id: str = ITEM_ID,
-    uploaded_src: str = f'{CDN_BASE}/O1CN01slot1_!!{ITEM_ID}.jpg',
-    after_src: str | None = None,
-    after_empty: bool = False,
-    empty_after: int = 4,
-    cookies: list[dict[str, Any]] | None = None,
-) -> tuple[CdpSucaiDriver, FakePage, FakeFileChooser]:
-    """Build a fake CDP driver simulating the full Qianniu ``all_sucai`` flow."""
-    reloaded = False
-    selected = 0
-    chooser = FakeFileChooser()
-    final_src = after_src or uploaded_src
-    cookie_jar = (
-        list(cookies)
-        if cookies is not None
-        else [
-            {'name': 'unb', 'value': '123456789', 'domain': '.taobao.com'},
-            {'name': 'cookie2', 'value': 'abcd1234', 'domain': '.taobao.com'},
-        ]
-    )
-
-    def _before_payload() -> dict[str, Any]:
-        return {
-            'page_url': ALL_SUCAI_ROUTE_SPEC.page_url,
-            'pagination_text': '共 1 件商品',
-            'rows': [
-                {
-                    'td_count': 5,
-                    'td1_text': f'Acme Tee\nID:{item_id}',
-                    'td2_images': [f'{CDN_BASE}/1_1.jpg_320x320q80_.webp'],
-                    'td3_images': [],
-                    'td3_empty_count': 5,
-                    'td4_text': '发布',
-                }
-            ],
-        }
-
-    def _after_payload() -> dict[str, Any]:
-        imgs = (
-            []
-            if after_empty
-            else [
-                {
-                    'src': f'{final_src}_320x320q80_.webp',
-                    'naturalWidth': 240,
-                    'naturalHeight': 320,
-                    'image_id': 'img-1'
-                    if final_src == uploaded_src
-                    else 'img-wrong',
-                }
-            ]
-        )
-        return {
-            'page_url': ALL_SUCAI_ROUTE_SPEC.page_url,
-            'pagination_text': '共 1 件商品',
-            'rows': [
-                {
-                    'td_count': 5,
-                    'td1_text': f'Acme Tee\nID:{item_id}',
-                    'td2_images': [f'{CDN_BASE}/1_1.jpg_320x320q80_.webp'],
-                    'td3_images': imgs,
-                    'td3_empty_count': 5 if after_empty else empty_after,
-                    'td4_text': '发布',
-                }
-            ],
-        }
-
-    def _on_card_click(_idx: int) -> None:
-        nonlocal selected
-        selected += 1
-
-    def _frame_eval(script: str) -> Any:
-        if script == PROBE_FRAME_URL_JS:
-            return (
-                'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index'
-            )
-        if script == PROBE_UPLOADED_CARDS_JS:
-            return [
-                {
-                    'dom_index': 0,
-                    'src': uploaded_src,
-                    'image_id': 'img-1',
-                    'card_text': f'1_{item_id}_1.jpg',
-                    'leaf_texts': [f'1_{item_id}_1.jpg'],
-                    'img_alt': '',
-                    'img_title': '',
-                }
-            ]
-        if script == PROBE_CONFIRM_BUTTON_JS:
-            return f'确定（{selected}）' if selected else '确定'
-        return ''
-
-    frame = FakeFrame(
-        'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index',
-        locators={
-            LOCAL_UPLOAD_SELECTOR: FakeLocator(count_val=1),
-            UPLOAD_COMPLETE_SELECTOR: FakeLocator(count_val=1),
-            CARD_BODY_SELECTOR: FakeLocator(
-                count_val=1, on_click=_on_card_click
-            ),
-            CONFIRM_BUTTON_SELECTOR: FakeLocator(count_val=1),
-        },
-        text_locators={
-            '1 个文件上传成功': FakeLocator(count_val=1),
-            '确定（1）': FakeLocator(count_val=1),
-        },
-        eval_handler=_frame_eval,
-    )
-
-    class _ReloadTrackingPage(FakePage):
-        async def reload(
-            self, *, wait_until: str = 'domcontentloaded', timeout: int = 0
-        ) -> FakeResponse:
-            nonlocal reloaded
-            reloaded = True
-            return await super().reload(wait_until=wait_until, timeout=timeout)
-
-    def _page_eval(script: str) -> Any:
-        if script == ALL_SUCAI_SCAN_JS:
-            return _after_payload() if reloaded else _before_payload()
-        if script == PROBE_PUBLISH_DIALOG_JS:
-            return {
-                'open': True,
-                'has_body': True,
-                'text': PUBLISH_DIALOG_TITLE,
-            }
-        if 'has_login_form' in script:
-            return {
-                'href': ALL_SUCAI_ROUTE_SPEC.page_url,
-                'has_login_form': False,
-                'has_login_text': False,
-            }
-        return ''
-
-    row_clicks: list[str] = []
-    row = FakeLocator(
-        count_val=1,
-        click_log=row_clicks,
-        child_factory=lambda lbl: FakeLocator(
-            count_val=1, click_log=row_clicks, label=lbl
-        ),
-    )
-    page = _ReloadTrackingPage(
-        context=FakeContext(cookies_list=cookie_jar),
-        locators={
-            f'{ALL_SUCAI_ROUTE_SPEC.row_selector}::has_text': row,
-            UPLOAD_MATERIAL_SELECTOR: FakeLocator(count_val=1),
-            PUBLISH_CONFIRM_SELECTOR: FakeLocator(count_val=1),
-        },
-        text_locators={
-            UPLOAD_DIALOG_TEXT: FakeLocator(count_val=1),
-            PUBLISH_DIALOG_TITLE: FakeLocator(count_val=1),
-        },
-        frames=[frame],
-        chooser=chooser,
-        eval_handler=_page_eval,
-    )
-    _ = PUBLISH_ACTION_SELECTOR
-    page.row_clicks = row_clicks  # type: ignore[attr-defined]
-    driver = CdpSucaiDriver(
-        page, owns_page=True, timeout_ms=500, poll_interval_s=0.01
-    )
-    return driver, page, chooser
-
-
 async def test_cdp_driver_drives_sucai_transport_end_to_end(
     tmp_path: Path,
 ) -> None:
@@ -735,3 +383,99 @@ async def test_cdp_driver_drives_sucai_transport_end_to_end(
     assert any(
         'td:nth-child(4) .image-empty' in entry for entry in page.row_clicks
     )
+
+
+async def test_open_page_waits_past_skeleton_rows_before_scanning() -> None:
+    """Reproduces live bug: 1x1 skeleton + pagination must wait for 20x5 rows."""
+    skeleton = {
+        'href': ALL_SUCAI_ROUTE_SPEC.page_url,
+        'has_login': False,
+        'has_icestark': True,
+        'pagination_text': '共20件商品',
+        'row_td_counts': [1],
+    }
+    settled = {
+        'href': ALL_SUCAI_ROUTE_SPEC.page_url,
+        'has_login': False,
+        'has_icestark': True,
+        'pagination_text': '共20件商品',
+        'row_td_counts': [5] * 20,
+    }
+    page = FakeTimelinePage([skeleton, skeleton, skeleton, settled])
+    drv = CdpSucaiDriver(page, settle_timeout_ms=4321)
+
+    res = await scan_store_inventory(adapt_scan_driver(drv))
+    assert res.ok is True, (
+        f'Expected clean 20-item scan after skeleton cleared, got {res.error}'
+    )
+    assert len(res.items) == 20
+    assert page.settle_timeouts == [4321]
+
+
+async def test_open_page_raises_cdp_driver_error_when_stuck_on_skeleton() -> (
+    None
+):
+    """Skeleton lasting past settle_timeout_ms raises CdpDriverError loudly."""
+    skeleton = {
+        'href': ALL_SUCAI_ROUTE_SPEC.page_url,
+        'has_login': False,
+        'has_icestark': True,
+        'pagination_text': '共23件商品',
+        'row_td_counts': [1],
+    }
+    page = FakeTimelinePage([skeleton, skeleton, skeleton, skeleton])
+    drv = CdpSucaiDriver(page, settle_timeout_ms=2500)
+
+    with pytest.raises(CdpDriverError) as exc_info:
+        await drv.open_page(ALL_SUCAI_ROUTE_SPEC.page_url)
+    msg = str(exc_info.value)
+    assert ALL_SUCAI_ROUTE_SPEC.row_selector in msg
+    assert 'rows=1' in msg
+    assert 'cells=1' in msg
+
+    scan_page = FakeTimelinePage([skeleton, skeleton, skeleton])
+    scan_drv = CdpSucaiDriver(scan_page, settle_timeout_ms=2500)
+    scan_res = await scan_store_inventory(adapt_scan_driver(scan_drv))
+    assert scan_res.ok is False
+    assert scan_res.error is not None
+    assert scan_res.error.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+    assert 'Row 0 has 1 td cells' not in str(scan_res.error)
+    assert 'rows=1 cells=1' in str(scan_res.error)
+
+
+async def test_settle_accepts_empty_store_and_immediate_login_wall() -> None:
+    """Empty store (total=0, rows=0) settles; login wall returns immediately."""
+    empty_skeleton = {
+        'href': ALL_SUCAI_ROUTE_SPEC.page_url,
+        'has_login': False,
+        'has_icestark': True,
+        'pagination_text': '共0件商品',
+        'row_td_counts': [1],
+    }
+    empty_settled = {
+        'href': ALL_SUCAI_ROUTE_SPEC.page_url,
+        'has_login': False,
+        'has_icestark': True,
+        'pagination_text': '共0件商品',
+        'row_td_counts': [],
+    }
+    empty_page = FakeTimelinePage([empty_skeleton, empty_settled])
+    empty_drv = CdpSucaiDriver(empty_page, settle_timeout_ms=3000)
+    empty_res = await scan_store_inventory(adapt_scan_driver(empty_drv))
+    assert empty_res.ok is True
+    assert empty_res.items == []
+    assert empty_res.pagination is not None
+    assert empty_res.pagination.total_items == 0
+
+    login_dom = {
+        'href': 'https://loginmyseller.taobao.com/?redirect_url=x',
+        'has_login': True,
+        'has_icestark': False,
+        'pagination_text': '',
+        'row_td_counts': [],
+    }
+    login_page = FakeTimelinePage([login_dom])
+    login_drv = CdpSucaiDriver(login_page, settle_timeout_ms=3000)
+    # Login page settles immediately in open_page so auth/login checks run.
+    await login_drv.open_page(ALL_SUCAI_ROUTE_SPEC.page_url)
+    assert login_page._dom_idx == 0
