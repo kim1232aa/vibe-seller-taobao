@@ -106,7 +106,8 @@ def _observation_text(value: Any) -> bool:
     return False
 
 
-def _has_observation(parsed: Mapping[str, Any]) -> bool:
+def _has_positive_observation(parsed: Mapping[str, Any]) -> bool:
+    """True when the model named readable text or a product it saw."""
     if _observation_text(parsed.get('text_seen')):
         return True
     for key in ('product', 'product_description', 'description'):
@@ -114,6 +115,16 @@ def _has_observation(parsed: Mapping[str, Any]) -> bool:
         if isinstance(value, str) and value.strip():
             return True
     return False
+
+
+def _has_rejection_evidence(parsed: Mapping[str, Any]) -> bool:
+    """True for an explicit REJECT backed by non-empty reasons."""
+    raw_verdict = parsed.get('verdict')
+    if not isinstance(raw_verdict, str):
+        return False
+    if raw_verdict.strip().lower() != AIReviewVerdict.REJECT.value:
+        return False
+    return _observation_text(parsed.get('reasons'))
 
 
 def _message_content(payload: Mapping[str, Any]) -> str | None:
@@ -359,13 +370,23 @@ class MagpieVisionReviewer:
                 model=model,
                 raw_output=content,
             )
-        if not _has_observation(parsed):
+        # Asymmetry: PASS needs a positive observation. REJECT may
+        # proceed on reasons alone once ingest tokens already cleared
+        # the threshold. blind_empty_json is only for no usable signal.
+        positive = _has_positive_observation(parsed)
+        if not positive and not _has_rejection_evidence(parsed):
             return _needs_human(
                 'blind_empty_json',
                 model=model,
                 raw_output=content,
             )
         parsed_out = parse_vision_response(parsed, model=model)
+        if parsed_out.verdict is AIReviewVerdict.PASS and not positive:
+            return _needs_human(
+                'blind_empty_json',
+                model=model,
+                raw_output=content,
+            )
         if parsed_out.verdict not in (
             AIReviewVerdict.PASS,
             AIReviewVerdict.REJECT,
