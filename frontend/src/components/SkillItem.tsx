@@ -2,6 +2,13 @@ import { useTranslation } from 'react-i18next'
 import { WsFileItem } from './ui'
 import type { WsSkill } from '../types'
 
+/** Resolve display name for a skill, falling back to slug if missing or unmapped. */
+function getSkillDisplayName(slug: string, t: (key: string, opts?: { defaultValue?: string }) => string): string {
+  const key = `workspace.skillNames.${slug}`
+  const res = t(key, { defaultValue: slug })
+  return (res && res !== key) ? res : slug
+}
+
 /** One skill row in the workspace sidebar tree (expandable file list). */
 export function SkillItem(props: {
   skill: WsSkill
@@ -15,6 +22,7 @@ export function SkillItem(props: {
 }) {
   const { t } = useTranslation()
   const { skill, badge, expanded, toggleExpanded, wsSelectedFile, openWsFile, deleteWsFile, onDelete } = props
+  const displayName = getSkillDisplayName(skill.slug, t)
   return (
     <div className="border-b border-gray-50">
       <div className="flex items-center px-3">
@@ -23,7 +31,7 @@ export function SkillItem(props: {
           className="flex-1 text-left py-1.5 flex items-center gap-2 hover:bg-gray-50 text-sm"
         >
           <span className={`text-[10px] text-gray-400 transition-transform ${expanded ? 'rotate-90' : ''}`}>&#9654;</span>
-          <span className="font-medium text-gray-700 text-xs">{skill.slug}</span>
+          <span className="font-medium text-gray-700 text-xs" title={skill.slug}>{displayName}</span>
           {badge}
           <span className="text-[10px] text-gray-400 ml-auto">{skill.file_count}</span>
         </button>

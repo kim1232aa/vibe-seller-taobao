@@ -395,7 +395,42 @@
     "restartNeeded": "技能有更新，重启 Vibe Seller 后生效。",
     "saveFailed": "文件保存失败：{{error}}",
     "createFailed": "文件创建失败：{{error}}",
-    "deleteFailed": "文件删除失败：{{error}}"
+    "deleteFailed": "文件删除失败：{{error}}",
+    "skillNames": {
+      "qianniu-shared": "千牛基础操作",
+      "qianniu-growth": "千牛店铺增长",
+      "qianniu-listing": "千牛商品发布",
+      "qianniu-ads": "千牛广告营销",
+      "qianniu-sycm": "千牛生意参谋",
+      "browser-harness": "浏览器自动化助手",
+      "browser-use": "浏览器自动化 (旧版)",
+      "amazon-ads": "亚马逊广告营销",
+      "amazon-fba-inbound": "亚马逊 FBA 货件",
+      "amazon-image-studio": "亚马逊商品图生成",
+      "amazon-invoice": "亚马逊发票生成",
+      "amazon-listing": "亚马逊商品发布",
+      "amazon-reports": "亚马逊报表分析",
+      "amazon-shared": "亚马逊基础操作",
+      "noon-ads": "Noon 广告管理",
+      "noon-exports": "Noon 报表导出",
+      "noon-fbn": "Noon FBN 物流",
+      "noon-listing": "Noon 商品发布",
+      "noon-shared": "Noon 基础操作",
+      "review-collect": "评价采集与分析",
+      "save-skill": "技能保存与更新"
+    },
+    "knowledgeFiles": {
+      "taobao-sites.md": "淘宝常用网址与规范",
+      "amazon-sites.md": "亚马逊站点与入口指南",
+      "noon-sites.md": "Noon 平台站点指南",
+      "zinia-block-page.md": "紫鸟风控拦截页排查",
+      "ziniao-block-page.md": "紫鸟风控拦截页排查",
+      "zinia-browser.md": "紫鸟浏览器配置与排错",
+      "ziniao-browser.md": "紫鸟浏览器配置与排错",
+      "skill-environment.md": "技能运行环境与依赖说明",
+      "CATALOG.md": "知识库目录与检索规范",
+      "README.md": "知识库总览与使用说明"
+    }
   },
   "settings": {
     "title": "设置",

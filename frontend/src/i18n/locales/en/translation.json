@@ -393,7 +393,42 @@
     "restartNeeded": "Skills were updated — restart Vibe Seller to apply them.",
     "saveFailed": "Could not save the file: {{error}}",
     "createFailed": "Could not create the file: {{error}}",
-    "deleteFailed": "Could not delete the file: {{error}}"
+    "deleteFailed": "Could not delete the file: {{error}}",
+    "skillNames": {
+      "qianniu-shared": "Qianniu Shared Operations",
+      "qianniu-growth": "Qianniu Shop Growth",
+      "qianniu-listing": "Qianniu Product Listing",
+      "qianniu-ads": "Qianniu Ads Marketing",
+      "qianniu-sycm": "Qianniu SYCM Analytics",
+      "browser-harness": "Browser Automation Harness",
+      "browser-use": "Browser Automation (Legacy)",
+      "amazon-ads": "Amazon Ads",
+      "amazon-fba-inbound": "Amazon FBA Inbound",
+      "amazon-image-studio": "Amazon Image Studio",
+      "amazon-invoice": "Amazon Invoice Generator",
+      "amazon-listing": "Amazon Listing Management",
+      "amazon-reports": "Amazon Reports & Analytics",
+      "amazon-shared": "Amazon Shared Operations",
+      "noon-ads": "Noon Ads Manager",
+      "noon-exports": "Noon Data Exports",
+      "noon-fbn": "Noon FBN Logistics",
+      "noon-listing": "Noon Product Listing",
+      "noon-shared": "Noon Shared Operations",
+      "review-collect": "Review Collection",
+      "save-skill": "Save Skill"
+    },
+    "knowledgeFiles": {
+      "taobao-sites.md": "Taobao Sites & Guidelines",
+      "amazon-sites.md": "Amazon Sites & Consoles Guide",
+      "noon-sites.md": "Noon Sites Guide",
+      "zinia-block-page.md": "Ziniao Block Page Troubleshooting",
+      "ziniao-block-page.md": "Ziniao Block Page Troubleshooting",
+      "zinia-browser.md": "Ziniao Browser Configuration",
+      "ziniao-browser.md": "Ziniao Browser Configuration",
+      "skill-environment.md": "Skill Runtime Environment",
+      "CATALOG.md": "Knowledge Catalog & Index",
+      "README.md": "Knowledge Overview"
+    }
   },
   "settings": {
     "title": "Settings",
