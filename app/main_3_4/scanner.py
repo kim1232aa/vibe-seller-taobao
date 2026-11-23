@@ -3,18 +3,12 @@
 Verified live route (2026-11-24 real store facts):
 - Page: https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20
 - Container: #icestarkNode
-- Table rows: table tbody tr with exactly 5 td cells (indices 0..4):
-  - td[0]: row checkbox
-  - td[1]: product title + ID:xxx
-  - td[2]: 1:1 main images (thumbnails img.image-item)
-  - td[3]: 3:4 main images (empty slot .image-empty, filled img.image-item)
-  - td[4]: actions column (发布 / 商品装修)
+- Rows: table tbody tr with 5 td cells (0: checkbox, 1: title+ID, 2: 1:1, 3: 3:4, 4: actions)
 - Pagination: "共N件商品", query param current=N, default pageSize=20.
 - Thumbnails: suffix like _320x320q80_.webp; stripping it yields original image.
 - 3:4 filled image readback: natural dimensions 240x320 (aspect 3:4).
 
-This module contains NO browser launch and NO Playwright imports.
-All interactions go through the QianniuScanTransport protocol or evaluate callable.
+No browser launch and no Playwright imports in this module.
 """
 
 from __future__ import annotations
@@ -31,7 +25,7 @@ import urllib.parse
 try:
     from app.main_3_4.state import WorkbenchItemStatus
 except ImportError:
-    # Standalone fallback when running in worktrees before M14 domain layer is merged.
+
     class WorkbenchItemStatus(StrEnum):
         UNSCANNED = 'unscanned'
         MISSING_3_4 = 'missing_3_4'
@@ -47,6 +41,7 @@ except ImportError:
         READBACK_FAILED = 'readback_failed'
         DONE = 'done'
         SKIPPED = 'skipped'
+
 
 DEFAULT_ALL_SUCAI_URL = (
     'https://myseller.taobao.com/home.htm/SellManage/all_sucai'
@@ -107,11 +102,7 @@ class PageShapeUnexpectedError(ScanError):
 
 @runtime_checkable
 class QianniuScanTransport(Protocol):
-    """Transport protocol for scanning Qianniu all_sucai pages.
-
-    NO browser launch and NO Playwright imports in this module.
-    The caller injects the CDP-backed or Playwright implementation.
-    """
+    """Transport protocol for scanning Qianniu all_sucai pages without browser/Playwright."""
 
     async def open_page(self, url: str) -> None: ...
 
@@ -165,9 +156,9 @@ class ScannedWorkbenchItem:
             'item_id': self.item_id,
             'title': self.title,
             'source_images': json.dumps(self.source_images),
-            'current_3_4_images': json.dumps(
-                [img.to_dict() for img in self.current_3_4_images]
-            ),
+            'current_3_4_images': json.dumps([
+                img.to_dict() for img in self.current_3_4_images
+            ]),
             'status': self.status,
             'empty_slot_count': self.empty_slot_count,
             'anomalies': list(self.anomalies),
@@ -180,9 +171,9 @@ class ScannedWorkbenchItem:
             'item_id': self.item_id,
             'title': self.title,
             'source_images': json.dumps(self.source_images),
-            'current_3_4_images': json.dumps(
-                [img.to_dict() for img in self.current_3_4_images]
-            ),
+            'current_3_4_images': json.dumps([
+                img.to_dict() for img in self.current_3_4_images
+            ]),
             'status': self.status,
         }
 
@@ -218,26 +209,16 @@ class ScannedPageResult:
 
 
 def strip_image_thumbnail_suffix(url: str) -> str:
-    """Strip Taobao/AliCDN thumbnail suffixes to obtain the original image URL.
-
-    Removes _320x320q80_.webp and other thumbnail scaling suffixes.
-    Normalizes protocol-relative // to https://.
-
-    Example:
-        'https://img.alicdn.com/.../xxx.jpg_320x320q80_.webp'
-        -> 'https://img.alicdn.com/.../xxx.jpg'
-    """
+    """Strip Taobao/AliCDN thumbnail suffixes to obtain the original image URL."""
     if not url:
         return ''
     clean = url.strip()
     if clean.startswith('//'):
         clean = f'https:{clean}'
 
-    # Check exact contract suffix first
     if clean.endswith(THUMBNAIL_SUFFIX_320_WEBP):
         return clean[: -len(THUMBNAIL_SUFFIX_320_WEBP)]
 
-    # AliCDN thumbnail suffixes, e.g. _320x320.jpg, _240x320q90.jpg, _50x50.png, _Q75.jpg
     m = re.search(
         r'_(?:\d+x\d+|[Qq]\d+)[^/]*\.(?:webp|jpg|jpeg|png)$',
         clean,
@@ -258,7 +239,7 @@ def parse_pagination(
 ) -> PaginationInfo:
     """Parse pagination from '共N件商品' text and current=N query.
 
-    Refuses to guess page counts when '共N件商品' is missing.
+    Refuses to guess page counts when '共N件商品' is missing or query parameters are invalid.
     """
     if not pagination_text or not str(pagination_text).strip():
         raise PageShapeUnexpectedError(
@@ -275,7 +256,6 @@ def parse_pagination(
         )
 
     total_items = int(m.group(1))
-
     current_page = 1
     page_size = default_page_size
 
@@ -285,15 +265,29 @@ def parse_pagination(
             query = current_url_or_query.split('?', 1)[1]
         params = urllib.parse.parse_qs(query)
         if 'current' in params and params['current']:
+            val_str = params['current'][0]
             try:
-                current_page = max(1, int(params['current'][0]))
-            except ValueError:
-                pass
+                c_val = int(val_str)
+                if c_val <= 0:
+                    raise ValueError(f'current must be >= 1, got {c_val}')
+                current_page = c_val
+            except ValueError as v_err:
+                raise PageShapeUnexpectedError(
+                    f'Invalid current query parameter: {val_str!r}',
+                    evidence=f'current={val_str!r}, query={current_url_or_query!r}',
+                ) from v_err
         if 'pageSize' in params and params['pageSize']:
+            val_str = params['pageSize'][0]
             try:
-                page_size = max(1, int(params['pageSize'][0]))
-            except ValueError:
-                pass
+                p_val = int(val_str)
+                if p_val <= 0:
+                    raise ValueError(f'pageSize must be >= 1, got {p_val}')
+                page_size = p_val
+            except ValueError as v_err:
+                raise PageShapeUnexpectedError(
+                    f'Invalid pageSize query parameter: {val_str!r}',
+                    evidence=f'pageSize={val_str!r}, query={current_url_or_query!r}',
+                ) from v_err
 
     if total_items == 0:
         total_pages = 0
@@ -315,12 +309,7 @@ def parse_pagination(
 
 
 def extract_item_id_and_title(td1_text: str) -> tuple[str, str]:
-    """Extract item_id and clean title from td[1] text matching 'ID:xxx'.
-
-    Example:
-        'Acme 2026 Winter Jacket\\nID:100000000001'
-        -> ('100000000001', 'Acme 2026 Winter Jacket')
-    """
+    """Extract item_id and clean title from td[1] text matching 'ID:xxx'."""
     if not td1_text or not str(td1_text).strip():
         raise PageShapeUnexpectedError(
             'Empty td[1] content: expected product title and ID:xxx',
@@ -344,7 +333,7 @@ def extract_item_id_and_title(td1_text: str) -> tuple[str, str]:
 def _extract_images_and_empty_from_td3(
     td3_raw: Any,
 ) -> tuple[list[Scanned34Image], int]:
-    """Extract 3:4 images (with dimensions) and .image-empty count from td[3] representation."""
+    """Extract 3:4 images (with dimensions) and .image-empty count from td[3]."""
     images_3_4: list[Scanned34Image] = []
     empty_count = 0
 
@@ -355,79 +344,62 @@ def _extract_images_and_empty_from_td3(
             or td3_raw.get('td3_empty_count')
             or 0
         )
-        raw_imgs = td3_raw.get('images') or td3_raw.get('td3_images') or []
-        for img in raw_imgs:
-            if isinstance(img, dict):
-                src = img.get('src') or img.get('url') or ''
-                if src:
-                    w = img.get('naturalWidth') or img.get('width')
-                    h = img.get('naturalHeight') or img.get('height')
-                    images_3_4.append(
-                        Scanned34Image(
-                            url=strip_image_thumbnail_suffix(src),
-                            width=int(w) if w is not None else None,
-                            height=int(h) if h is not None else None,
-                            raw_url=src,
-                        )
-                    )
-            elif isinstance(img, str) and img.strip():
-                images_3_4.append(
-                    Scanned34Image(
-                        url=strip_image_thumbnail_suffix(img),
-                        raw_url=img.strip(),
-                    )
-                )
+        raw_items = td3_raw.get('images') or td3_raw.get('td3_images') or []
     elif isinstance(td3_raw, list):
-        for item in td3_raw:
-            if isinstance(item, dict):
-                if item.get('is_empty') or item.get('class') == 'image-empty':
-                    empty_count += 1
-                else:
-                    src = item.get('src') or item.get('url') or ''
-                    if src:
-                        w = item.get('naturalWidth') or item.get('width')
-                        h = item.get('naturalHeight') or item.get('height')
-                        images_3_4.append(
-                            Scanned34Image(
-                                url=strip_image_thumbnail_suffix(src),
-                                width=int(w) if w is not None else None,
-                                height=int(h) if h is not None else None,
-                                raw_url=src,
-                            )
-                        )
-            elif isinstance(item, str) and item.strip():
+        raw_items = td3_raw
+    else:
+        raw_items = []
+
+    for item in raw_items:
+        if isinstance(item, dict):
+            if item.get('is_empty') or item.get('class') == 'image-empty':
+                empty_count += 1
+                continue
+            src = item.get('src') or item.get('url') or ''
+            if src:
+                w = item.get('naturalWidth') or item.get('width')
+                h = item.get('naturalHeight') or item.get('height')
                 images_3_4.append(
                     Scanned34Image(
-                        url=strip_image_thumbnail_suffix(item),
-                        raw_url=item.strip(),
+                        url=strip_image_thumbnail_suffix(src),
+                        width=int(w) if w is not None else None,
+                        height=int(h) if h is not None else None,
+                        raw_url=src,
                     )
                 )
+        elif isinstance(item, str) and item.strip():
+            images_3_4.append(
+                Scanned34Image(
+                    url=strip_image_thumbnail_suffix(item),
+                    raw_url=item.strip(),
+                )
+            )
 
     return images_3_4, empty_count
 
 
 def _extract_images_from_td2(td2_raw: Any) -> list[str]:
-    """Extract 1:1 image URLs from td[2] representation."""
-    imgs_1_1: list[str] = []
+    """Extract 1:1 image URLs from td[2]."""
     if isinstance(td2_raw, dict):
-        raw_imgs = td2_raw.get('images') or td2_raw.get('td2_images') or []
-        for img in raw_imgs:
-            if isinstance(img, dict):
-                src = img.get('src') or img.get('url') or ''
-                if src:
-                    imgs_1_1.append(strip_image_thumbnail_suffix(src))
-            elif isinstance(img, str) and img.strip():
-                imgs_1_1.append(strip_image_thumbnail_suffix(img))
+        raw_items = td2_raw.get('images') or td2_raw.get('td2_images') or []
     elif isinstance(td2_raw, list):
-        for item in td2_raw:
-            if isinstance(item, dict):
-                src = item.get('src') or item.get('url') or ''
-                if src:
-                    imgs_1_1.append(strip_image_thumbnail_suffix(src))
-            elif isinstance(item, str) and item.strip():
-                imgs_1_1.append(strip_image_thumbnail_suffix(item))
+        raw_items = td2_raw
     elif isinstance(td2_raw, str) and td2_raw.strip():
-        imgs_1_1.append(strip_image_thumbnail_suffix(td2_raw))
+        raw_items = [td2_raw]
+    else:
+        raw_items = []
+
+    imgs_1_1: list[str] = []
+    for item in raw_items:
+        src = (
+            item.get('src') or item.get('url')
+            if isinstance(item, dict)
+            else item
+            if isinstance(item, str)
+            else ''
+        )
+        if src and str(src).strip():
+            imgs_1_1.append(strip_image_thumbnail_suffix(str(src)))
     return imgs_1_1
 
 
@@ -435,18 +407,10 @@ def map_row_to_workbench_item(
     row_data: Any,
     row_index: int = 0,
 ) -> tuple[ScannedWorkbenchItem, list[ScanAnomaly]]:
-    """Map a parsed 5-td row to a ScannedWorkbenchItem.
-
-    Contract rules:
-    - 0 filled 3:4 slots -> status='missing_3_4'
-    - 5 filled 3:4 slots -> status='done' (done-candidate for caller to confirm)
-    - 1..4 filled 3:4 slots -> status='missing_3_4' (partially missing)
-    - 0 1:1 source images -> reported as scan anomaly, never silently skipped.
-    """
+    """Map a parsed 5-td row to a ScannedWorkbenchItem."""
     anomalies: list[ScanAnomaly] = []
     item_anomalies: list[str] = []
 
-    # Verify 5-td cell count
     if isinstance(row_data, dict):
         if 'td_count' in row_data:
             td_count = row_data['td_count']
@@ -455,7 +419,6 @@ def map_row_to_workbench_item(
         elif 'cells' in row_data:
             td_count = len(row_data['cells'])
         else:
-            # Pre-extracted shape
             td_count = EXPECTED_TD_COUNT
 
         if td_count != EXPECTED_TD_COUNT:
@@ -464,49 +427,19 @@ def map_row_to_workbench_item(
                 evidence=f'row_data={row_data!r}',
             )
 
-        td1_text = (
-            row_data.get('td1_text')
-            or (
-                row_data.get('td_cells', [None, {}])[1].get('text')
-                if len(row_data.get('td_cells', [])) > 1
-                else ''
+        cells = row_data.get('td_cells') or row_data.get('cells')
+        if cells and len(cells) == EXPECTED_TD_COUNT:
+            td1_text = (
+                cells[1].get('text', '')
+                if isinstance(cells[1], dict)
+                else str(cells[1])
             )
-            or (
-                row_data.get('cells', [None, {}])[1].get('text')
-                if len(row_data.get('cells', [])) > 1
-                else ''
-            )
-            or ''
-        )
-        td2_raw = (
-            row_data.get('td2_images')
-            or (
-                row_data.get('td_cells', [None, None, {}])[2]
-                if len(row_data.get('td_cells', [])) > 2
-                else None
-            )
-            or (
-                row_data.get('cells', [None, None, {}])[2]
-                if len(row_data.get('cells', [])) > 2
-                else None
-            )
-            or []
-        )
-        td3_raw = (
-            row_data
-            if 'td3_images' in row_data or 'td3_empty_count' in row_data
-            else (
-                row_data.get('td_cells', [None, None, None, {}])[3]
-                if len(row_data.get('td_cells', [])) > 3
-                else None
-            )
-            or (
-                row_data.get('cells', [None, None, None, {}])[3]
-                if len(row_data.get('cells', [])) > 3
-                else None
-            )
-            or {}
-        )
+            td2_raw = cells[2]
+            td3_raw = cells[3]
+        else:
+            td1_text = row_data.get('td1_text', '')
+            td2_raw = row_data.get('td2_images', [])
+            td3_raw = row_data
 
     elif isinstance(row_data, (list, tuple)):
         td_count = len(row_data)
@@ -529,8 +462,6 @@ def map_row_to_workbench_item(
         )
 
     item_id, title = extract_item_id_and_title(td1_text)
-
-    # 1:1 main images from td[2]
     source_images = _extract_images_from_td2(td2_raw)
     if len(source_images) == 0:
         anomaly = ScanAnomaly(
@@ -542,9 +473,7 @@ def map_row_to_workbench_item(
         anomalies.append(anomaly)
         item_anomalies.append(anomaly.anomaly_type)
 
-    # 3:4 main images from td[3]
     images_3_4, empty_count = _extract_images_and_empty_from_td3(td3_raw)
-
     filled_count = len(images_3_4)
     if filled_count >= MAX_MAIN_3_4_SLOTS:
         status = WorkbenchItemStatus.DONE.value
@@ -563,7 +492,7 @@ def map_row_to_workbench_item(
     return item, anomalies
 
 
-# CDP / browser evaluate JS script that extracts rows and page state from DOM.
+# Injected DOM extraction script. Login check is independent of container presence.
 ALL_SUCAI_SCAN_JS = """(() => {
   const href = window.location.href || '';
   const bodyText = document.body ? (document.body.innerText || '') : '';
@@ -575,21 +504,21 @@ ALL_SUCAI_SCAN_JS = """(() => {
                   bodyText.includes('密码登录') ||
                   bodyText.includes('扫码登录');
 
+  if (isLogin) {
+    return {
+      error: 'LOGIN_REQUIRED',
+      evidence: 'Login wall detected on ' + href + (loginForm ? ' (form found)' : '')
+    };
+  }
+
   const container = document.querySelector('#icestarkNode');
   if (!container) {
-    if (isLogin) {
-      return {
-        error: 'LOGIN_REQUIRED',
-        evidence: 'Login wall detected; missing #icestarkNode on ' + href
-      };
-    }
     return {
       error: 'PAGE_SHAPE_UNEXPECTED',
       evidence: 'Missing #icestarkNode container on ' + href
     };
   }
 
-  // Find pagination text, e.g. "共 25 件商品"
   let paginationText = '';
   const pagCandidates = container.querySelectorAll('.next-pagination, [class*="pagination"], [class*="total"]');
   for (const el of pagCandidates) {
@@ -601,9 +530,7 @@ ALL_SUCAI_SCAN_JS = """(() => {
   }
   if (!paginationText) {
     const m = (container.innerText || '').match(/共\\s*\\d+\\s*件商品/);
-    if (m) {
-      paginationText = m[0];
-    }
+    if (m) paginationText = m[0];
   }
 
   const trs = container.querySelectorAll('table tbody tr');
@@ -621,7 +548,6 @@ ALL_SUCAI_SCAN_JS = """(() => {
     }
 
     const td1Text = tds[1] ? (tds[1].innerText || '') : '';
-
     const td2Images = [];
     if (tds[2]) {
       const imgs = tds[2].querySelectorAll('img.image-item, img');
@@ -647,7 +573,6 @@ ALL_SUCAI_SCAN_JS = """(() => {
     }
 
     const td4Text = tds[4] ? (tds[4].innerText || '') : '';
-
     rows.push({
       td_count: tdCount,
       td1_text: td1Text,
@@ -674,7 +599,11 @@ def parse_all_sucai_payload(
 ) -> ScannedPageResult:
     """Parse evaluated page payload and return typed ScannedPageResult.
 
-    Refuses to invent data on login wall, missing container, or unexpected row shape.
+    Enforces:
+    1. Login wall reported as LOGIN_REQUIRED regardless of container.
+    2. Mandatory pagination evidence: missing '共N件商品' reports PAGE_SHAPE_UNEXPECTED.
+    3. Empty rows only permitted when total_items == 0; non-zero total with rows=[]
+       reports PAGE_SHAPE_UNEXPECTED.
     """
     if payload is None:
         err = PageShapeUnexpectedError(
@@ -685,12 +614,13 @@ def parse_all_sucai_payload(
         return ScannedPageResult(error=err)
 
     if isinstance(payload, dict):
-        # Check explicit error code from evaluation
         raw_error = payload.get('error')
         evidence = str(payload.get('evidence') or payload.get('detail') or '')
 
-        if raw_error == ScanErrorCode.LOGIN_REQUIRED or payload.get(
-            'login_detected'
+        if (
+            raw_error == ScanErrorCode.LOGIN_REQUIRED
+            or payload.get('login_detected')
+            or payload.get('is_login')
         ):
             err = LoginRequiredError(
                 message='Login wall detected on Qianniu workbench',
@@ -720,18 +650,18 @@ def parse_all_sucai_payload(
 
         raw_rows = payload.get('rows')
         if raw_rows is None:
-            # Payload might directly contain rows under another key
             raw_rows = payload.get('items')
 
         pag_text = payload.get('pagination_text') or payload.get(
             'total_items_text'
         )
         page_url = (
-            payload.get('page_url') or current_url_or_query or DEFAULT_ALL_SUCAI_URL
+            payload.get('page_url')
+            or current_url_or_query
+            or DEFAULT_ALL_SUCAI_URL
         )
 
     elif isinstance(payload, list):
-        # Raw list of rows
         raw_rows = payload
         pag_text = None
         page_url = current_url_or_query or DEFAULT_ALL_SUCAI_URL
@@ -752,17 +682,22 @@ def parse_all_sucai_payload(
             raise err
         return ScannedPageResult(error=err)
 
-    # Parse pagination if text available
-    pagination: PaginationInfo | None = None
-    if pag_text:
-        try:
-            pagination = parse_pagination(
-                pag_text, current_url_or_query=page_url
-            )
-        except ScanError as p_err:
-            if raise_on_error:
-                raise p_err
-            return ScannedPageResult(error=p_err)
+    # Mandatory pagination evidence
+    if not pag_text or not str(pag_text).strip():
+        err = PageShapeUnexpectedError(
+            'Missing pagination evidence: could not find "共N件商品" on page',
+            evidence=f'pagination_text={pag_text!r}, page_url={page_url!r}',
+        )
+        if raise_on_error:
+            raise err
+        return ScannedPageResult(error=err)
+
+    try:
+        pagination = parse_pagination(pag_text, current_url_or_query=page_url)
+    except ScanError as p_err:
+        if raise_on_error:
+            raise p_err
+        return ScannedPageResult(error=p_err)
 
     items: list[ScannedWorkbenchItem] = []
     all_anomalies: list[ScanAnomaly] = []
@@ -776,6 +711,25 @@ def parse_all_sucai_payload(
             if raise_on_error:
                 raise r_err
             return ScannedPageResult(error=r_err)
+
+    # Validate row count vs pagination total_items consistency
+    if pagination.total_items > 0 and len(items) == 0:
+        err = PageShapeUnexpectedError(
+            f'Inconsistent page state: total items is {pagination.total_items} but parsed rows count is 0',
+            evidence=f'total_items={pagination.total_items}, rows_count=0, page_url={page_url!r}',
+        )
+        if raise_on_error:
+            raise err
+        return ScannedPageResult(pagination=pagination, error=err)
+
+    if pagination.total_items == 0 and len(items) > 0:
+        err = PageShapeUnexpectedError(
+            f'Inconsistent page state: total items is 0 but parsed rows count is {len(items)}',
+            evidence=f'total_items=0, rows_count={len(items)}, page_url={page_url!r}',
+        )
+        if raise_on_error:
+            raise err
+        return ScannedPageResult(pagination=pagination, error=err)
 
     return ScannedPageResult(
         items=items,
@@ -791,10 +745,7 @@ async def scan_all_sucai_page(
     *,
     raise_on_error: bool = False,
 ) -> ScannedPageResult:
-    """Scan all_sucai page using an injected transport or evaluate callable.
-
-    NO browser launch inside this module; caller provides execution layer.
-    """
+    """Scan all_sucai page using an injected transport or evaluate callable."""
     if hasattr(transport_or_evaluator, 'evaluate') and callable(
         transport_or_evaluator.evaluate
     ):

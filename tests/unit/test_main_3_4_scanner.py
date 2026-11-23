@@ -71,10 +71,19 @@ class TestImageThumbnailDeSuffixing:
 
     def test_strip_general_alicdn_thumbnail_suffixes(self):
         for raw, exp in [
-            (f'{CDN_IMG_BASE}/item.jpg_320x320.jpg', f'{CDN_IMG_BASE}/item.jpg'),
-            (f'{CDN_IMG_BASE}/item.jpg_240x320q90.jpg', f'{CDN_IMG_BASE}/item.jpg'),
+            (
+                f'{CDN_IMG_BASE}/item.jpg_320x320.jpg',
+                f'{CDN_IMG_BASE}/item.jpg',
+            ),
+            (
+                f'{CDN_IMG_BASE}/item.jpg_240x320q90.jpg',
+                f'{CDN_IMG_BASE}/item.jpg',
+            ),
             (f'{CDN_IMG_BASE}/item.png_50x50.png', f'{CDN_IMG_BASE}/item.png'),
-            (f'{CDN_IMG_BASE}/item.jpg_60x60q90.webp', f'{CDN_IMG_BASE}/item.jpg'),
+            (
+                f'{CDN_IMG_BASE}/item.jpg_60x60q90.webp',
+                f'{CDN_IMG_BASE}/item.jpg',
+            ),
             (f'{CDN_IMG_BASE}/item.jpg_Q75.jpg', f'{CDN_IMG_BASE}/item.jpg'),
         ]:
             assert strip_image_thumbnail_suffix(raw) == exp
@@ -121,11 +130,51 @@ class TestPaginationHelper:
     def test_pagination_refuses_to_guess_when_total_missing(self):
         with pytest.raises(PageShapeUnexpectedError) as exc_info:
             parse_pagination('下一页 >', current_url_or_query='current=1')
-        assert 'Missing pagination text' in exc_info.value.message or 'Cannot extract' in exc_info.value.message
+        assert (
+            'Missing pagination text' in exc_info.value.message
+            or 'Cannot extract' in exc_info.value.message
+        )
         assert exc_info.value.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
 
         with pytest.raises(PageShapeUnexpectedError):
             parse_pagination('', current_url_or_query='current=1')
+
+    def test_pagination_invalid_query_params_refuses_to_guess(self):
+        # P1-2: Invalid current or pageSize must raise PageShapeUnexpectedError rather than guessing
+        with pytest.raises(PageShapeUnexpectedError) as exc_current:
+            parse_pagination(
+                '共 21 件商品',
+                current_url_or_query='current=broken&pageSize=20',
+            )
+        assert 'Invalid current query parameter' in exc_current.value.message
+        assert exc_current.value.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+
+        with pytest.raises(PageShapeUnexpectedError) as exc_current_zero:
+            parse_pagination(
+                '共 21 件商品',
+                current_url_or_query='current=0&pageSize=20',
+            )
+        assert (
+            'Invalid current query parameter' in exc_current_zero.value.message
+        )
+
+        with pytest.raises(PageShapeUnexpectedError) as exc_page_size:
+            parse_pagination(
+                '共 21 件商品',
+                current_url_or_query='current=1&pageSize=invalid',
+            )
+        assert 'Invalid pageSize query parameter' in exc_page_size.value.message
+        assert exc_page_size.value.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+
+        with pytest.raises(PageShapeUnexpectedError) as exc_page_size_zero:
+            parse_pagination(
+                '共 21 件商品',
+                current_url_or_query='current=1&pageSize=-5',
+            )
+        assert (
+            'Invalid pageSize query parameter'
+            in exc_page_size_zero.value.message
+        )
 
 
 class TestItemIdAndTitleExtraction:
@@ -200,7 +249,9 @@ class TestRowParsingAndStatusMapping:
         assert item.status == WorkbenchItemStatus.DONE.value
         assert len(item.current_3_4_images) == 5
         assert item.empty_slot_count == 0
-        assert item.current_3_4_images[0].url == f'{CDN_IMG_BASE}/3_4_slot_1.jpg'
+        assert (
+            item.current_3_4_images[0].url == f'{CDN_IMG_BASE}/3_4_slot_1.jpg'
+        )
         assert item.current_3_4_images[0].width == 240
         assert item.current_3_4_images[0].height == 320
         assert anomalies == []
@@ -255,10 +306,18 @@ class TestRowParsingAndStatusMapping:
         # Supports row as list of 5 cells
         raw_cells = [
             {'checkbox': True},  # td[0]
-            {'text': f'{PLACEHOLDER_TITLE_1}\nID:{PLACEHOLDER_ITEM_ID_1}'},  # td[1]
+            {
+                'text': f'{PLACEHOLDER_TITLE_1}\nID:{PLACEHOLDER_ITEM_ID_1}'
+            },  # td[1]
             {'images': [f'{CDN_IMG_BASE}/1_1.jpg_320x320q80_.webp']},  # td[2]
             {  # td[3]
-                'images': [{'src': f'{CDN_IMG_BASE}/3_4.jpg_320x320q80_.webp', 'naturalWidth': 240, 'naturalHeight': 320}],
+                'images': [
+                    {
+                        'src': f'{CDN_IMG_BASE}/3_4.jpg_320x320q80_.webp',
+                        'naturalWidth': 240,
+                        'naturalHeight': 320,
+                    }
+                ],
                 'empty_count': 4,
             },
             {'text': '发布'},  # td[4]
@@ -320,6 +379,72 @@ class TestRefuseToInventDataAndErrors:
         with pytest.raises(PageShapeUnexpectedError):
             parse_all_sucai_payload(no_container_payload, raise_on_error=True)
 
+    def test_loading_page_without_pagination_returns_unexpected_shape(self):
+        # P1-1 reproduction scenario 1: loading page has pagination_text='' and rows=[]
+        # Must return PAGE_SHAPE_UNEXPECTED and raise when raise_on_error=True
+        loading_payload = {'pagination_text': '', 'rows': []}
+        res = parse_all_sucai_payload(loading_payload)
+        assert res.ok is False
+        assert res.error is not None
+        assert res.error.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+        assert 'Missing pagination evidence' in res.error.message
+
+        with pytest.raises(PageShapeUnexpectedError) as exc_info:
+            parse_all_sucai_payload(loading_payload, raise_on_error=True)
+        assert exc_info.value.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+
+    def test_login_on_existing_container_returns_login_required(self):
+        # P1-1 reproduction scenario 2: login wall overlay on existing container with '共 0 件商品'
+        # Must return LOGIN_REQUIRED and raise LoginRequiredError when raise_on_error=True
+        login_on_container_payload = {
+            'login_detected': True,
+            'evidence': 'Login wall overlay found on page',
+            'pagination_text': '共 0 件商品',
+            'rows': [],
+        }
+        res = parse_all_sucai_payload(login_on_container_payload)
+        assert res.ok is False
+        assert res.error is not None
+        assert res.error.code == ScanErrorCode.LOGIN_REQUIRED
+
+        with pytest.raises(LoginRequiredError) as exc_info:
+            parse_all_sucai_payload(
+                login_on_container_payload, raise_on_error=True
+            )
+        assert exc_info.value.code == ScanErrorCode.LOGIN_REQUIRED
+
+    def test_empty_row_container_with_total_returns_unexpected_shape(self):
+        # P1-1 reproduction scenario 3: empty row container with non-zero total '共 1 件商品'
+        # Must return PAGE_SHAPE_UNEXPECTED and raise PageShapeUnexpectedError
+        inconsistent_payload = {
+            'pagination_text': '共 1 件商品',
+            'rows': [],
+        }
+        res = parse_all_sucai_payload(inconsistent_payload)
+        assert res.ok is False
+        assert res.error is not None
+        assert res.error.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+        assert (
+            'total items is 1 but parsed rows count is 0' in res.error.message
+        )
+
+        with pytest.raises(PageShapeUnexpectedError) as exc_info:
+            parse_all_sucai_payload(inconsistent_payload, raise_on_error=True)
+        assert exc_info.value.code == ScanErrorCode.PAGE_SHAPE_UNEXPECTED
+
+    def test_legitimate_empty_store_with_zero_total_succeeds(self):
+        # Only when total_items is legitimately 0 and rows are [] does it return ok=True
+        empty_store_payload = {
+            'pagination_text': '共 0 件商品',
+            'rows': [],
+        }
+        res = parse_all_sucai_payload(empty_store_payload)
+        assert res.ok is True
+        assert res.error is None
+        assert res.items == []
+        assert res.pagination is not None
+        assert res.pagination.total_items == 0
+
     def test_none_payload_returns_page_shape_unexpected(self):
         res = parse_all_sucai_payload(None)
         assert res.ok is False
@@ -338,7 +463,9 @@ class TestEndToEndScanningWithFakeTransport:
                 {
                     'td_count': 5,
                     'td1_text': f'{PLACEHOLDER_TITLE_1}\nID:{PLACEHOLDER_ITEM_ID_1}',
-                    'td2_images': [f'{CDN_IMG_BASE}/item1_1_1.jpg_320x320q80_.webp'],
+                    'td2_images': [
+                        f'{CDN_IMG_BASE}/item1_1_1.jpg_320x320q80_.webp'
+                    ],
                     'td3_images': [],
                     'td3_empty_count': 5,
                     'td4_text': '发布',
@@ -346,7 +473,9 @@ class TestEndToEndScanningWithFakeTransport:
                 {
                     'td_count': 5,
                     'td1_text': f'{PLACEHOLDER_TITLE_2}\nID:{PLACEHOLDER_ITEM_ID_2}',
-                    'td2_images': [f'{CDN_IMG_BASE}/item2_1_1.jpg_320x320q80_.webp'],
+                    'td2_images': [
+                        f'{CDN_IMG_BASE}/item2_1_1.jpg_320x320q80_.webp'
+                    ],
                     'td3_images': [
                         {
                             'src': f'{CDN_IMG_BASE}/item2_3_4_{i}.jpg_320x320q80_.webp',
@@ -423,7 +552,9 @@ class TestEndToEndScanningWithFakeTransport:
             title=PLACEHOLDER_TITLE_1,
             source_images=[f'{CDN_IMG_BASE}/original_1_1.jpg'],
             current_3_4_images=[
-                Scanned34Image(url=f'{CDN_IMG_BASE}/slot_1.jpg', width=240, height=320)
+                Scanned34Image(
+                    url=f'{CDN_IMG_BASE}/slot_1.jpg', width=240, height=320
+                )
             ],
             empty_slot_count=4,
             status=WorkbenchItemStatus.MISSING_3_4.value,
