@@ -395,6 +395,27 @@ class ChromeBackend(BrowserBackend):
             pid=pid,
         )
 
+    def is_busy(self) -> bool:
+        """True when a task/client is actively driving this browser."""
+        return bool(self._proxy and self._proxy.has_active_clients())
+
+    async def open_keepalive_tab(self, url: str):
+        """Open a fresh tab on the running context and return (send, close)."""
+        if self._context is None:
+            return None
+        page = await self._context.new_page()
+        try:
+            await page.goto(url, wait_until='domcontentloaded')
+            session = await self._context.new_cdp_session(page)
+        except Exception:
+            await page.close()
+            raise
+
+        async def close() -> None:
+            await page.close()
+
+        return session.send, close
+
     async def stop(self, info: BrowserSessionInfo | None = None) -> None:
         # ``info`` is unused (teardown works off the instance's own
         # handles) but kept for the BrowserBackend interface. It defaults

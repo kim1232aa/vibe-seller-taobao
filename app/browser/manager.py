@@ -802,6 +802,24 @@ class BrowserManager:
         info = self._active_sessions.get(store_id)
         return info.cdp_port if info else None
 
+    def is_store_busy(self, store_id: str) -> bool:
+        """True when a browser launch/teardown or live CDP client is active."""
+        if self._lock.holder is not None:
+            return True
+        backend = self._backends.get(store_id)
+        checker = getattr(backend, 'is_busy', None)
+        return bool(checker()) if callable(checker) else False
+
+    async def open_keepalive_tab(self, store_id: str, url: str):
+        """Open a keepalive probe tab on a running store backend, or None."""
+        if store_id not in self._active_sessions:
+            return None
+        backend = self._backends.get(store_id)
+        opener = getattr(backend, 'open_keepalive_tab', None)
+        if not callable(opener):
+            return None
+        return await opener(url)
+
 
 # Singleton
 browser_manager = BrowserManager()

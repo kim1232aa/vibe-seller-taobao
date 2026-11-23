@@ -290,13 +290,15 @@ async def sweep_due_stores(
     *,
     now: datetime | None = None,
     vault: cookie_vault.CookieVault | None = None,
+    is_busy=None,
 ) -> list[CheckState]:
     """Run the due keepalive for each managed store, in slot order.
 
-    ``open_tab_for(store, platform)`` must return the store browser's
-    ``open_tab`` callable (or None when the store's browser is not
-    running — those stores are skipped without error). Slots are
-    mark-ran BEFORE execution so a crash cannot loop the scheduler.
+    ``open_tab_for(store, platform)`` returns ``open_tab`` or None when
+    the browser isn't running. Busy stores are skipped WITHOUT spending
+    their daily slot (so if the task finishes inside the 120s grace
+    window the next 20s tick still catches it); once execution begins,
+    the slot is mark-ran BEFORE probing so a crash cannot loop.
     """
     now = now or datetime.now(UTC)
     results: list[CheckState] = []
@@ -313,10 +315,19 @@ async def sweep_due_stores(
         index = store_slot_index(store, stores)
         if not slot_due(index, now, state):
             continue
-        state = mark_ran(state, now)
-        await asyncio.to_thread(save_state, state)
+        if store_lock(store.id).locked() or (
+            is_busy is not None and is_busy(store)
+        ):
+            logger.info(
+                'Keepalive deferred for %s (%s): store busy',
+                store.id,
+                platform,
+            )
+            continue
         open_tab = await open_tab_for(store, platform)
         if open_tab is None:
+            state = mark_ran(state, now)
+            await asyncio.to_thread(save_state, state)
             logger.info(
                 'Keepalive slot spent for %s (%s): browser not running',
                 store.id,
@@ -324,6 +335,8 @@ async def sweep_due_stores(
             )
             results.append(state)
             continue
+        state = mark_ran(state, now)
+        await asyncio.to_thread(save_state, state)
         profile_dir = None
         if vault is not None:
             try:
@@ -365,44 +378,36 @@ async def keepalive_tick() -> int:
 
     from app.browser.manager import browser_manager  # noqa: PLC0415
 
-    opened_pages = []
+    closers = []
 
     async def open_tab_for(store, platform):
-        try:
-            info = browser_manager._active_sessions.get(store.id)
-            if info is None:
-                return None
-            backend = browser_manager._backends.get(store.id)
-            context = getattr(backend, '_context', None) if backend else None
-            if context is None:
-                return None
-
-            async def open_tab(url: str) -> CdpSend:
-                page = await context.new_page()
-                opened_pages.append(page)
-                await page.goto(url, wait_until='domcontentloaded')
-                session = await context.new_cdp_session(page)
-                return session.send
-
-            return open_tab
-
-        except Exception as e:  # noqa: BLE001 - skip this store only
-            logger.warning('Keepalive open_tab failed for %s: %s', store.id, e)
+        if browser_manager.get_cdp_port(store.id) is None:
             return None
+
+        async def open_tab(url: str) -> CdpSend:
+            opened = await browser_manager.open_keepalive_tab(store.id, url)
+            if opened is None:
+                raise OSError('store browser is not running')
+            send, close = opened
+            closers.append(close)
+            return send
+
+        return open_tab
 
     try:
         results = await sweep_due_stores(
             stores,
             open_tab_for,
             vault=cookie_vault.CookieVault(PROFILES_DIR),
+            is_busy=lambda s: browser_manager.is_store_busy(s.id),
         )
         return len(results)
     except Exception as e:  # noqa: BLE001 - scheduler must survive
         logger.warning('Keepalive sweep failed: %s', e)
         return 0
     finally:
-        for page in opened_pages:
+        for close in closers:
             try:
-                await page.close()
+                await close()
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug('Keepalive tab close failed: %s', e)

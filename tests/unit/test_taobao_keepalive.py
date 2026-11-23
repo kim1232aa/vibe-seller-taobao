@@ -510,8 +510,48 @@ class TestKeepaliveTickRegistration:
         ids = [kw.get('id') for _, _, kw in added]
         assert 'taobao_keepalive' in ids
         idx = ids.index('taobao_keepalive')
-        assert added[idx][2]['max_instances'] == 1
-        assert added[idx][2]['coalesce'] is True
+        func, trigger, kw = added[idx]
+        assert trigger == 'interval'
+        # Must tick strictly faster than the 120s slot grace window so
+        # no scheduled slot is skipped between ticks (not 20 minutes!).
+        assert kw.get('seconds') == 20
+        assert 'minutes' not in kw
+        assert kw['max_instances'] == 1
+        assert kw['coalesce'] is True
+
+
+class TestManagerBusyAndKeepaliveTab:
+    def test_is_store_busy_respects_proxy_clients(self):
+        mgr = manager_mod.BrowserManager()
+
+        class _BusyBackend:
+            def is_busy(self) -> bool:
+                return True
+
+        class _IdleBackend:
+            def is_busy(self) -> bool:
+                return False
+
+        mgr._backends['s-busy'] = _BusyBackend()
+        mgr._backends['s-idle'] = _IdleBackend()
+        assert mgr.is_store_busy('s-busy') is True
+        assert mgr.is_store_busy('s-idle') is False
+        assert mgr.is_store_busy('s-missing') is False
+
+    async def test_sweep_defers_busy_store_without_burning_slot(self):
+        store = _Store('s-defer', ['taobao'])
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+
+        async def open_tab_for(s, platform):
+            raise AssertionError('must not open a tab while busy')
+
+        results = await tk.sweep_due_stores(
+            [store], open_tab_for, now=now, is_busy=lambda s: True
+        )
+        assert results == []
+        # Slot still open within the 120s grace window once busy clears.
+        assert tk.load_state('s-defer', 'taobao').last_slot_day is None
+        assert tk.slot_due(0, now, tk.load_state('s-defer', 'taobao')) is True
 
 
 class TestManagerTaobaoPlatforms:
