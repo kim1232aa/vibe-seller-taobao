@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from app import vision_catalog, vision_models
+from app import vision_catalog, vision_magpie, vision_models
 from app.config import VIBE_SELLER_DIR
 from app.events.bus import event_bus
 
@@ -28,18 +28,20 @@ USD_CNY = 7.2
 
 
 ImageModel = vision_catalog.ImageModel
-
-
-class VisionConfigError(RuntimeError):
-    """Missing/invalid vision config. ``status_code`` is 400-style."""
-
-    def __init__(self, message: str, status_code: int = 400):
-        self.status_code = status_code
-        super().__init__(message)
-
-
-class RatioUnsupported(RuntimeError):
-    """This family does not accept the requested ratio as a parameter."""
+MAX_CARD_REFERENCES = vision_magpie.MAX_CARD_REFERENCES
+MAGPIE_STANDARD_ASPECT_RATIOS = vision_magpie.MAGPIE_STANDARD_ASPECT_RATIOS
+MAGPIE_USER_AGENT = vision_magpie.MAGPIE_USER_AGENT
+VisionConfigError = vision_magpie.VisionConfigError
+RatioUnsupported = vision_magpie.RatioUnsupported
+kie_aspect_ratios = vision_magpie.kie_aspect_ratios
+kie_reference_capability = vision_magpie.kie_reference_capability
+magpie_capabilities = vision_magpie.magpie_capabilities
+magpie_catalog_public = vision_magpie.magpie_catalog_public
+magpie_headers = vision_magpie.magpie_headers
+magpie_size = vision_magpie.magpie_size
+validate_default_provider = vision_magpie.validate_default_provider
+validate_magpie_base_url = vision_magpie.validate_magpie_base_url
+_parse_ratio = vision_magpie.parse_ratio
 
 
 class AspectRatioMismatch(RuntimeError):
@@ -96,49 +98,43 @@ def get_model(model_id: str | None) -> ImageModel:
 
 
 def catalog_public(include: str | None = None) -> list[dict]:
-    """Public catalog rows (id/provider/label/price). Never the kie slug."""
+    """Public catalog rows with capability metadata. Never the kie slug."""
     models = image_models()
     if include and include not in {m.id for m in models}:
         models = models + [
             m for m in vision_catalog.all_models() if m.id == include
         ]
-    return [
-        {
+    rows = []
+    for i, m in enumerate(models):
+        supports_refs, max_refs = kie_reference_capability(m)
+        rows.append({
             'id': m.id,
             'provider': m.provider,
             'label': m.label,
             'usd': round(m.usd, 4),
             'cny': round(m.usd * USD_CNY, 2),
             'default': i == 0,
-        }
-        for i, m in enumerate(models)
-    ]
+            'aspect_ratios': kie_aspect_ratios(kie_family_id(m.id)),
+            'supports_references': supports_refs,
+            'max_references': max_refs,
+        })
+    return rows
+
+
+def get_default_provider() -> str:
+    """Persisted default provider ('kie' or 'magpie'); unset defaults to kie."""
+    raw = (load_vision_config().get('default_provider') or '').strip().lower()
+    return raw if raw in ('kie', 'magpie') else 'kie'
 
 
 def resolve_provider(provider: str | None, model: str | None = None) -> str:
-    """``kie`` (default) or ``magpie``. A slash in the model id is magpie."""
+    """``kie`` or ``magpie`` (falls back to saved ``default_provider``)."""
     if model and '/' in model:
         return 'magpie'
     p = (provider or '').strip().lower()
     if p in ('kie', 'magpie'):
         return p
-    return 'kie'
-
-
-def magpie_catalog_public() -> list[dict]:
-    """Gateway model ids as confirm-card rows (no kie.ai prices)."""
-    ids = vision_models.MAGPIE_MODEL_IDS
-    return [
-        {
-            'id': mid,
-            'provider': 'Magpie',
-            'label': mid,
-            'usd': 0.0,
-            'cny': 0.0,
-            'default': i == 0,
-        }
-        for i, mid in enumerate(ids)
-    ]
+    return get_default_provider()
 
 
 def resolve_request_model(
@@ -206,6 +202,7 @@ def build_confirm_card(
                 'usd': 0.0,
                 'cny': 0.0,
                 'default': False,
+                **magpie_capabilities(),
             },
         )
     return {
@@ -223,7 +220,10 @@ def build_confirm_card(
 def config_update_kwargs(body: dict) -> dict:
     """Fields present on a config PUT; omitted keys stay stored."""
     keys = ('kie_api_key', 'magpie_api_key', 'magpie_base_url')
-    return {k: body.get(k) or '' for k in keys if k in body}
+    out: dict = {k: body.get(k) or '' for k in keys if k in body}
+    if 'default_provider' in body:
+        out['default_provider'] = body.get('default_provider')
+    return out
 
 
 def vision_ready() -> bool:
@@ -249,15 +249,28 @@ def save_vision_config(
     kie_api_key=_UNSET,
     magpie_api_key=_UNSET,
     magpie_base_url=_UNSET,
+    default_provider=_UNSET,
 ) -> None:
-    """Persist vision secrets (0600). Empty string clears a field."""
+    """Persist vision config (0600). Validates before any file write."""
+    validated_base = (
+        validate_magpie_base_url(magpie_base_url, allow_empty=True)
+        if magpie_base_url is not _UNSET
+        else _UNSET
+    )
+    validated_provider = (
+        validate_default_provider(default_provider)
+        if default_provider is not _UNSET
+        else _UNSET
+    )
     cfg = load_vision_config()
     if kie_api_key is not _UNSET:
         cfg['kie_api_key'] = (kie_api_key or '').strip()
     if magpie_api_key is not _UNSET:
         cfg['magpie_api_key'] = (magpie_api_key or '').strip()
-    if magpie_base_url is not _UNSET:
-        cfg['magpie_base_url'] = (magpie_base_url or '').strip()
+    if validated_base is not _UNSET:
+        cfg['magpie_base_url'] = validated_base
+    if validated_provider is not _UNSET:
+        cfg['default_provider'] = validated_provider
     VISION_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     try:
         VISION_CONFIG_PATH.chmod(0o600)
@@ -410,14 +423,21 @@ async def _upload_local_file(
     return url
 
 
+def _resolve_local_path_sync(ref: str, task_dir: Path) -> Path | None:
+    local = (task_dir / ref).resolve()
+    if not local.is_file() or not local.is_relative_to(task_dir.resolve()):
+        return None
+    return local
+
+
 async def _resolve_reference(
     client: httpx.AsyncClient, ref: str, task_dir: Path, api_key: str
 ) -> str | None:
     """Turn a reference (URL or workspace path) into a kie.ai URL."""
     if ref.startswith(('http://', 'https://')):
         return ref
-    local = (task_dir / ref).resolve()
-    if not local.is_file() or not local.is_relative_to(task_dir.resolve()):
+    local = await asyncio.to_thread(_resolve_local_path_sync, ref, task_dir)
+    if local is None:
         return None
     return await _upload_local_file(client, local, api_key)
 
@@ -476,37 +496,6 @@ def apply_kie_ratio(image_input: dict, family_id: str, ratio: str) -> dict:
     return image_input
 
 
-def _parse_ratio(ratio: str) -> tuple[int, int]:
-    parts = (ratio or '').strip().split(':')
-    msg = f'invalid aspect ratio {ratio!r} (unsupported-for-ratio)'
-    if len(parts) != 2:
-        raise RatioUnsupported(msg)
-    try:
-        w, h = int(parts[0]), int(parts[1])
-    except ValueError:
-        raise RatioUnsupported(msg)
-    if w <= 0 or h <= 0:
-        raise RatioUnsupported(msg)
-    return w, h
-
-
-# Magpie live call (2026-11-24): size=1024x1365 for 3:4 returned 1086x1448.
-# Short side is computed, not a per-ratio constant.
-_MAGPIE_SIZE_SHORT = 1024
-
-
-def magpie_size(ratio: str, *, short: int = _MAGPIE_SIZE_SHORT) -> str:
-    """``{width}x{height}`` for magpie's live-verified ``size`` field."""
-    rw, rh = _parse_ratio(ratio)
-    if rw <= rh:
-        width = short
-        height = max(1, round(short * rh / rw))
-    else:
-        height = short
-        width = max(1, round(short * rw / rh))
-    return f'{width}x{height}'
-
-
 def _fmt_ratio(width: int, height: int) -> str:
     g = math.gcd(width, height) or 1
     return f'{width // g}:{height // g}'
@@ -561,6 +550,7 @@ async def generate_image(
     resume_task_id: str | None = None,
     aspect_ratio: str | None = None,
     provider: str | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> bytes:
     """Generate one image. Magpie sends size+aspect_ratio; pixels are checked."""
     ratio = (aspect_ratio or '').strip() or None
@@ -580,6 +570,7 @@ async def generate_image(
             aspect_ratio=ratio,
             reference_images=reference_images,
             task_dir=task_dir,
+            client=client,
         )
     else:
         png = await _generate_kie(
@@ -595,27 +586,6 @@ async def generate_image(
     return png
 
 
-_MAGPIE_MIME = {
-    'png': 'image/png',
-    'jpg': 'image/jpeg',
-    'jpeg': 'image/jpeg',
-    'webp': 'image/webp',
-    'gif': 'image/gif',
-}
-
-
-def _magpie_reference_payload(ref: str, task_dir: Path) -> str:
-    if ref.startswith(('http://', 'https://', 'data:')):
-        return ref
-    local = (task_dir / ref).resolve()
-    if not local.is_file() or not local.is_relative_to(task_dir.resolve()):
-        raise VisionConfigError(f'reference image not found: {ref}')
-    ext = local.suffix.lstrip('.').lower() or 'png'
-    mime = _MAGPIE_MIME.get(ext, 'image/png')
-    b64 = base64.b64encode(local.read_bytes()).decode('ascii')
-    return f'data:{mime};base64,{b64}'
-
-
 async def _generate_magpie(
     *,
     prompt: str,
@@ -623,62 +593,20 @@ async def _generate_magpie(
     aspect_ratio: str | None,
     reference_images: list[str] | None = None,
     task_dir: Path | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> bytes:
     api_key = get_magpie_api_key()
-    if not api_key:
-        raise VisionConfigError('magpie API key not configured')
-    base = get_magpie_base_url()
-    if not base:
-        raise VisionConfigError('magpie base URL not configured')
-    refs = [r for r in (reference_images or []) if r]
-    payloads: list[str] = []
-    if refs:
-        if task_dir is None:
-            raise VisionConfigError('reference images require a task directory')
-        payloads = [_magpie_reference_payload(r, task_dir) for r in refs]
-    body: dict = {'model': model, 'prompt': prompt}
-    if len(payloads) == 1:
-        body['image'] = payloads[0]
-    elif len(payloads) > 1:
-        body['images'] = payloads
-    if aspect_ratio:
-        if aspect_ratio.lower() == 'auto':
-            raise RatioUnsupported(
-                'magpie does not accept aspect ratio '
-                f'{aspect_ratio!r} (unsupported-for-ratio)'
-            )
-        body['size'] = magpie_size(aspect_ratio)
-        body['aspect_ratio'] = aspect_ratio
-    logger.info('magpie generate model=%s key=%s', model, mask_key(api_key))
-    async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(
-            f'{base}/v1/images/generations',
-            headers={'Authorization': f'Bearer {api_key}'},
-            json=body,
-        )
-        try:
-            payload = resp.json()
-        except ValueError as e:
-            raise RuntimeError(
-                f'magpie generation failed: HTTP {resp.status_code}'
-            ) from e
-        data = payload.get('data') if isinstance(payload, dict) else None
-        if not data:
-            err = (
-                (payload.get('error') or {})
-                if isinstance(payload, dict)
-                else payload
-            )
-            raise RuntimeError(f'magpie generation failed: {err or payload}')
-        item = data[0]
-        raw = item.get('b64_json')
-        if raw:
-            return base64.b64decode(raw)
-        url = item.get('url')
-        if url:
-            img = await client.get(url)
-            return img.content
-        raise RuntimeError(f'magpie generation failed: {payload}')
+    return await vision_magpie.generate_magpie(
+        api_key=api_key,
+        base_url=get_magpie_base_url(),
+        masked_key=mask_key(api_key),
+        prompt=prompt,
+        model=model,
+        aspect_ratio=aspect_ratio,
+        reference_images=reference_images,
+        task_dir=task_dir,
+        client=client,
+    )
 
 
 async def _generate_kie(
