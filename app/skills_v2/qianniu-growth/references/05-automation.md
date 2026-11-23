@@ -27,7 +27,8 @@
 - 导航用 `new_tab(url)` + `wait_for_load()`
 - 读 DOM 真值用 `js(...)`（绝不靠看截图猜表格数据）
 - 真实输入与点击用 `fill_input(selector, text)`、`click_at_xy(x, y)`、`press_key(...)`
-- 跨域 iframe（如素材库 `sucai.wangpu.taobao.com`）用 `iframe_target(url_substr)` + `cdp(...)`
+- 跨域 iframe（如素材库 `market.m.taobao.com/app/crs-qn/sucai-selector-ng/`）用 `iframe_target(url_substr)` + `cdp(...)`
+  > 历史注记：旧素材库域名为 `sucai.wangpu.taobao.com`，2026-11-24 实测已过期（实际页面为上述 `market.m.taobao.com/app/crs-qn/sucai-selector-ng/`），仅作历史参考，勿再用于当前操作。
 - 文件上传将文件暂存至 `~/.vibe-seller/downloads/<slug>/`，通过 `upload_file(...)` 或 `Page.setInterceptFileChooserDialog` + `DOM.setFileInputFiles` 挂载（见 `browser-harness` 上传章节）
 
 ### 独立运行 Playwright `connectOverCDP`（非包装器环境参考）

@@ -109,6 +109,7 @@ qianniu-growth/references/templates.md
 qianniu-growth/scripts/title_validator.py
 qianniu-growth/scripts/quality_score_parser.py
 qianniu-growth/scripts/video_carousel.py
+qianniu-main-image/SKILL.md
 qianniu-sycm/SKILL.md
 qianniu-sycm/recipes/tb_shop_overview.json
 qianniu-sycm/recipes/tmall_shop_overview.json

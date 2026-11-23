@@ -11,7 +11,7 @@
 | **宝贝标题修改（持久化）** | ✅ 真实输入（`fill_input` / `keyboard.insertText`）+ 真实点击提交，重载回读持久化 | ❌ `bsk fill` / 原生 setter 会让 60 字节计数器变化甚至跳 `success.htm`，但重载即回退旧标题 | **宝贝标题写入一律走 CDP** |
 | **导购标题修改** | ✅ 稳定持久化 | ✅ 无字节联动，实测 `bsk fill` 可持久化 | 均可，优先 CDP |
 | **自定义下拉属性** | ✅ trigger 展开 → 等异步浮层 2.5s → 真实点击 | ❌ 浮层选项不稳定/不可靠 | **走 CDP** |
-| **商品视频绑定（`sucai.wangpu.taobao.com` 跨域 iframe）** | ✅ 真实鼠标选中卡片 + 点「确认上传」+ **同脚本无缝点击提交** | ⚠️ `bsk snapshot` 可穿透跨域 iframe 读状态，但 `bsk click` 点不到 hover 复选框 | **读/取证可用 `bsk`，选定绑定+提交必须走 CDP** |
+| **商品视频绑定（`market.m.taobao.com/app/crs-qn/sucai-selector-ng/` 跨域 iframe；旧域名 `sucai.wangpu.taobao.com` 已于 2026-11-24 核验过期，仅作历史注记）** | ✅ 真实鼠标选中卡片 + 点「确认上传」+ **同脚本无缝点击提交** | ⚠️ `bsk snapshot` 可穿透跨域 iframe 读状态，但 `bsk click` 点不到 hover 复选框 | **读/取证可用 `bsk`，选定绑定+提交必须走 CDP** |
 | **文件上传（主图/视频）** | ✅ `upload_file` / `DOM.setFileInputFiles`（暂存至每店下载目录） | ❌ 隐藏 `input[type=file]` 报无几何区域；缺扩展「允许访问文件网址」权限报拒绝 | **走 CDP** |
 | **全店列表抓取 / SERP / 只读快照** | ✅ `js(...)` 稳定抓取 | ✅ `bsk evaluate` / `snapshot` 稳定 | 均可 |
 
@@ -113,7 +113,9 @@ POST = 提交后 URL 含 success.htm 且 primaryId == 目标 item_id → 重载�
 
 ## 9. 商品视频绑定（选择视频弹窗）已验证定案
 
-**完整流程**：编辑页点击空视频槽（`emptyVideo` 态）→ 弹出「选择视频」（`sucai.wangpu.taobao.com` 跨域 iframe）→ 上传或选择已有视频 → 点「确认上传(n)」→ 封面落入视频槽 → **同一脚本内立刻点击「提交宝贝信息」**（视频绑定只存于表单内存态，重载页面会直接丢失）。
+**完整流程**：编辑页点击空视频槽（`emptyVideo` 态）→ 弹出「选择视频」（`market.m.taobao.com/app/crs-qn/sucai-selector-ng/` 跨域 iframe）→ 上传或选择已有视频 → 点「确认上传(n)」→ 封面落入视频槽 → **同一脚本内立刻点击「提交宝贝信息」**（视频绑定只存于表单内存态，重载页面会直接丢失）。
+
+> 历史注记：本节与下文原先写作 `sucai.wangpu.taobao.com`，2026-11-24 实测核验该域名已过期，实际素材库 iframe 为 `market.m.taobao.com/app/crs-qn/sucai-selector-ng/`；旧域名仅作历史参考，勿用于当前操作。
 
 **能力与画质定案**：
 
@@ -129,7 +131,7 @@ POST = 提交后 URL 含 success.htm 且 primaryId == 目标 item_id → 重载�
 
 1. **下载定性**：读取编辑页 1:1 主图区首图 `img.src`，去掉缩略图后缀（如 `_320x320q80_.webp`）下载高清原图，目检确认是否为纯文字图或文案覆盖主体。
 2. **裁剪干净主体图**：用 Pillow 从自家原图居中裁出完整商品主体，白底填充为 `800×800`（`quality=92`），人工或视觉复核无遮挡/无水印。
-3. **CDP 上传替换**：将干净图放入 `~/.vibe-seller/downloads/<slug>/`，编辑页 1:1 主图区点「上传图片」→ 在 `sucai.wangpu.taobao.com` 弹窗通过 CDP `DOM.setFileInputFiles` 上传并选中确定 → 提交确认 `success.htm`。
+3. **CDP 上传替换**：将干净图放入 `~/.vibe-seller/downloads/<slug>/`，编辑页 1:1 主图区点「上传图片」→ 在 `market.m.taobao.com/app/crs-qn/sucai-selector-ng/` 弹窗通过 CDP `DOM.setFileInputFiles` 上传并选中确定 → 提交确认 `success.htm`。
 
 **上传通道边界与双源核查**：
 
