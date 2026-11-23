@@ -7,10 +7,10 @@ and only ever used as a unit by ``app/routers/vision.py``:
    (mirrors ``profiles.json``: a secret, so NOT the DB), read back masked.
    Env vars ``KIE_API_KEY`` / ``MAGPIE_API_KEY`` / ``MAGPIE_BASE_URL`` win.
 2. **Providers** — kie.ai (createTask + poll) and magpie (OpenAI-compatible
-   ``POST {base}/v1/images/generations``). A requested aspect ratio is a
-   request-body parameter, then checked against decoded pixels. A
-   ``VISION_FAKE`` env switch short-circuits the network so e2e/CI can
-   exercise the confirm→save→display path for free and deterministically.
+   ``POST {base}/v1/images/generations``). Magpie sends ``size`` (WxH,
+   live-verified) and ``aspect_ratio`` (unverified); decoded pixels are
+   the final check. A ``VISION_FAKE`` env switch short-circuits the
+   network so e2e/CI can exercise the confirm→save→display path.
 3. **Confirm registry** — an in-process ``request_id -> asyncio.Future``
    map. The generate endpoint (called by the MCP tool) parks on the
    future after emitting an ``image_request`` SSE event; the confirm
@@ -515,6 +515,23 @@ def _parse_ratio(ratio: str) -> tuple[int, int]:
     return w, h
 
 
+# Magpie live call (2026-11-24): size=1024x1365 for 3:4 returned 1086x1448.
+# Short side is computed, not a per-ratio constant.
+_MAGPIE_SIZE_SHORT = 1024
+
+
+def magpie_size(ratio: str, *, short: int = _MAGPIE_SIZE_SHORT) -> str:
+    """``{width}x{height}`` for magpie's live-verified ``size`` field."""
+    rw, rh = _parse_ratio(ratio)
+    if rw <= rh:
+        width = short
+        height = max(1, round(short * rh / rw))
+    else:
+        height = short
+        width = max(1, round(short * rw / rh))
+    return f'{width}x{height}'
+
+
 def _fmt_ratio(width: int, height: int) -> str:
     g = math.gcd(width, height) or 1
     return f'{width // g}:{height // g}'
@@ -580,9 +597,10 @@ async def generate_image(
     """Generate one image and return the bytes.
 
     ``provider`` is ``kie`` (default) or ``magpie``. kie.ai behaviour is
-    unchanged when no ratio is asked. A requested ratio is a request-body
-    parameter, then checked against decoded pixels — a 1:1 image is never
-    accepted as 3:4. Honours ``VISION_FAKE``.
+    unchanged when no ratio is asked. Magpie sends both ``size`` (WxH,
+    live-verified) and ``aspect_ratio`` (unverified); decoded pixels are
+    the final check — a 1:1 image is never accepted as 3:4. Honours
+    ``VISION_FAKE``.
     """
     ratio = (aspect_ratio or '').strip() or None
     backend = resolve_provider(provider, model)
@@ -622,6 +640,7 @@ async def _generate_magpie(
         raise VisionConfigError('magpie base URL not configured')
     body: dict = {'model': model, 'prompt': prompt}
     if aspect_ratio:
+        body['size'] = magpie_size(aspect_ratio)
         body['aspect_ratio'] = aspect_ratio
     logger.info('magpie generate model=%s key=%s', model, mask_key(api_key))
     async with httpx.AsyncClient(timeout=120) as client:

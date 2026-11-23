@@ -280,8 +280,28 @@ async def test_magpie_request_body_has_ratio_and_hits_generations(
     assert body['model'] == 'gptfree-pool/gpt-image-2.6'
     assert body['prompt'] == 'main shot'
     assert body['aspect_ratio'] == '3:4'
+    assert 'size' in body
+    w_s, h_s = body['size'].split('x')
+    width, height = int(w_s), int(h_s)
+    assert abs(width / height - 0.75) < 0.02
+    assert body['size'] == vision.magpie_size('3:4')
     auth = (_RecordingClient.last_headers or {}).get('Authorization', '')
     assert auth == f'Bearer {_PLACEHOLDER_KEY}'
+
+
+def test_magpie_size_is_computed_from_ratio_not_a_single_hardcoded_pair():
+    """3:4 must not be the only baked-in WxH; 16:9 must differ and still match."""
+    portrait = vision.magpie_size('3:4')
+    landscape = vision.magpie_size('16:9')
+    square = vision.magpie_size('1:1')
+    assert portrait != landscape
+    assert portrait != square
+    pw, ph = (int(p) for p in portrait.split('x'))
+    lw, lh = (int(p) for p in landscape.split('x'))
+    sw, sh = (int(p) for p in square.split('x'))
+    assert abs(pw / ph - 0.75) < 0.02
+    assert abs(lw / lh - 16 / 9) < 0.02
+    assert sw == sh
 
 
 # ── (c) missing key: 400-style, no network ────────────────────────
@@ -352,6 +372,9 @@ async def test_one_by_one_image_is_rejected_for_3x4_request(
     assert 'auto/MiniMax-Image' in msg
     assert '3:4' in msg
     assert '512' in msg
+    sent = _RecordingClient.last_json
+    assert sent['size'] == vision.magpie_size('3:4')
+    assert sent['aspect_ratio'] == '3:4'
 
 
 # ── (e) genuine 3:4 passes the pixel check ────────────────────────
