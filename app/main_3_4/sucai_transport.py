@@ -32,7 +32,7 @@ all slots together. Accordingly:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -83,6 +83,8 @@ class SucaiSlotWriteDetail:
     staged: bool = False
     published: bool = False
     readback_verified: bool = False
+    matched_by: str = ''
+    match_evidence: str = ''
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,7 @@ class SucaiWritebackTransport:
         upload_timeout_ms: int = DEFAULT_UPLOAD_TIMEOUT_MS,
         dialog_timeout_ms: int = DEFAULT_DIALOG_TIMEOUT_MS,
         aspect_tolerance: float = DEFAULT_ASPECT_TOLERANCE,
+        allow_order_fallback: bool = False,
     ) -> None:
         if driver is None:
             raise ValueError('A SucaiPageDriver instance is required')
@@ -185,6 +188,7 @@ class SucaiWritebackTransport:
         self._upload_timeout_ms = upload_timeout_ms
         self._dialog_timeout_ms = dialog_timeout_ms
         self._aspect_tolerance = aspect_tolerance
+        self._allow_order_fallback = allow_order_fallback
 
     @property
     def spec(self) -> AllSucaiRouteSpec:
@@ -503,6 +507,7 @@ class SucaiWritebackTransport:
             upload_timeout_ms=self._upload_timeout_ms,
             dialog_timeout_ms=self._dialog_timeout_ms,
             download_path=first_path,
+            allow_order_fallback=self._allow_order_fallback,
         )
         if stage_gate is not None or staged is None:
             assert stage_gate is not None
@@ -520,9 +525,16 @@ class SucaiWritebackTransport:
                 staged=True,
                 published=False,
                 readback_verified=False,
+                matched_by=match_ev.matched_by,
+                match_evidence=(
+                    f'matched_by={match_ev.matched_by} '
+                    f'dom_index={match_ev.matched_dom_index} '
+                    f'expected={match_ev.compared_expected!r} '
+                    f'candidate={match_ev.compared_candidate!r}'
+                ),
             )
-            for idx, (path, img) in enumerate(
-                zip(paths, staged.uploaded_images, strict=True)
+            for idx, (path, img, match_ev) in enumerate(
+                zip(paths, staged.uploaded_images, staged.matches, strict=True)
             )
         )
 
@@ -568,15 +580,7 @@ class SucaiWritebackTransport:
             )
             assert rb_gate is not None
             published_unverified_slots = tuple(
-                SucaiSlotWriteDetail(
-                    slot_index=slot.slot_index,
-                    local_path=slot.local_path,
-                    uploaded_url=slot.uploaded_url,
-                    uploaded_image_id=slot.uploaded_image_id,
-                    staged=True,
-                    published=True,
-                    readback_verified=False,
-                )
+                replace(slot, published=True, readback_verified=False)
                 for slot in staged_slots
             )
             return SucaiWriteOutcome(
@@ -592,15 +596,7 @@ class SucaiWritebackTransport:
             )
 
         verified_slots = tuple(
-            SucaiSlotWriteDetail(
-                slot_index=slot.slot_index,
-                local_path=slot.local_path,
-                uploaded_url=slot.uploaded_url,
-                uploaded_image_id=slot.uploaded_image_id,
-                staged=True,
-                published=True,
-                readback_verified=True,
-            )
+            replace(slot, published=True, readback_verified=True)
             for slot in staged_slots
         )
         first_slot = verified_slots[0]

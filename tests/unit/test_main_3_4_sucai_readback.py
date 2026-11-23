@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ from app.main_3_4.sucai_readback import (
     stable_cdn_path,
     verify_sucai_readback,
 )
+from app.main_3_4.sucai_steps import PROBE_UPLOADED_CARDS_JS
 from app.main_3_4.writeback import (
     MeasuredSlotImage,
     QianniuItemSnapshot,
@@ -373,3 +375,20 @@ async def test_reload_and_verify_readback_login_wall_and_bad_shape() -> None:
     )
     assert shape_res.matched is False
     assert shape_res.reason is ReadbackMismatchReason.PAGE_SHAPE_UNEXPECTED
+
+
+def test_sucai_modules_have_no_playwright_windows_hardcode_and_probe_cards() -> (
+    None
+):
+    root = Path(__file__).resolve().parents[2] / 'app' / 'main_3_4'
+    for name in ('sucai_steps.py', 'sucai_readback.py', 'sucai_transport.py'):
+        src = (root / name).read_text(encoding='utf-8')
+        assert 'import playwright' not in src
+        assert 'from playwright' not in src
+        assert '.exe' not in src
+        assert 'C:\\' not in src
+
+    assert 'leaf_texts' in PROBE_UPLOADED_CARDS_JS
+    assert 'card_text' in PROBE_UPLOADED_CARDS_JS
+    assert 'img_alt' in PROBE_UPLOADED_CARDS_JS
+    assert 'img_title' in PROBE_UPLOADED_CARDS_JS
