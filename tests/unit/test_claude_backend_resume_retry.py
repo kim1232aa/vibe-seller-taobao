@@ -117,7 +117,15 @@ class _FakeSession:
 
 
 def _patch_backend(monkeypatch, _db):
-    monkeypatch.setattr(mgr_mod, 'AgentSession', _FakeSession)
+    monkeypatch.setattr(
+        mgr_mod,
+        '_SESSION_TYPES',
+        {
+            'claude': _FakeSession,
+            'kimi': _FakeSession,
+            'direct': _FakeSession,
+        },
+    )
     monkeypatch.setattr(mgr_mod, 'async_session', _db)
     monkeypatch.setattr(
         mgr_mod,

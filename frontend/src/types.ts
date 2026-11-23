@@ -211,12 +211,17 @@ export interface YuehulianStore {
   platform: string;
   remote_env: string;
 }
+export type ProfileBackend = 'auto' | 'claude' | 'kimi' | 'direct'
+export type ProfileApiFormat = 'auto' | 'anthropic' | 'openai'
+
 export interface Profile {
   id: string
   name: string
   description: string
   env: Record<string, string>
   load_global_mcp?: boolean
+  backend?: ProfileBackend
+  api_format?: ProfileApiFormat
 }
 export interface AuthUser {
   id: string; username: string; email: string | null; role: string; is_active: boolean;

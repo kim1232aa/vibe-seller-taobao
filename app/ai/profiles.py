@@ -11,6 +11,9 @@ from app.config import AI_BOT_ROLE, DEFAULT_USER_ID
 from app.models.user import User
 from app.workspace.manager import VIBE_SELLER_DIR
 
+VALID_BACKENDS = frozenset({'auto', 'claude', 'kimi', 'direct'})
+VALID_API_FORMATS = frozenset({'auto', 'anthropic', 'openai'})
+
 PROFILES_PATH = VIBE_SELLER_DIR / 'profiles.json'
 
 DEFAULT_PROFILE_ID = 'default'
@@ -224,8 +227,16 @@ class ProfileManager:
         env: dict,
         description: str = '',
         load_global_mcp: bool = False,
+        backend: str | None = None,
+        api_format: str | None = None,
     ) -> dict:
         """Create a new profile and return it with its id."""
+        if backend is not None and backend not in VALID_BACKENDS:
+            raise ValueError(f'backend must be one of {sorted(VALID_BACKENDS)}')
+        if api_format is not None and api_format not in VALID_API_FORMATS:
+            raise ValueError(
+                f'api_format must be one of {sorted(VALID_API_FORMATS)}'
+            )
         profiles = ProfileManager.load()
         profile_data = {
             'name': name,
@@ -233,6 +244,10 @@ class ProfileManager:
             'env': env,
             'load_global_mcp': load_global_mcp,
         }
+        if backend is not None:
+            profile_data['backend'] = backend
+        if api_format is not None:
+            profile_data['api_format'] = api_format
         profiles['profiles'][profile_id] = profile_data
         ProfileManager.save(profiles)
         return {'id': profile_id, **profile_data}
@@ -243,6 +258,15 @@ class ProfileManager:
         profiles = ProfileManager.load()
         if profile_id not in profiles['profiles']:
             raise ValueError(f'Profile {profile_id} not found')
+        if 'backend' in updates and updates['backend'] not in VALID_BACKENDS:
+            raise ValueError(f'backend must be one of {sorted(VALID_BACKENDS)}')
+        if (
+            'api_format' in updates
+            and updates['api_format'] not in VALID_API_FORMATS
+        ):
+            raise ValueError(
+                f'api_format must be one of {sorted(VALID_API_FORMATS)}'
+            )
         profiles['profiles'][profile_id].update(updates)
         ProfileManager.save(profiles)
         return {
@@ -285,6 +309,24 @@ class ProfileManager:
         if not profile:
             return False
         return profile.get('load_global_mcp', False)
+
+    @staticmethod
+    def get_backend(profile_id: str) -> str:
+        """The execution engine for a profile ('auto' when unset)."""
+        profile = ProfileManager.get_profile(profile_id)
+        if not profile:
+            return 'auto'
+        value = profile.get('backend') or 'auto'
+        return value if value in VALID_BACKENDS else 'auto'
+
+    @staticmethod
+    def get_api_format(profile_id: str) -> str:
+        """The wire protocol for a profile ('auto' when unset)."""
+        profile = ProfileManager.get_profile(profile_id)
+        if not profile:
+            return 'auto'
+        value = profile.get('api_format') or 'auto'
+        return value if value in VALID_API_FORMATS else 'auto'
 
     @staticmethod
     def get_provider_presets() -> dict:

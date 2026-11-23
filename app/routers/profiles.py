@@ -45,6 +45,8 @@ async def create_profile(
             env=data.get('env', {}),
             description=data.get('description', ''),
             load_global_mcp=data.get('load_global_mcp', False),
+            backend=data.get('backend'),
+            api_format=data.get('api_format'),
         )
         telemetry.send(
             TelemetryEvent.AI_PROFILE_CREATED,
@@ -164,7 +166,11 @@ async def validate_profile(
     key validates the stored key, not the mask. Creation probes send
     no ``profile_id`` and must carry the real key.
     """
-    result = await validate_profile_env(data.get('env') or {})
+    result = await validate_profile_env(
+        data.get('env') or {},
+        backend=data.get('backend') or 'auto',
+        api_format=data.get('api_format') or 'anthropic',
+    )
     return result.to_dict()
 
 
@@ -173,6 +179,12 @@ async def get_readiness(_user: User = Depends(get_current_user)):
     """``{ready}``: false means the UI shows the set-up-AI prompt
     (``app/ai/ai_readiness.py``)."""
     return {'ready': await ai_readiness.ai_ready()}
+
+
+@router.get('/engines')
+async def get_engines(_user: User = Depends(get_current_user)):
+    """Local runtimes the Settings → AI page can show."""
+    return await ai_readiness.engine_availability()
 
 
 @router.get('/presets')

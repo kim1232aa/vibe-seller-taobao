@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import { AccountPanel } from '../components/settings/AccountPanel'
@@ -46,6 +46,28 @@ interface SettingsViewProps {
   loadUsers: () => void
 }
 
+interface EnginesStatus {
+  claude_cli: boolean
+  kimi_cli: boolean
+  direct_api: boolean
+}
+
+const DEFAULT_ENGINES: EnginesStatus = {
+  claude_cli: false,
+  kimi_cli: false,
+  direct_api: true,
+}
+
+function asEngineAvailable(val: unknown, fallback: boolean): boolean {
+  if (typeof val === 'boolean') return val
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    if (typeof rec.available === 'boolean') return rec.available
+    if (typeof rec.installed === 'boolean') return rec.installed
+  }
+  return fallback
+}
+
 export function SettingsView({
   currentUser,
   settingsTab,
@@ -72,6 +94,36 @@ export function SettingsView({
   loadUsers,
 }: SettingsViewProps) {
   const { t } = useTranslation()
+  const [engines, setEngines] = useState<EnginesStatus>(DEFAULT_ENGINES)
+
+  useEffect(() => {
+    if (settingsTab !== 'aiAgent') return
+    let cancelled = false
+    fetch('/api/profiles/engines', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((raw) => {
+        if (cancelled || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          return
+        }
+        const rec = raw as Record<string, unknown>
+        const src =
+          rec.engines &&
+          typeof rec.engines === 'object' &&
+          !Array.isArray(rec.engines)
+            ? (rec.engines as Record<string, unknown>)
+            : rec
+        setEngines({
+          claude_cli: asEngineAvailable(src.claude_cli, false),
+          kimi_cli: asEngineAvailable(src.kimi_cli, false),
+          direct_api: asEngineAvailable(src.direct_api, true),
+        })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [settingsTab])
+
   return (
     <div className="flex-1 flex flex-col bg-gray-50 p-4 sm:p-6 overflow-y-auto">
       <h2 className="text-lg font-bold mb-4">{t('settings.title')}</h2>
@@ -134,6 +186,41 @@ export function SettingsView({
             </div>
             <p className="text-xs text-gray-500 mb-3">{t('profiles.description')}</p>
 
+            {/* Detected local runtimes */}
+            <div
+              data-testid="ai-engines-status"
+              className="flex flex-wrap items-center gap-2 mb-3 px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-xs"
+            >
+              <span className="font-medium text-gray-600">{t('profiles.runtimesLabel')}:</span>
+              <span
+                data-testid="engine-status-claude"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${
+                  engines.claude_cli ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-200/70 text-gray-500'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${engines.claude_cli ? 'bg-emerald-500' : 'bg-gray-400'}`} />
+                {t('profiles.runtimeClaudeCli')} · {engines.claude_cli ? t('profiles.runtimeInstalled') : t('profiles.runtimeNotFound')}
+              </span>
+              <span
+                data-testid="engine-status-kimi"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${
+                  engines.kimi_cli ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-200/70 text-gray-500'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${engines.kimi_cli ? 'bg-emerald-500' : 'bg-gray-400'}`} />
+                {t('profiles.runtimeKimiCli')} · {engines.kimi_cli ? t('profiles.runtimeInstalled') : t('profiles.runtimeNotFound')}
+              </span>
+              <span
+                data-testid="engine-status-direct"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${
+                  engines.direct_api ? 'bg-indigo-50 text-indigo-700' : 'bg-gray-200/70 text-gray-500'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${engines.direct_api ? 'bg-indigo-500' : 'bg-gray-400'}`} />
+                {t('profiles.runtimeDirectApi')} · {engines.direct_api ? t('profiles.runtimeReadyNoCli') : t('profiles.runtimeNotFound')}
+              </span>
+            </div>
+
             {/* Default Profile */}
             <div className={`border rounded-lg p-3 mb-2 ${currentUser?.default_profile_id === 'default' ? 'border-indigo-300 bg-indigo-50/30' : 'border-gray-200'}`}>
               <div className="flex items-center justify-between">
@@ -166,7 +253,28 @@ export function SettingsView({
               <div key={profile.id} className={`border rounded-lg p-3 mb-2 ${currentUser?.default_profile_id === profile.id ? 'border-indigo-300 bg-indigo-50/30' : 'border-gray-200'}`}>
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="font-medium text-sm">{profile.name}{currentUser?.default_profile_id === profile.id && <span className="ml-1.5 text-xs text-indigo-600">★ {t('profiles.isDefault')}</span>}</p>
+                    <p className="font-medium text-sm flex flex-wrap items-center gap-1.5">
+                      <span>{profile.name}</span>
+                      {profile.backend === 'kimi' && (
+                        <span
+                          data-testid={`profile-backend-badge-${profile.id}`}
+                          className="px-1.5 py-0.5 text-[11px] font-medium rounded bg-sky-50 text-sky-700 border border-sky-200"
+                        >
+                          {t('profiles.backendBadgeKimi')}
+                        </span>
+                      )}
+                      {profile.backend === 'direct' && (
+                        <span
+                          data-testid={`profile-backend-badge-${profile.id}`}
+                          className="px-1.5 py-0.5 text-[11px] font-medium rounded bg-violet-50 text-violet-700 border border-violet-200"
+                        >
+                          {t('profiles.backendBadgeDirect')}
+                        </span>
+                      )}
+                      {currentUser?.default_profile_id === profile.id && (
+                        <span className="text-xs text-indigo-600">★ {t('profiles.isDefault')}</span>
+                      )}
+                    </p>
                     <p className="text-xs text-gray-500">{profile.description || t('profiles.noDescription')}</p>
                     {profile.env && Object.keys(profile.env).length > 0 && (
                       <p className="text-xs text-gray-400 mt-1">

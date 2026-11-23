@@ -69,7 +69,11 @@ async def test_a_stop_during_the_launch_cancels_it(monkeypatch, tmp_path):
         assert await manager.stop(task_id) is True
         return d
 
-    monkeypatch.setattr(mgr_mod, 'AgentSession', _Session)
+    monkeypatch.setattr(
+        mgr_mod,
+        '_SESSION_TYPES',
+        {'claude': _Session, 'kimi': _Session, 'direct': _Session},
+    )
     monkeypatch.setattr(mgr_mod.skills_sync, 'wait_deps_ready', _no_wait)
     monkeypatch.setattr(mgr_mod, '_ads_skill_exclusions', _no_exclusions)
     monkeypatch.setattr(

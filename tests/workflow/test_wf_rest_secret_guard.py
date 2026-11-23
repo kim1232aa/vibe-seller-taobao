@@ -403,7 +403,7 @@ class TestMaskedEchoKeepsTheStoredSecret:
             def to_dict(self):
                 return {'ok': True}
 
-        async def fake_probe(env):
+        async def fake_probe(env, **kwargs):
             seen.update(env)
             return _ProbeResult()
 

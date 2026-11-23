@@ -62,7 +62,15 @@ def manager(monkeypatch):
     async def _no_exclusions(*_a):
         return set()
 
-    monkeypatch.setattr(mgr_mod, 'AgentSession', _HeldSession)
+    monkeypatch.setattr(
+        mgr_mod,
+        '_SESSION_TYPES',
+        {
+            'claude': _HeldSession,
+            'kimi': _HeldSession,
+            'direct': _HeldSession,
+        },
+    )
     monkeypatch.setattr(mgr_mod.skills_sync, 'wait_deps_ready', _none)
     monkeypatch.setattr(mgr_mod, '_ads_skill_exclusions', _no_exclusions)
     monkeypatch.setattr(

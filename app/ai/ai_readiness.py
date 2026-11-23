@@ -18,11 +18,17 @@ import asyncio
 from datetime import datetime
 import json
 import logging
+import os
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.date import DateTrigger
 
-from app.ai.claude_backend_utils import resolve_claude_binary
+from app.ai.claude_backend_utils import (
+    claude_binary_available,
+    resolve_claude_binary,
+)
+from app.ai.kimi_backend import kimi_binary_available
 from app.ai.profiles import DEFAULT_PROFILE_ID, ProfileManager
 from app.env_options import Options
 from app.utils.timezone import get_server_timezone
@@ -33,6 +39,7 @@ logger = logging.getLogger(__name__)
 PROBE_TIMEOUT_S = 10.0
 
 _claude_logged_in = False
+_kimi_logged_in = False
 
 
 async def _cli_logged_in() -> bool:
@@ -77,11 +84,38 @@ async def _cli_logged_in() -> bool:
     return isinstance(data, dict) and data.get('loggedIn') is True
 
 
+def _kimi_cli_ready() -> bool:
+    """True when a Kimi CLI is installed and its config home exists."""
+    if not kimi_binary_available():
+        return False
+    home = os.environ.get('KIMI_CODE_HOME')
+    path = Path(home) if home else Path.home() / '.kimi-code'
+    return path.is_dir()
+
+
 async def run_startup_check() -> None:
-    """The one Claude Code check (a scheduler job, run once at start)."""
-    global _claude_logged_in
+    """The one Claude Code / Kimi Code check (a scheduler job, run once)."""
+    global _claude_logged_in, _kimi_logged_in
     _claude_logged_in = await _cli_logged_in()
-    logger.info('AI setup check: Claude Code logged in = %s', _claude_logged_in)
+    _kimi_logged_in = await asyncio.to_thread(_kimi_cli_ready)
+    logger.info(
+        'AI setup check: Claude Code logged in = %s, Kimi CLI ready = %s',
+        _claude_logged_in,
+        _kimi_logged_in,
+    )
+
+
+async def engine_availability() -> dict:
+    """Local runtimes the Settings → AI page can show."""
+    claude, kimi = await asyncio.gather(
+        asyncio.to_thread(claude_binary_available),
+        asyncio.to_thread(kimi_binary_available),
+    )
+    return {
+        'claude_cli': claude,
+        'kimi_cli': kimi,
+        'direct_api': True,
+    }
 
 
 def register_ai_setup_check(scheduler) -> None:
@@ -111,10 +145,11 @@ async def ai_ready() -> bool:
         return True  # test mode: tasks run a mock CLI
     if await asyncio.to_thread(_other_ai_configured):
         return True
-    return _claude_logged_in
+    return _claude_logged_in or _kimi_logged_in
 
 
 def reset() -> None:
     """Tests only."""
-    global _claude_logged_in
+    global _claude_logged_in, _kimi_logged_in
     _claude_logged_in = False
+    _kimi_logged_in = False

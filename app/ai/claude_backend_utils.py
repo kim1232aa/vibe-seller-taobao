@@ -99,6 +99,14 @@ def resolve_claude_binary() -> str:
     return 'claude'
 
 
+def claude_binary_available() -> bool:
+    """Whether a concrete Claude Code executable is available on this host."""
+    for cand in _claude_candidates():
+        if _is_spawnable(cand):
+            return True
+    return shutil.which('claude') is not None
+
+
 SYSTEM_PROMPT_FILENAME = '.system-prompt.md'
 
 

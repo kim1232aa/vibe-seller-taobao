@@ -8,8 +8,11 @@ import shutil
 from app import ads_routing, task_owners
 from app.ai.base import AIAgentBackend
 from app.ai.claude_backend import AgentSession
+from app.ai.claude_backend_utils import claude_binary_available
 from app.ai.concurrency import ResizableLimiter
-from app.ai.profiles import DEFAULT_PROFILE_ID
+from app.ai.direct_backend import DirectApiSession
+from app.ai.kimi_backend import KimiSession, kimi_binary_available
+from app.ai.profiles import DEFAULT_PROFILE_ID, ProfileManager
 from app.ai.stop_gates import ad_scope, recorded_skills
 from app.database import async_session
 from app.env_options import Options
@@ -20,6 +23,67 @@ from app.workspace.manager import workspace_manager
 from app.workspace.skills_sync import skills_sync
 
 logger = logging.getLogger(__name__)
+
+
+def _has_direct_credentials(profile_id: str) -> bool:
+    """True when the profile has a reachable HTTP endpoint + key."""
+    profile = ProfileManager.get_profile(profile_id) or {}
+    env = profile.get('env') or {}
+    base = (
+        env.get('ANTHROPIC_BASE_URL') or env.get('OPENAI_BASE_URL') or ''
+    ).strip()
+    key = (
+        env.get('ANTHROPIC_AUTH_TOKEN')
+        or env.get('ANTHROPIC_API_KEY')
+        or env.get('OPENAI_API_KEY')
+        or ''
+    ).strip()
+    return bool(base and key)
+
+
+def resolve_backend(profile_id: str) -> str:
+    """Pick the session class for *profile_id*.
+
+    MOCK_CLI always forces the Claude AgentSession (tests). Explicit
+    ``backend`` on the profile wins. ``auto`` falls through: a configured
+    HTTP endpoint with no Claude CLI uses DirectApiSession; a Kimi CLI
+    with no Claude CLI uses KimiSession; otherwise Claude.
+    """
+    if Options.MOCK_CLI.get():
+        return 'claude'
+    backend = ProfileManager.get_backend(profile_id)
+    if backend in ('claude', 'kimi', 'direct'):
+        return backend
+    if not claude_binary_available():
+        if _has_direct_credentials(profile_id):
+            return 'direct'
+        if kimi_binary_available():
+            return 'kimi'
+    return 'claude'
+
+
+_SESSION_TYPES = {
+    'claude': AgentSession,
+    'kimi': KimiSession,
+    'direct': DirectApiSession,
+}
+
+
+def _session_class(profile_id: str):
+    return _SESSION_TYPES[resolve_backend(profile_id)]
+
+
+def _session_alive(session) -> bool:
+    """True while a session's worker (subprocess or asyncio task) is live."""
+    proc = getattr(session, '_proc', None)
+    if proc is not None and proc.returncode is None:
+        return True
+    task = getattr(session, '_task', None)
+    return bool(
+        task is not None
+        and not task.done()
+        and not getattr(session, '_stopping', False)
+    )
 
 
 class ClaudeCodeBackend(AIAgentBackend):
@@ -169,7 +233,7 @@ class ClaudeCodeBackend(AIAgentBackend):
                 self._slots.release()
                 return False
 
-            session = AgentSession(
+            session = _session_class(profile_id)(
                 task_id,
                 prompt,
                 store_slug=store_slug,
@@ -193,7 +257,14 @@ class ClaudeCodeBackend(AIAgentBackend):
             if prior_session is not None:
                 session._catalog_read = prior_session._catalog_read
                 session._loaded_skills = set(prior_session._loaded_skills)
-            if resume:
+            # Kimi print-mode cannot resume a plan-phase session into
+            # execute: ``-S`` would rebind the read-only planning
+            # ``--agent-file``. Start a fresh process and inject the
+            # approved plan via message_history / prompt instead.
+            kimi_plan_handoff = (
+                isinstance(session, KimiSession) and mode != 'plan_then_execute'
+            )
+            if resume and not kimi_plan_handoff:
                 async with async_session() as db:
                     task = await db.get(Task, task_id)
                     if task and task.session_id:
@@ -273,7 +344,7 @@ class ClaudeCodeBackend(AIAgentBackend):
 
         await self._slots.acquire()
         try:
-            new_session = AgentSession(
+            new_session = type(prior)(
                 task_id,
                 prior.prompt,
                 store_slug=prior.store_slug,
@@ -415,11 +486,7 @@ class ClaudeCodeBackend(AIAgentBackend):
         return [
             (tid, s)
             for tid, s in list(self._sessions.items())
-            if s
-            and (
-                s.running
-                or (s._proc is not None and s._proc.returncode is None)
-            )
+            if s and (s.running or _session_alive(s))
         ]
 
     def live_agent_count(self) -> int:
@@ -497,20 +564,25 @@ class ClaudeCodeBackend(AIAgentBackend):
         return await session.send_user_message(message)
 
     async def approve_plan(self, task_id: str) -> bool:
-        """Approve the pending plan in a running session."""
+        """Approve the pending plan in a running session.
+
+        Returns False when the session cannot accept the approval in
+        place (Kimi print-mode has no live channel) so the orchestrator
+        can start a fresh execute session.
+        """
         session = self._sessions.get(task_id)
         if not session or not session.running:
             return False
-        await session.approve_plan()
-        return True
+        result = await session.approve_plan()
+        return True if result is None else bool(result)
 
     async def reject_plan(self, task_id: str, feedback: str = '') -> bool:
         """Reject the pending plan in a running session."""
         session = self._sessions.get(task_id)
         if not session or not session.running:
             return False
-        await session.reject_plan(feedback)
-        return True
+        result = await session.reject_plan(feedback)
+        return True if result is None else bool(result)
 
     def loaded_skills_and_workspace(self, task_id: str):
         """Return (loaded_skills, task_dir) for a task.
@@ -545,17 +617,14 @@ class ClaudeCodeBackend(AIAgentBackend):
         return task_id in self._launching
 
     def is_process_alive(self, task_id: str) -> bool:
-        """True while the task's agent subprocess has not exited.
+        """True while the task's agent worker has not exited.
 
-        The stall reaper's authority question — "can anything still
-        progress?" — is answered by the process table, not by a DB
-        timestamp: a live process may legitimately be silent for
-        minutes while a slow model composes (see
-        ``app/scheduler/stall_reaper.py``).
+        Covers both a live CLI subprocess and a DirectApiSession whose
+        asyncio task is still running (no ``_proc``). The stall reaper
+        uses this to decide who owns "the request is dead".
         """
         session = self._sessions.get(task_id)
-        proc = getattr(session, '_proc', None) if session else None
-        return proc is not None and proc.returncode is None
+        return bool(session and _session_alive(session))
 
 
 # Singleton

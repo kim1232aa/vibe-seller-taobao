@@ -1,34 +1,27 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
+import type { Profile, ProfileApiFormat, ProfileBackend } from '../types'
 import { ApiKeyEyeButton } from './ApiKeyEyeButton'
 import { ProfileModalLinks } from './ProfileModalLinks'
-import { ProfileModalPresets } from './ProfileModalPresets'
-import { effectiveWindowLabel } from './contextWindow'
+import {
+  ProfileEngineFields,
+  ProfileModalPresets,
+  ProfileModelChips,
+  type ModelChipOption,
+} from './ProfileModalPresets'
 import { localizePresets } from './presetI18n'
 import { SecretReveal } from './SecretReveal'
 
-interface Profile {
-  id: string
-  name: string
-  description: string
-  env: Record<string, string>
-  load_global_mcp?: boolean
-}
-
-interface ModelOption {
-  id: string
-  label: string
-  context?: string
-  vision?: boolean
-  i18n?: Record<string, { label?: string }>
-}
+type ModelOption = ModelChipOption
 
 interface ProviderPreset {
   name: string
   description: string
   env: Record<string, string>
   load_global_mcp?: boolean
+  backend?: ProfileBackend
+  api_format?: ProfileApiFormat
   models?: ModelOption[]
   // Presets sharing a `group` (e.g. "Alibaba Cloud", "GLM") collapse
   // into one top-level button that reveals its `variant` sub-buttons.
@@ -147,6 +140,12 @@ function ProfileForm({
   )
   const [loadGlobalMcp, setLoadGlobalMcp] = useState(
     editingProfile?.load_global_mcp ?? false
+  )
+  const [backend, setBackend] = useState<ProfileBackend>(
+    editingProfile?.backend ?? 'auto'
+  )
+  const [apiFormat, setApiFormat] = useState<ProfileApiFormat>(
+    editingProfile?.api_format ?? 'auto'
   )
   const [rawPresets, setPresets] = useState<Record<string, ProviderPreset>>(
     {},
@@ -269,6 +268,8 @@ function ProfileForm({
 
     setSelectedPreset(presetId)
     setSelectedGroup(preset.group ?? '')
+    setBackend(preset.backend ?? 'auto')
+    setApiFormat(preset.api_format ?? 'auto')
     setLoadGlobalMcp(preset.load_global_mcp ?? false)
     setError('')
     setShowAdvanced(false)
@@ -286,19 +287,32 @@ function ProfileForm({
     setName(label ? `${preset.name} - ${label}` : preset.name)
   }
 
-  // Top-level provider entries + the variant rows live in
-  // ProfileModalPresets (extracted to keep this file under the
-  // 800-line limit).
+  const selectKimiCli = () => {
+    setSelectedPreset('kimi_cli')
+    setSelectedGroup('')
+    setBackend('kimi')
+    setApiFormat('auto')
+    setName('Kimi Code CLI')
+    setNameEdited(false)
+    setLoadGlobalMcp(false)
+    setError('')
+    setEnvVars([
+      { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
+      { key: BASE_URL_KEY, value: '' },
+      { key: MODEL_KEY, value: '' },
+    ])
+    setShowAdvanced(false)
+  }
 
   const selectCustom = () => {
     setSelectedPreset('custom')
     setSelectedGroup('')
+    setBackend('auto')
+    setApiFormat('auto')
     setName('')
     setNameEdited(false)
     setLoadGlobalMcp(false)
     setError('')
-    // Seed the common env keys (empty) so Advanced isn't blank — the
-    // user just fills values; blanks are dropped on save. Reveal it.
     setEnvVars([
       { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
       { key: BASE_URL_KEY, value: '' },
@@ -339,7 +353,9 @@ function ProfileForm({
     return env
   }
 
-  const apiKeyMissing = !getEnvValue(apiKeyName).trim()
+  const baseUrl = getEnvValue(BASE_URL_KEY).trim()
+  const apiKeyOptional = backend === 'kimi' && !baseUrl
+  const apiKeyMissing = !apiKeyOptional && !getEnvValue(apiKeyName).trim()
   // A preset base URL can ship a {Placeholder} (e.g. Alibaba's
   // {WorkspaceId}); it must be replaced before the profile is usable.
   const basePlaceholder = getEnvValue(BASE_URL_KEY).match(/\{[^}]+\}/)?.[0] ?? ''
@@ -375,17 +391,17 @@ function ProfileForm({
 
     const env = buildEnv()
 
-    // Gate: probe the endpoint before persisting. An unreachable base
-    // URL, a wrong key, or a retired model id fails here rather than on
-    // the next agent run. When EDITING, the form holds the server's
-    // masks for untouched secrets — name the profile so the server
-    // restores them against the stored env before probing (a create
-    // probe carries the real key the user just typed).
     setValidating(true)
     try {
+      const sendBackend =
+        !editingProfile || backend !== 'auto' || !!editingProfile.backend
+      const sendApiFormat =
+        !editingProfile || apiFormat !== 'auto' || !!editingProfile.api_format
       const res = await api.post('/api/profiles/validate', {
         env,
         ...(editingProfile ? { profile_id: editingProfile.id } : {}),
+        ...(sendBackend ? { backend } : {}),
+        ...(sendApiFormat ? { api_format: apiFormat } : {}),
       })
       if (!res.ok) {
         setError(
@@ -404,8 +420,6 @@ function ProfileForm({
       setValidating(false)
     }
 
-    // Persist. onSave may throw (e.g. a 400) — keep the
-    // modal open and surface the reason.
     try {
       await onSave(
         {
@@ -419,6 +433,8 @@ function ProfileForm({
           description: '',
           env,
           load_global_mcp: loadGlobalMcp,
+          backend,
+          api_format: apiFormat,
         },
         { setAsDefault: editingProfile ? false : setAsDefault }
       )
@@ -454,15 +470,14 @@ function ProfileForm({
         )}
 
         <div className="space-y-4">
-          {/* Provider preset selector — only when creating. Grouped
-              providers (Alibaba Cloud, GLM) show a variant sub-row. */}
-          {!editingProfile && Object.keys(presets).length > 0 && (
+          {!editingProfile && (
             <ProfileModalPresets
               presets={presets}
               selectedPreset={selectedPreset}
               selectedGroup={selectedGroup}
               setSelectedGroup={setSelectedGroup}
               applyPreset={applyPreset}
+              selectKimiCli={selectKimiCli}
               selectCustom={selectCustom}
             />
           )}
@@ -484,17 +499,25 @@ function ProfileForm({
             />
           </div>
 
-          {/* API Key — the one required credential, front and center.
-              On edit the field holds the server's mask (**** + last
-              4); leaving it untouched keeps the stored key, typing a
-              new value replaces it. Admins can Show/Copy the stored
-              key via the reveal endpoint. The buttons live OUTSIDE the
-              <label>: a button inside a label loses its accessible
-              name and hijacks the label's click target. */}
+          <ProfileEngineFields
+            backend={backend}
+            apiFormat={apiFormat}
+            onBackendChange={setBackend}
+            onApiFormatChange={setApiFormat}
+          />
+
+          {/* API Key — required unless local Kimi CLI session is used. */}
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
               <label className="block text-sm font-medium text-gray-700">
-                {t('profiles.apiKey')} <span className="text-red-500">*</span>
+                {t('profiles.apiKey')}{' '}
+                {apiKeyOptional ? (
+                  <span className="text-xs font-normal text-gray-400">
+                    ({t('profiles.optional')})
+                  </span>
+                ) : (
+                  <span className="text-red-500">*</span>
+                )}
               </label>
               {isAdmin && editingProfile && (
                 <SecretReveal
@@ -514,7 +537,11 @@ function ProfileForm({
                 className={`w-full px-3 py-2 pr-10 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 ${
                   apiKeyMissing ? 'border-red-300' : ''
                 }`}
-                placeholder={t('profiles.apiKeyPlaceholder')}
+                placeholder={
+                  apiKeyOptional
+                    ? t('profiles.apiKeyOptionalPlaceholder')
+                    : t('profiles.apiKeyPlaceholder')
+                }
               />
               <ApiKeyEyeButton
                 visible={showApiKey}
@@ -529,80 +556,17 @@ function ProfileForm({
             />
           </div>
 
-          {/* Model — always an editable text field; the chips (with
-              context/vision badges) are quick-fill shortcuts. Clicking a
-              chip fills the field; typing your own value clears the chip
-              highlight. */}
+          {/* Model — always an editable text field; chips are quick-fill shortcuts. */}
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
               {t('profiles.model')}
             </label>
-            {modelOptions.length > 0 && (
-              <div className="flex flex-wrap gap-2 mb-2">
-                {modelOptions.map((m) => {
-                  const active = currentModel === m.id
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => chooseModel(m)}
-                      className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5 ${
-                        active
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-                      }`}
-                    >
-                      <span>{m.label}</span>
-                      {(() => {
-                        const win = effectiveWindowLabel(
-                          m.id,
-                          m.context,
-                          getEnvValue(MAX_CONTEXT_KEY),
-                        )
-                        return (
-                          win && (
-                            <span
-                              title={t('profiles.contextBadgeTitle')}
-                              data-testid={`context-badge-${m.id}`}
-                              className={`text-[10px] px-1 rounded ${
-                                active ? 'bg-indigo-500' : 'bg-gray-200 text-gray-600'
-                              }`}
-                            >
-                              {win}
-                            </span>
-                          )
-                        )
-                      })()}
-                      {m.vision === true && (
-                        <span
-                          className={`text-[10px] px-1 rounded ${
-                            active
-                              ? 'bg-indigo-500'
-                              : 'bg-emerald-100 text-emerald-700'
-                          }`}
-                        >
-                          {t('profiles.vision')}
-                        </span>
-                      )}
-                      {m.vision === false && (
-                        <span
-                          className={`text-[10px] px-1 rounded ${
-                            active ? 'bg-indigo-500' : 'bg-gray-200 text-gray-500'
-                          }`}
-                        >
-                          {t('profiles.textOnly')}
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-            {modelOptions.length > 0 && (
-              <p className="text-xs text-gray-500 mb-2">
-                {t('profiles.contextBadgeHint')}
-              </p>
-            )}
+            <ProfileModelChips
+              options={modelOptions}
+              currentModel={currentModel}
+              maxContextOverride={getEnvValue(MAX_CONTEXT_KEY)}
+              onSelect={chooseModel}
+            />
             <input
               type="text"
               value={currentModel}
@@ -714,48 +678,20 @@ function ProfileForm({
             )}
           </div>
 
-          {/* Load Global MCP toggle */}
-          <div className="flex items-center gap-3">
-            <label className="relative inline-flex items-center cursor-pointer">
-              <input
-                type="checkbox"
-                checked={loadGlobalMcp}
-                onChange={(e) => setLoadGlobalMcp(e.target.checked)}
-                className="sr-only peer"
-              />
-              <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600" />
-            </label>
-            <div>
-              <span className="text-sm font-medium text-gray-700">
-                {t('profiles.loadGlobalMcp')}
-              </span>
-              <p className="text-xs text-gray-500">
-                {t('profiles.loadGlobalMcpHint')}
-              </p>
-            </div>
-          </div>
+          <ToggleRow
+            checked={loadGlobalMcp}
+            onChange={setLoadGlobalMcp}
+            label={t('profiles.loadGlobalMcp')}
+            hint={t('profiles.loadGlobalMcpHint')}
+          />
 
-          {/* Set-as-default — only when creating; saves the extra click */}
           {!editingProfile && (
-            <div className="flex items-center gap-3">
-              <label className="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={setAsDefault}
-                  onChange={(e) => setSetAsDefault(e.target.checked)}
-                  className="sr-only peer"
-                />
-                <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600" />
-              </label>
-              <div>
-                <span className="text-sm font-medium text-gray-700">
-                  {t('profiles.setAsDefault')}
-                </span>
-                <p className="text-xs text-gray-500">
-                  {t('profiles.setAsDefaultHint')}
-                </p>
-              </div>
-            </div>
+            <ToggleRow
+              checked={setAsDefault}
+              onChange={setSetAsDefault}
+              label={t('profiles.setAsDefault')}
+              hint={t('profiles.setAsDefaultHint')}
+            />
           )}
 
           {/* Actions */}
@@ -766,9 +702,6 @@ function ProfileForm({
             >
               {t('common.cancel')}
             </button>
-            {/* Wrapper carries the tooltip: a disabled <button> doesn't
-                reliably fire hover/title, so hovering the span explains
-                why Create is blocked. */}
             <span title={!canSubmit ? submitHint : undefined}>
               <button
                 onClick={handleSave}
@@ -785,6 +718,36 @@ function ProfileForm({
             </span>
           </div>
         </div>
+      </div>
+    </div>
+  )
+}
+
+function ToggleRow({
+  checked,
+  onChange,
+  label,
+  hint,
+}: {
+  checked: boolean
+  onChange: (v: boolean) => void
+  label: string
+  hint: string
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      <label className="relative inline-flex items-center cursor-pointer">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="sr-only peer"
+        />
+        <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600" />
+      </label>
+      <div>
+        <span className="text-sm font-medium text-gray-700">{label}</span>
+        <p className="text-xs text-gray-500">{hint}</p>
       </div>
     </div>
   )

@@ -34,6 +34,8 @@ import re
 
 import httpx
 
+from app.ai.kimi_backend import kimi_binary_available
+
 logger = logging.getLogger(__name__)
 
 # Matches an unfilled ``{Placeholder}`` left in a preset base URL (e.g.
@@ -198,21 +200,88 @@ def _interpret(
     )
 
 
+def _openai_probe_url(base_url: str) -> str:
+    """Join a base URL to the OpenAI chat-completions endpoint."""
+    base = base_url.rstrip('/')
+    if base.endswith('/v1'):
+        base = base[:-3]
+    return base + '/v1/chat/completions'
+
+
+def _interpret_openai(resp: httpx.Response) -> ProfileValidationResult:
+    """Turn an OpenAI-shaped probe response into a verdict."""
+    status = resp.status_code
+    if status == 200:
+        try:
+            data = resp.json()
+        except (json.JSONDecodeError, ValueError):
+            return ProfileValidationResult(
+                ok=False,
+                code='protocol',
+                error='Endpoint returned 200 but the body was not JSON.',
+            )
+        if isinstance(data, dict) and isinstance(data.get('choices'), list):
+            model = None
+            if data.get('model'):
+                model = str(data['model'])
+            return ProfileValidationResult(ok=True, reported_model=model)
+        return ProfileValidationResult(
+            ok=False,
+            code='protocol',
+            error=(
+                'Endpoint responded but not in OpenAI chat format. '
+                'Check that the base URL is correct.'
+            ),
+        )
+    message = _extract_error_message(resp)
+    if status in (401, 403):
+        return ProfileValidationResult(
+            ok=False,
+            code='auth',
+            error=f'Authentication failed (HTTP {status}). '
+            f'Check the API key. {message}'.strip(),
+        )
+    if status == 404:
+        return ProfileValidationResult(
+            ok=False,
+            code='not_found',
+            error=f'Endpoint not found (HTTP 404). {message}'.strip(),
+        )
+    return ProfileValidationResult(
+        ok=False,
+        code='http_error',
+        error=f'HTTP {status}: {message}'.strip(),
+    )
+
+
 async def validate_profile_env(
     env: dict | None,
     *,
+    backend: str = 'auto',
+    api_format: str = 'anthropic',
     client: httpx.AsyncClient | None = None,
 ) -> ProfileValidationResult:
-    """Probe *env*'s Anthropic endpoint and report if it round-trips.
+    """Probe *env*'s endpoint and report if it round-trips.
 
-    No-op pass when there is no ``ANTHROPIC_BASE_URL`` (native Claude —
-    nothing third-party to probe). Otherwise a missing API key or model
-    is reported without a network call. *client* is injectable so tests
-    can drive it with an ``httpx.MockTransport``.
+    Supports Anthropic (default), OpenAI, and auto-detection. When
+    *backend* is 'kimi' and no base URL is set, checks for the local
+    Kimi CLI binary instead of making a network call.
     """
     env = env or {}
     base_url = (env.get(BASE_URL_KEY) or '').strip()
+
     if not base_url:
+        if backend == 'kimi':
+            if kimi_binary_available():
+                return ProfileValidationResult(ok=True, code='kimi_cli')
+            return ProfileValidationResult(
+                ok=False,
+                code='missing_cli',
+                error=(
+                    'Kimi Code CLI is not installed. Install it or '
+                    'configure a base URL with an API key.'
+                ),
+            )
         return ProfileValidationResult(ok=True, code='no_endpoint')
 
     placeholder = _PLACEHOLDER_RE.search(base_url)
@@ -244,40 +313,87 @@ async def validate_profile_env(
             error=f'Model is required (set {MODEL_KEY}).',
         )
 
-    # Strip a trailing beta-context tag (e.g. ``glm-5.2[1m]`` ->
-    # ``glm-5.2``) before probing. ``[1m]`` is a Claude Code CLIENT
-    # convention — the client parses it, requests the 1M-context beta,
-    # and sends the BARE model id to the API. Some endpoints reject the
-    # literal suffixed string (Z.AI: ``[1211] Unknown Model``; DashScope:
-    # 400), so probing the raw string would false-negative a config that
-    # works at runtime. We mirror the client and probe the bare id.
     probe_model = _CONTEXT_TAG_RE.sub('', model)
-
-    url = _probe_url(base_url)
-    headers.update({
-        'anthropic-version': _ANTHROPIC_VERSION,
-        'content-type': 'application/json',
-    })
-    body = {
-        'model': probe_model,
-        'max_tokens': _PROBE_MAX_TOKENS,
-        'messages': [{'role': 'user', 'content': 'ping'}],
-    }
 
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS)
     try:
-        try:
-            resp = await client.post(url, json=body, headers=headers)
-        except httpx.HTTPError as e:
-            logger.debug('Profile probe to %s failed: %s', url, e)
-            return ProfileValidationResult(
-                ok=False,
-                code='unreachable',
-                error=f'Could not reach {base_url}: {e}',
+        if api_format == 'openai':
+            return await _probe_openai(client, base_url, headers, probe_model)
+        result = await _probe_anthropic(client, base_url, headers, probe_model)
+        if (
+            api_format == 'auto'
+            and not result.ok
+            and result.code in ('not_found', 'protocol', 'http_error')
+        ):
+            fallback = await _probe_openai(
+                client, base_url, headers, probe_model
             )
-        return _interpret(resp, requested_model=model)
+            if fallback.ok:
+                return fallback
+        return result
     finally:
         if owns_client:
             await client.aclose()
+
+
+async def _probe_anthropic(
+    client: httpx.AsyncClient,
+    base_url: str,
+    auth_headers: dict,
+    probe_model: str,
+) -> ProfileValidationResult:
+    url = _probe_url(base_url)
+    headers = {
+        **auth_headers,
+        'anthropic-version': _ANTHROPIC_VERSION,
+        'content-type': 'application/json',
+    }
+    body = {
+        'model': probe_model,
+        'max_tokens': _PROBE_MAX_TOKENS,
+        'messages': [{'role': 'user', 'content': 'ping'}],
+    }
+    try:
+        resp = await client.post(url, json=body, headers=headers)
+    except httpx.HTTPError as e:
+        logger.debug('Profile probe to %s failed: %s', url, e)
+        return ProfileValidationResult(
+            ok=False,
+            code='unreachable',
+            error=f'Could not reach {base_url}: {e}',
+        )
+    return _interpret(resp, requested_model=probe_model)
+
+
+async def _probe_openai(
+    client: httpx.AsyncClient,
+    base_url: str,
+    auth_headers: dict,
+    probe_model: str,
+) -> ProfileValidationResult:
+    url = _openai_probe_url(base_url)
+    token = auth_headers.get('Authorization', '')
+    if not token:
+        key = auth_headers.get('x-api-key', '')
+        token = f'Bearer {key}' if key else ''
+    headers = {
+        'Authorization': token,
+        'content-type': 'application/json',
+    }
+    body = {
+        'model': probe_model,
+        'max_tokens': _PROBE_MAX_TOKENS,
+        'messages': [{'role': 'user', 'content': 'ping'}],
+    }
+    try:
+        resp = await client.post(url, json=body, headers=headers)
+    except httpx.HTTPError as e:
+        logger.debug('OpenAI probe to %s failed: %s', url, e)
+        return ProfileValidationResult(
+            ok=False,
+            code='unreachable',
+            error=f'Could not reach {base_url}: {e}',
+        )
+    return _interpret_openai(resp)
