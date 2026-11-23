@@ -32,7 +32,7 @@ export function ReasonModal({
   const { t } = useTranslation()
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
       <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-4 space-y-3">
         <h3 className="font-semibold text-gray-900 text-sm">{t('mainImageWorkbench.actions.viewReason', '查看原因')}</h3>
         <div className="p-3 bg-rose-50 text-rose-800 rounded-lg border border-rose-200 text-xs break-words">
@@ -68,7 +68,7 @@ export function EvidenceModal({
   const { t } = useTranslation()
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
       <div className="bg-white rounded-xl shadow-xl max-w-lg w-full p-4 space-y-3">
         <h3 className="font-semibold text-red-900 text-sm flex items-center gap-1.5">
           <span>⚠</span>

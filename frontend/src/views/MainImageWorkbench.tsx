@@ -9,6 +9,7 @@ import type {
 import { HumanReviewModal } from '../components/mainImageWorkbench/HumanReviewModal'
 import { WorkbenchRow } from '../components/mainImageWorkbench/WorkbenchRow'
 import { ReasonModal, EvidenceModal } from '../components/mainImageWorkbench/WorkbenchModals'
+import { WorkbenchStatsBar } from '../components/mainImageWorkbench/WorkbenchStatsBar'
 
 export interface MainImageWorkbenchProps {
   store: Store
@@ -22,6 +23,15 @@ function formatDate(dateStr?: string | null): string {
   if (isNaN(d.getTime())) return '--'
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function ButtonSpinner() {
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-block w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin shrink-0"
+    />
+  )
 }
 
 export function MainImageWorkbench({
@@ -52,11 +62,17 @@ export function MainImageWorkbench({
   // User visible alert / message banner
   const [bannerNotice, setBannerNotice] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null)
 
+  // Batch submission progress
+  const [batchProgress, setBatchProgress] = useState<{ submitted: number; total: number } | null>(null)
+
   // Dialog/Panel states
   const [reviewItem, setReviewItem] = useState<Main34Item | null>(null)
   const [evidenceItem, setEvidenceItem] = useState<Main34Item | null>(null)
   const [reasonItem, setReasonItem] = useState<Main34Item | null>(null)
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
+
+  // Ref guards to prevent duplicate clicks before React flushes disabled state
+  const inFlightActionsRef = useRef<Set<string>>(new Set())
 
   // Human review modal state
   const [humanChecks, setHumanChecks] = useState({
@@ -84,6 +100,7 @@ export function MainImageWorkbench({
     if (abortCtrlRef.current) {
       abortCtrlRef.current.abort()
     }
+    inFlightActionsRef.current.clear()
     setItems([])
     setLastScannedAt(null)
     setSelectedIds(new Set())
@@ -91,9 +108,11 @@ export function MainImageWorkbench({
     setSearchQuery('')
     setDebouncedQuery('')
     setBannerNotice(null)
+    setBatchProgress(null)
     setReviewItem(null)
     setEvidenceItem(null)
     setReasonItem(null)
+    setActionLoading({})
   }, [store.id])
 
   const loadData = useCallback(async (filter?: string, query?: string) => {
@@ -169,6 +188,8 @@ export function MainImageWorkbench({
 
   // 1. Initial generation uses /generate; Retrying rejected items uses /retry
   const handleGenerateOrRetry = async (item: Main34Item) => {
+    if (inFlightActionsRef.current.has(item.id)) return
+    inFlightActionsRef.current.add(item.id)
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
       setBannerNotice(null)
@@ -183,35 +204,70 @@ export function MainImageWorkbench({
       const msg = err instanceof Error ? err.message : String(err)
       setBannerNotice({ type: 'error', text: msg })
     } finally {
+      inFlightActionsRef.current.delete(item.id)
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
   }
 
-  // P2-2: Batch generation reports submitted and skipped counts explicitly
+  // P2-2: Batch generation reports submitted and skipped counts explicitly + live progress
   const handleBatchGenerate = async () => {
-    if (selectedIds.size === 0) return
+    if (selectedIds.size === 0 || batchProgress !== null) return
+    const selectedItems = items.filter(i => selectedIds.has(i.id))
+    const eligibleItems = selectedItems.filter(
+      i =>
+        i.status === 'missing_3_4' ||
+        i.status === 'unscanned' ||
+        i.status === 'ai_rejected' ||
+        i.status === 'human_rejected' ||
+        i.status === 'skipped',
+    )
+    const skippedCount = selectedItems.length - eligibleItems.length
+
+    if (eligibleItems.length === 0) {
+      if (skippedCount > 0) {
+        setBannerNotice({
+          type: 'info',
+          text: t('mainImageWorkbench.batchNotice.allSkipped', {
+            count: skippedCount,
+            defaultValue: `所选 ${skippedCount} 件商品当前状态均不支持生成操作`,
+          }),
+        })
+      }
+      setSelectedIds(new Set())
+      return
+    }
+
+    const totalEligible = eligibleItems.length
+    const batchBusyPatch: Record<string, boolean> = {}
+    for (const item of eligibleItems) {
+      batchBusyPatch[item.id] = true
+      inFlightActionsRef.current.add(item.id)
+    }
+
     try {
       setLoading(true)
       setBannerNotice(null)
-      const selectedItems = items.filter(i => selectedIds.has(i.id))
+      setBatchProgress({ submitted: 0, total: totalEligible })
+      setActionLoading(prev => ({ ...prev, ...batchBusyPatch }))
+
       const errors: string[] = []
       let submittedCount = 0
-      let skippedCount = 0
 
       await Promise.all(
-        selectedItems.map(async item => {
+        eligibleItems.map(async item => {
           try {
             if (item.status === 'missing_3_4' || item.status === 'unscanned') {
               await main34Api.generate(store.id, item.item_id)
-              submittedCount++
-            } else if (item.status === 'ai_rejected' || item.status === 'human_rejected' || item.status === 'skipped') {
-              await main34Api.retry(store.id, item.item_id)
-              submittedCount++
             } else {
-              skippedCount++
+              await main34Api.retry(store.id, item.item_id)
             }
+            submittedCount++
+            setBatchProgress(prev => (prev ? { ...prev, submitted: prev.submitted + 1 } : null))
           } catch (e: unknown) {
             errors.push(`${item.item_id}: ${e instanceof Error ? e.message : String(e)}`)
+          } finally {
+            inFlightActionsRef.current.delete(item.id)
+            setActionLoading(prev => ({ ...prev, [item.id]: false }))
           }
         }),
       )
@@ -238,14 +294,6 @@ export function MainImageWorkbench({
             defaultValue: `已提交 ${submittedCount} 件，跳过 ${skippedCount} 件（状态不允许）`,
           }),
         })
-      } else if (submittedCount === 0 && skippedCount > 0) {
-        setBannerNotice({
-          type: 'info',
-          text: t('mainImageWorkbench.batchNotice.allSkipped', {
-            count: skippedCount,
-            defaultValue: `所选 ${skippedCount} 件商品当前状态均不支持生成操作`,
-          }),
-        })
       } else if (submittedCount > 0) {
         setBannerNotice({
           type: 'success',
@@ -263,11 +311,17 @@ export function MainImageWorkbench({
       const msg = err instanceof Error ? err.message : String(err)
       setBannerNotice({ type: 'error', text: msg })
     } finally {
+      for (const item of eligibleItems) {
+        inFlightActionsRef.current.delete(item.id)
+      }
+      setBatchProgress(null)
       setLoading(false)
     }
   }
 
   const handleWriteback = async (item: Main34Item) => {
+    if (inFlightActionsRef.current.has(item.id)) return
+    inFlightActionsRef.current.add(item.id)
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
@@ -287,11 +341,14 @@ export function MainImageWorkbench({
       const msg = err instanceof Error ? err.message : String(err)
       setBannerNotice({ type: 'error', text: msg })
     } finally {
+      inFlightActionsRef.current.delete(item.id)
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
   }
 
   const handleReadback = async (item: Main34Item) => {
+    if (inFlightActionsRef.current.has(item.id)) return
+    inFlightActionsRef.current.add(item.id)
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
@@ -323,6 +380,7 @@ export function MainImageWorkbench({
       const msg = err instanceof Error ? err.message : String(err)
       setBannerNotice({ type: 'error', text: msg })
     } finally {
+      inFlightActionsRef.current.delete(item.id)
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
   }
@@ -373,17 +431,6 @@ export function MainImageWorkbench({
     })
   }
 
-  // Map M14 WorkbenchItemStatus to Stat cards
-  const statCards = [
-    { key: 'missing_3_4', label: t('mainImageWorkbench.stats.missing_3_4', '缺 3:4'), count: counts.missing_3_4 ?? counts.missing ?? 0, color: 'text-amber-600 bg-amber-50 border-amber-200' },
-    { key: 'generating', label: t('mainImageWorkbench.stats.generating', '生成中'), count: counts.generating ?? 0, color: 'text-blue-600 bg-blue-50 border-blue-200' },
-    { key: 'ai_rejected', label: t('mainImageWorkbench.stats.ai_rejected', 'AI 驳回'), count: counts.ai_rejected ?? 0, color: 'text-rose-600 bg-rose-50 border-rose-200' },
-    { key: 'pending_human_review', label: t('mainImageWorkbench.stats.pending_human_review', '待人工看图'), count: counts.pending_human_review ?? counts.pending_human ?? 0, color: 'text-purple-600 bg-purple-50 border-purple-200' },
-    { key: 'pending_writeback', label: t('mainImageWorkbench.stats.pending_writeback', '待补图'), count: counts.pending_writeback ?? 0, color: 'text-orange-600 bg-orange-50 border-orange-200' },
-    { key: 'readback_failed', label: t('mainImageWorkbench.stats.readback_failed', '回读失败'), count: counts.readback_failed ?? 0, color: 'text-red-700 bg-red-50 border-red-200' },
-  ]
-
-  // Map M14 WorkbenchItemStatus to Filter buttons (sends valid status string or undefined for 'all')
   const filterButtons = [
     { key: 'all', label: t('mainImageWorkbench.filters.all', '全部') },
     { key: 'missing_3_4', label: t('mainImageWorkbench.filters.missing_3_4', '缺 3:4') },
@@ -400,8 +447,13 @@ export function MainImageWorkbench({
     return t('mainImageWorkbench.lastScannedNever', '未盘点')
   }, [lastScannedAt, t])
 
+  const isBatchRunning = batchProgress !== null
+  const batchProgressPct = batchProgress && batchProgress.total > 0
+    ? Math.round((batchProgress.submitted / batchProgress.total) * 100)
+    : 0
+
   return (
-    <div className={`flex flex-col h-full bg-gray-50 overflow-y-auto ${className}`}>
+    <div className={`flex flex-col h-full min-h-0 bg-gray-50 overflow-y-auto ${className}`}>
       {/* User-visible error/info alert banner */}
       {bannerNotice && (
         <div
@@ -415,11 +467,40 @@ export function MainImageWorkbench({
         >
           <span>{bannerNotice.text}</span>
           <button
+            type="button"
             onClick={() => setBannerNotice(null)}
             className="text-gray-400 hover:text-gray-700 font-bold ml-2 text-sm leading-none"
           >
             ✕
           </button>
+        </div>
+      )}
+
+      {/* Batch progress bar */}
+      {batchProgress && (
+        <div
+          data-testid="batch-progress-banner"
+          className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 text-indigo-900 text-xs shrink-0 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <ButtonSpinner />
+              {t('mainImageWorkbench.batchProgress', {
+                submitted: batchProgress.submitted,
+                total: batchProgress.total,
+                defaultValue: `正在批量提交：已提交 ${batchProgress.submitted} / 共 ${batchProgress.total} 件`,
+              })}
+            </span>
+            <span className="tabular-nums text-[11px] font-medium text-indigo-700">
+              {batchProgressPct}%
+            </span>
+          </div>
+          <div className="w-full h-1.5 bg-indigo-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-indigo-600 transition-all duration-150"
+              style={{ width: `${batchProgressPct}%` }}
+            />
+          </div>
         </div>
       )}
 
@@ -438,9 +519,10 @@ export function MainImageWorkbench({
           </div>
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={handleScan}
               disabled={scanning}
-              className="px-3 py-1.5 text-xs font-medium bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50 shadow-sm"
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50 shadow-sm whitespace-nowrap"
             >
               {scanning ? (
                 <>
@@ -455,46 +537,42 @@ export function MainImageWorkbench({
               )}
             </button>
             <button
+              type="button"
               onClick={handleBatchGenerate}
-              disabled={selectedIds.size === 0 || loading}
-              className="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 shadow-sm"
+              disabled={selectedIds.size === 0 || loading || isBatchRunning}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm whitespace-nowrap"
             >
-              {t('mainImageWorkbench.startProcessing', '开始处理')}
+              {isBatchRunning && <ButtonSpinner />}
+              {isBatchRunning && batchProgress
+                ? t('mainImageWorkbench.actions.batchSubmitting', {
+                    submitted: batchProgress.submitted,
+                    total: batchProgress.total,
+                    defaultValue: `已提交 ${batchProgress.submitted} / 共 ${batchProgress.total}`,
+                  })
+                : t('mainImageWorkbench.startProcessing', '开始处理')}
             </button>
           </div>
         </div>
 
-        {/* 5.3 Statistics Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 mt-4">
-          {statCards.map(card => {
-            const isActive = statusFilter === card.key
-            return (
-              <button
-                key={card.key}
-                data-testid={`stat-card-${card.key}`}
-                onClick={() => setStatusFilter(card.key)}
-                className={`p-3 rounded-lg border text-left transition-all ${card.color} ${
-                  isActive ? 'ring-2 ring-indigo-500 shadow-sm' : 'hover:opacity-90'
-                }`}
-              >
-                <div className="text-xs font-medium opacity-90 truncate">{card.label}</div>
-                <div className="text-xl font-bold mt-1">{card.count ?? 0}</div>
-              </button>
-            )
-          })}
-        </div>
+        {/* 5.3 Equal-height Statistics Cards */}
+        <WorkbenchStatsBar
+          counts={counts}
+          statusFilter={statusFilter}
+          onSelectStatus={setStatusFilter}
+        />
       </div>
 
       {/* 5.2 Filters & Search bar */}
-      <div className="p-4 pb-2 bg-white border-b border-gray-200 shrink-0">
+      <div className="px-4 py-3 bg-white border-b border-gray-200 shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {filterButtons.map(btn => (
               <button
                 key={btn.key}
+                type="button"
                 data-testid={`filter-btn-${btn.key}`}
                 onClick={() => setStatusFilter(btn.key)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   statusFilter === btn.key
                     ? 'bg-indigo-600 text-white shadow-sm'
                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
@@ -506,20 +584,28 @@ export function MainImageWorkbench({
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="text-xs text-gray-500">
+            <span className="text-xs text-gray-500 whitespace-nowrap">
               {t('mainImageWorkbench.selectedCount', { count: selectedIds.size, defaultValue: `已选 ${selectedIds.size} 件` })}
             </span>
             <button
+              type="button"
               onClick={handleBatchGenerate}
-              disabled={selectedIds.size === 0 || loading}
-              className="px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50"
+              disabled={selectedIds.size === 0 || loading || isBatchRunning}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              {t('mainImageWorkbench.batchGenerate', '批量生成')}
+              {isBatchRunning && <ButtonSpinner />}
+              {isBatchRunning && batchProgress
+                ? t('mainImageWorkbench.actions.batchSubmitting', {
+                    submitted: batchProgress.submitted,
+                    total: batchProgress.total,
+                    defaultValue: `已提交 ${batchProgress.submitted} / 共 ${batchProgress.total}`,
+                  })
+                : t('mainImageWorkbench.batchGenerate', '批量生成')}
             </button>
           </div>
         </div>
 
-        <div className="mt-3">
+        <div className="mt-2.5">
           <input
             type="text"
             value={searchQuery}
@@ -535,65 +621,100 @@ export function MainImageWorkbench({
         </div>
       </div>
 
-      {/* 5.2 / 5.4 Item Table */}
-      <div className="flex-1 p-4 overflow-x-auto">
-        <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
-          <table className="min-w-full divide-y divide-gray-200 text-left text-xs">
-            <thead className="bg-gray-50 text-gray-600 font-medium">
-              <tr>
-                <th className="py-3 px-3 w-8">
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.size === items.length && items.length > 0}
-                    onChange={toggleSelectAll}
-                    className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                  />
-                </th>
-                <th className="py-3 px-3 w-1/4">{t('mainImageWorkbench.table.item', '商品')}</th>
-                <th className="py-3 px-3">{t('mainImageWorkbench.table.originalImages', '原 1:1 主图')}</th>
-                <th className="py-3 px-3">{t('mainImageWorkbench.table.candidateImage', '候选 3:4')}</th>
-                <th className="py-3 px-3 w-40">{t('mainImageWorkbench.table.status', '状态')}</th>
-                <th className="py-3 px-3 w-52">{t('mainImageWorkbench.table.actions', '操作')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {loading && items.length === 0 ? (
+      {/* 5.2 / 5.4 Full-bleed & Scrollable Item Table */}
+      <div className="flex-1 min-h-[300px] p-3 flex flex-col">
+        <div className="w-full flex-1 min-h-0 bg-white rounded-lg border border-gray-200 shadow-sm flex flex-col overflow-hidden">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={t('mainImageWorkbench.table.regionLabel', '商品主图补齐列表')}
+            className="flex-1 min-h-0 overflow-auto focus:outline-none"
+          >
+            <table className="w-full min-w-[672px] table-fixed border-separate border-spacing-0 text-left text-xs">
+              <colgroup>
+                <col className="w-8" />
+                <col className="w-auto" />
+                <col className="w-[96px]" />
+                <col className="w-[172px]" />
+                <col className="w-[132px]" />
+                <col className="w-[128px]" />
+              </colgroup>
+              <thead className="sticky top-0 z-10 bg-gray-50 text-gray-600 font-medium">
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-gray-400">
-                    <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
-                    <span>{t('tasks.loading', '加载中…')}</span>
-                  </td>
+                  <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.size === items.length && items.length > 0}
+                      onChange={toggleSelectAll}
+                      className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                  </th>
+                  <th className="py-2.5 px-2.5 border-b border-gray-200 whitespace-nowrap">
+                    {t('mainImageWorkbench.table.item', '商品')}
+                  </th>
+                  <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
+                    {t('mainImageWorkbench.table.originalImages', '原 1:1 主图')}
+                  </th>
+                  <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
+                    {t('mainImageWorkbench.table.candidateImage', '候选 3:4')}
+                  </th>
+                  <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
+                    {t('mainImageWorkbench.table.status', '状态')}
+                  </th>
+                  <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
+                    {t('mainImageWorkbench.table.actions', '操作')}
+                  </th>
                 </tr>
-              ) : items.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-12 text-center text-gray-400">
-                    <div className="text-2xl mb-1">🖼</div>
-                    <p className="font-medium">{t('mainImageWorkbench.table.noItems', '暂无商品记录')}</p>
-                    <p className="text-[11px] text-gray-400 mt-1">
-                      {t('mainImageWorkbench.table.noItemsHint', '点击上方「盘点缺图」或「重新盘点」扫描千牛商品装修页面')}
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                items.map(item => (
-                  <WorkbenchRow
-                    key={item.id}
-                    item={item}
-                    isChecked={selectedIds.has(item.id)}
-                    onToggleSelect={toggleSelectItem}
-                    actionLoading={actionLoading[item.id] || false}
-                    onGenerateOrRetry={handleGenerateOrRetry}
-                    onOpenTask={onOpenTask}
-                    onViewReason={setReasonItem}
-                    onOpenReview={openReviewPanel}
-                    onWriteback={handleWriteback}
-                    onReadback={handleReadback}
-                    onViewEvidence={setEvidenceItem}
-                  />
-                ))
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {loading && items.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-gray-400">
+                      <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
+                      <span>{t('tasks.loading', '加载中…')}</span>
+                    </td>
+                  </tr>
+                ) : items.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-gray-400">
+                      <div className="text-2xl mb-1">🖼</div>
+                      <p className="font-medium">{t('mainImageWorkbench.table.noItems', '暂无商品记录')}</p>
+                      <p className="text-[11px] text-gray-400 mt-1">
+                        {t('mainImageWorkbench.table.noItemsHint', '点击上方「盘点缺图」或「重新盘点」扫描千牛商品装修页面')}
+                      </p>
+                    </td>
+                  </tr>
+                ) : (
+                  items.map(item => (
+                    <WorkbenchRow
+                      key={item.id}
+                      item={item}
+                      isChecked={selectedIds.has(item.id)}
+                      onToggleSelect={toggleSelectItem}
+                      actionLoading={actionLoading[item.id] || false}
+                      onGenerateOrRetry={handleGenerateOrRetry}
+                      onOpenTask={onOpenTask}
+                      onViewReason={setReasonItem}
+                      onOpenReview={openReviewPanel}
+                      onWriteback={handleWriteback}
+                      onReadback={handleReadback}
+                      onViewEvidence={setEvidenceItem}
+                    />
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          {items.length > 0 && (
+            <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/70 text-[11px] text-gray-500 shrink-0 flex items-center justify-between">
+              <span>
+                {t('mainImageWorkbench.table.totalItems', {
+                  count: items.length,
+                  defaultValue: `共 ${items.length} 件商品`,
+                })}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
