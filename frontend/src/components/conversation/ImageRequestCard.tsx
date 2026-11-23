@@ -12,6 +12,8 @@ interface ImageRequestCardProps {
   model: string
   models: ImageModelOption[]
   referenceImages: string[]
+  aspectRatio?: string
+  provider?: string
   kind?: string
   resolved?: boolean
   expired?: boolean
@@ -23,6 +25,8 @@ interface ImageRequestCardProps {
     prompt: string,
     model: string,
     addedReferences: string[],
+    aspectRatio?: string,
+    provider?: string,
   ) => void
 }
 
@@ -37,8 +41,8 @@ function previewUrl(taskId: string, ref: string): string {
 }
 
 /** Inline confirm card: the agent proposed an image; the user reviews
- *  and edits the prompt/model and can add their own reference image,
- *  before anything is generated. */
+ *  and edits the prompt/model/aspect ratio and can add their own
+ *  reference image, before anything is generated. */
 export function ImageRequestCard({
   taskId,
   requestId,
@@ -46,6 +50,8 @@ export function ImageRequestCard({
   model,
   models,
   referenceImages,
+  aspectRatio,
+  provider,
   kind,
   resolved,
   expired,
@@ -54,19 +60,74 @@ export function ImageRequestCard({
   onDecision,
 }: ImageRequestCardProps) {
   const { t } = useTranslation()
+  // The selectable catalog (provider grouping, price formatting, and the
+  // two-level cascade live in <ModelCascadeSelect/>). Fall back to a
+  // synthetic single option if the catalog didn't reach us.
+  const catalog: ImageModelOption[] = models.length
+    ? models
+    : [{ id: model, provider: '', label: model, usd: 0, cny: 0 }]
+
+  const initialModel = catalog.find(m => m.id === model) ?? catalog[0]
+  const initialRatio =
+    (aspectRatio || '').trim() || initialModel?.aspect_ratios?.[0] || ''
+
   const [editedPrompt, setEditedPrompt] = useState(prompt)
   const [editedModel, setEditedModel] = useState(model)
+  const [editedRatio, setEditedRatio] = useState(initialRatio)
   const [added, setAdded] = useState<AddedRef[]>([])
   const [busy, setBusy] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
 
+  const selectedModel = catalog.find(m => m.id === editedModel) ?? catalog[0]
+  const effectiveProvider =
+    editedModel.includes('/') ||
+    selectedModel.provider.toLowerCase() === 'magpie'
+      ? 'magpie'
+      : provider || (selectedModel.provider ? 'kie' : undefined)
+
+  const hasRatioCatalog = Array.isArray(selectedModel.aspect_ratios)
+  const aspectRatios = selectedModel.aspect_ratios ?? []
+  const ratioUnsupported =
+    hasRatioCatalog &&
+    (aspectRatios.length > 0
+      ? !aspectRatios.includes(editedRatio)
+      : Boolean(editedRatio))
+
+  const totalRefs = referenceImages.length + added.length
+  const refsUnsupported =
+    selectedModel.supports_references === false ||
+    selectedModel.max_references === 0
+  const refsDropped = totalRefs > 0 && refsUnsupported
+  const maxRefs = selectedModel.max_references
+  const refsTruncated =
+    !refsDropped &&
+    typeof maxRefs === 'number' &&
+    maxRefs > 0 &&
+    totalRefs > maxRefs
+
+  const modelLabel = selectedModel.label || selectedModel.id
+
+  const handleModelChange = (nextModelId: string) => {
+    setEditedModel(nextModelId)
+    if (!editedRatio) {
+      const nextModel = catalog.find(m => m.id === nextModelId)
+      const firstRatio = nextModel?.aspect_ratios?.[0]
+      if (firstRatio) setEditedRatio(firstRatio)
+    }
+  }
+
   const decide = (action: 'confirm' | 'cancel') => {
     setBusy(true)
     onDecision(
-      requestId, action, editedPrompt, editedModel,
+      requestId,
+      action,
+      editedPrompt,
+      editedModel,
       added.map(a => a.path),
+      editedRatio || undefined,
+      effectiveProvider,
     )
   }
 
@@ -91,13 +152,6 @@ export function ImageRequestCard({
     }
   }
 
-  // The selectable catalog (provider grouping, price formatting, and the
-  // two-level cascade live in <ModelCascadeSelect/>). Fall back to a
-  // synthetic single option if the catalog didn't reach us.
-  const catalog: ImageModelOption[] = models.length
-    ? models
-    : [{ id: model, provider: '', label: model, usd: 0, cny: 0 }]
-
   const thumbClass =
     'h-28 w-28 object-contain rounded border border-gray-200 bg-white'
 
@@ -106,13 +160,21 @@ export function ImageRequestCard({
       data-testid="image-request-card"
       className="mb-4 rounded-xl border border-indigo-200 bg-gradient-to-b from-indigo-50 to-white overflow-hidden shadow-sm"
     >
-      <div className="px-4 py-3 border-b border-indigo-100 flex items-center gap-2">
+      <div className="px-4 py-3 border-b border-indigo-100 flex items-center gap-2 flex-wrap">
         <span className="text-base font-semibold text-indigo-800">
           {t('vision.confirmTitle')}
         </span>
         {kind && (
           <span className="px-1.5 py-0.5 bg-indigo-200/80 text-indigo-800 rounded text-[10px] font-semibold uppercase tracking-wide">
             {kind}
+          </span>
+        )}
+        {effectiveProvider && (
+          <span
+            data-testid="image-provider-badge"
+            className="px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded text-[10px] font-medium"
+          >
+            {t('vision.providerTag', { provider: effectiveProvider })}
           </span>
         )}
       </div>
@@ -137,34 +199,152 @@ export function ImageRequestCard({
             models={catalog}
             value={editedModel}
             disabled={resolved || busy}
-            onChange={setEditedModel}
+            onChange={handleModelChange}
           />
         </div>
 
+        {(hasRatioCatalog || editedRatio) && (
+          <div className="space-y-1.5">
+            <label className="text-sm font-medium text-gray-700">
+              {t('vision.aspectRatioLabel')}
+            </label>
+            {aspectRatios.length > 0 ? (
+              <div
+                data-testid="image-ratio-options"
+                role="radiogroup"
+                aria-label={t('vision.aspectRatioLabel')}
+                className="flex flex-wrap gap-1.5"
+              >
+                {aspectRatios.map(ratio => {
+                  const active = editedRatio === ratio
+                  return (
+                    <button
+                      key={ratio}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      data-testid={`image-ratio-option-${ratio}`}
+                      data-ratio={ratio}
+                      disabled={resolved || busy}
+                      onClick={() => setEditedRatio(ratio)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                        active
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                          : 'bg-white text-gray-700 border-gray-300 hover:border-indigo-300 hover:text-indigo-600'
+                      }`}
+                    >
+                      {ratio}
+                    </button>
+                  )
+                })}
+              </div>
+            ) : hasRatioCatalog ? (
+              <p
+                data-testid="image-ratio-empty"
+                className="text-xs text-gray-500"
+              >
+                {t('vision.noAspectRatiosSupported')}
+              </p>
+            ) : null}
+            {ratioUnsupported && (
+              <p
+                role="alert"
+                data-testid="image-ratio-unsupported"
+                className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-2.5 py-1.5"
+              >
+                {t('vision.aspectRatioUnsupported', {
+                  model: modelLabel,
+                  ratio: editedRatio,
+                })}
+              </p>
+            )}
+          </div>
+        )}
+
         <div className="space-y-2">
           <label className="text-sm font-medium text-gray-700">
-            {t('vision.referencesLabel')} ({referenceImages.length + added.length})
+            {t('vision.referencesLabel')} ({totalRefs})
           </label>
+          {refsDropped && (
+            <p
+              role="alert"
+              data-testid="image-refs-dropped-warning"
+              className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5"
+            >
+              {t('vision.referencesDropped', {
+                model: modelLabel,
+                count: totalRefs,
+              })}
+            </p>
+          )}
+          {refsTruncated && (
+            <p
+              role="alert"
+              data-testid="image-refs-truncated-warning"
+              className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5"
+            >
+              {t('vision.referencesTruncated', {
+                model: modelLabel,
+                max: maxRefs,
+                count: totalRefs,
+              })}
+            </p>
+          )}
+          {!refsDropped && totalRefs === 0 && refsUnsupported && (
+            <p
+              data-testid="image-refs-unsupported-hint"
+              className="text-xs text-gray-500"
+            >
+              {t('vision.referencesUnsupportedHint', { model: modelLabel })}
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
-            {referenceImages.map((ref, i) => (
-              <a
-                key={`r-${i}`}
-                href={ref.startsWith('http') ? ref : previewUrl(taskId, ref)}
-                target="_blank"
-                rel="noreferrer"
-                title={ref}
-              >
-                <img src={previewUrl(taskId, ref)} alt="" className={thumbClass} />
-              </a>
-            ))}
-            {added.map((a, i) => (
-              <a key={`a-${i}`} href={a.url} target="_blank" rel="noreferrer" title={a.path}>
-                <img src={a.url} alt="" className={`${thumbClass} ring-2 ring-indigo-300`} />
-              </a>
-            ))}
+            {referenceImages.map((ref, i) => {
+              const dimmed =
+                refsDropped ||
+                (refsTruncated && typeof maxRefs === 'number' && i >= maxRefs)
+              return (
+                <a
+                  key={`r-${i}`}
+                  href={ref.startsWith('http') ? ref : previewUrl(taskId, ref)}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={ref}
+                >
+                  <img
+                    src={previewUrl(taskId, ref)}
+                    alt=""
+                    className={`${thumbClass}${dimmed ? ' opacity-45' : ''}`}
+                  />
+                </a>
+              )
+            })}
+            {added.map((a, i) => {
+              const overallIdx = referenceImages.length + i
+              const dimmed =
+                refsDropped ||
+                (refsTruncated &&
+                  typeof maxRefs === 'number' &&
+                  overallIdx >= maxRefs)
+              return (
+                <a
+                  key={`a-${i}`}
+                  href={a.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={a.path}
+                >
+                  <img
+                    src={a.url}
+                    alt=""
+                    className={`${thumbClass} ring-2 ring-indigo-300${dimmed ? ' opacity-45' : ''}`}
+                  />
+                </a>
+              )
+            })}
           </div>
 
-          {!resolved && (
+          {!resolved && !refsUnsupported && (
             <div
               data-testid="image-ref-dropzone"
               onDragOver={e => { e.preventDefault(); setDragOver(true) }}
@@ -199,7 +379,9 @@ export function ImageRequestCard({
           <button
             data-testid="image-confirm-btn"
             onClick={() => decide('confirm')}
-            disabled={busy || uploading || !editedPrompt.trim()}
+            disabled={
+              busy || uploading || !editedPrompt.trim() || ratioUnsupported
+            }
             className="px-5 py-2 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
           >
             {t('vision.confirmGenerate')}

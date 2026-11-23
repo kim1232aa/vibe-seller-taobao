@@ -67,7 +67,7 @@ export interface TasksViewProps {
   selectAnswer: (questionText: string, answer: string) => void
   toggleOtherInput: (questionText: string) => void; setOtherAnswer: (questionText: string, text: string) => void
   submitAllAnswers: (overrideAnswers?: Record<string, string>) => void
-  submitImageDecision: (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[]) => void
+  submitImageDecision: (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[], aspectRatio?: string, provider?: string) => void
   sendChatMessage: () => Promise<void> | void
   setSelectedTask: React.Dispatch<React.SetStateAction<Task | null>>
   setTasks: React.Dispatch<React.SetStateAction<Task[]>>

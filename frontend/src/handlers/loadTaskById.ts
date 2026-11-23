@@ -87,6 +87,7 @@ export async function loadTaskById(taskId: string, deps: LoadTaskDeps): Promise<
   type PendingImage = {
     pending?: boolean; request_id: string; prompt?: string; model?: string
     models?: ImageModelOption[]; reference_images?: string[]; output_name?: string; kind?: string
+    aspect_ratio?: string; provider?: string
   }
   // A failed piece fails the load: substituting [] / null opened the
   // task with an EMPTY conversation (or without its pending question)
@@ -138,9 +139,11 @@ export async function loadTaskById(taskId: string, deps: LoadTaskDeps): Promise<
       imageRequest: {
         requestId: pendingImg.request_id,
         prompt: pendingImg.prompt || '',
-        model: pendingImg.model || 'nano-banana-pro',
+        model: pendingImg.model || pendingImg.models?.[0]?.id || 'nano-banana-pro',
         models: pendingImg.models || [],
         referenceImages: pendingImg.reference_images || [],
+        aspectRatio: pendingImg.aspect_ratio || undefined,
+        provider: pendingImg.provider || undefined,
         outputName: pendingImg.output_name,
         kind: pendingImg.kind,
         resolved: false,

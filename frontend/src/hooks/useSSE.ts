@@ -457,9 +457,11 @@ export function useSSE({
               imageRequest: {
                 requestId: data.request_id,
                 prompt: data.prompt || '',
-                model: data.model || 'nano-banana-pro',
+                model: data.model || data.models?.[0]?.id || 'nano-banana-pro',
                 models: data.models || [],
                 referenceImages: data.reference_images || [],
+                aspectRatio: data.aspect_ratio || undefined,
+                provider: data.provider || undefined,
                 outputName: data.output_name,
                 kind: data.kind,
                 resolved: false,

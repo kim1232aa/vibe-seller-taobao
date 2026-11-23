@@ -251,6 +251,9 @@ export interface ImageModelOption {
   usd: number
   cny: number
   default?: boolean
+  aspect_ratios?: string[]
+  supports_references?: boolean
+  max_references?: number
 }
 
 // ─── Conversation stream types ───────────────────────
@@ -293,6 +296,8 @@ export interface ConversationItem {
     model: string
     models: ImageModelOption[]
     referenceImages: string[]
+    aspectRatio?: string
+    provider?: string
     outputName?: string
     kind?: string
     resolved?: boolean

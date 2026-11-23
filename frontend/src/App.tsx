@@ -462,7 +462,7 @@ export default function App() {
   const toggleOtherInput = (questionText: string) => { setShowOtherInput(prev => { const show = !prev[questionText]; if (show) { setSelectedAnswers(p => { const n = { ...p }; delete n[questionText]; return n }) } else { setOtherInputs(p => ({ ...p, [questionText]: '' })); setSelectedAnswers(p => { const n = { ...p }; delete n[questionText]; return n }) } return { ...prev, [questionText]: show } }) }
   const setOtherAnswer = (questionText: string, text: string) => { setOtherInputs(prev => ({ ...prev, [questionText]: text })); if (text.trim()) { setSelectedAnswers(prev => ({ ...prev, [questionText]: text.trim() })) } else { setSelectedAnswers(prev => { const n = { ...prev }; delete n[questionText]; return n }) } }
   const submitAllAnswers = async (overrideAnswers?: Record<string, string>) => { if (!selectedTask || !pendingQuestions) return; const answers = overrideAnswers || selectedAnswers; const id = selectedTask.id; await api.post(`/api/tasks/${id}/questions/answer`, { request_id: pendingQuestions.request_id, answers }); if (!isOpen(id)) return; setPendingQuestions(null); setSelectedAnswers({}); setOtherInputs({}); setShowOtherInput({}) }
-  const submitImageDecision = async (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[] = []) => {
+  const submitImageDecision = async (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[] = [], aspectRatio?: string, provider?: string) => {
     if (!selectedTask) return
     // Optimistically mark the card resolved so its controls disable at
     // once; a confirm also gets the inline image via the image_generated
@@ -472,7 +472,11 @@ export default function App() {
         ? { ...it, imageRequest: { ...it.imageRequest!, resolved: true } }
         : it))
     try {
-      await api.post(`/api/tasks/${selectedTask.id}/image/confirm`, { request_id: requestId, action, prompt, model, added_references: addedReferences })
+      await api.post(`/api/tasks/${selectedTask.id}/image/confirm`, {
+        request_id: requestId, action, prompt, model, added_references: addedReferences,
+        ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+        ...(provider ? { provider } : {}),
+      })
     } catch { /* the tool call will time out server-side if unresolved */ }
   }
   // One in-flight guard per task: a send on B is not blocked by A's.
