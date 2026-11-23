@@ -1,10 +1,11 @@
 """Unit tests for the Taobao keepalive scheduler (offline, injected time)."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 import sys
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -15,6 +16,7 @@ from app.browser import (
     taobao_auth,
 )
 from app.scheduler import cron, taobao_keepalive as tk
+from app.utils import timezone as tz_mod
 
 pytestmark = pytest.mark.unit
 
@@ -55,6 +57,12 @@ def _taobao_cookie(
 def state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(tk, '_KEEPALIVE_DIR', tmp_path / 'ka')
     return tmp_path / 'ka'
+
+
+@pytest.fixture(autouse=True)
+def default_server_timezone(monkeypatch):
+    if hasattr(tk, 'get_server_timezone'):
+        monkeypatch.setattr(tk, 'get_server_timezone', lambda: 'UTC')
 
 
 class TestSlotDue:
@@ -565,3 +573,149 @@ class TestManagerTaobaoPlatforms:
 
     def test_no_platforms_yields_empty(self):
         assert cookie_vault.store_taobao_platforms(None) == []
+
+
+class TestKeepaliveTimezone:
+    def test_slots_land_at_10_00_local_and_ignore_wrong_utc_hour(
+        self, monkeypatch
+    ):
+        # Exercise the real get_server_timezone() -> tzlocal plumbing.
+        monkeypatch.setattr(
+            tk, 'get_server_timezone', tz_mod.get_server_timezone, raising=False
+        )
+        monkeypatch.setattr(
+            tz_mod, 'get_localzone_name', lambda: 'Asia/Shanghai'
+        )
+        state = tk.CheckState('s-sh', 'taobao')
+        # 02:00:30 UTC == 10:00:30 Asia/Shanghai -> inside 10:00 grace window.
+        shanghai_morning_utc = datetime(2026, 11, 23, 2, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, shanghai_morning_utc, state) is True
+        # 10:00:30 UTC == 18:00:30 Asia/Shanghai -> wrong local hour, must not fire.
+        wrong_utc_hour = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, wrong_utc_hour, state) is False
+
+    async def test_sweep_utc_run_does_not_fire_at_wrong_hour(self):
+        store = _Store('s-tz', ['taobao'])
+        opened = []
+
+        async def open_tab(url):
+            opened.append(url)
+            raise AssertionError('must not open tab outside local slot')
+
+        async def open_tab_for(s, platform):
+            return open_tab
+
+        # 10:00:30 UTC is 18:00:30 in Asia/Shanghai -> skipped.
+        wrong_utc = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        results = await tk.sweep_due_stores(
+            [store], open_tab_for, now=wrong_utc, timezone='Asia/Shanghai'
+        )
+        assert results == []
+        assert opened == []
+
+        # 02:00:30 UTC is 10:00:30 in Asia/Shanghai -> fires and marks 10:00 local.
+        async def open_tab_none(s, platform):
+            return None
+
+        right_utc = datetime(2026, 11, 23, 2, 0, 30, tzinfo=UTC)
+        results = await tk.sweep_due_stores(
+            [store], open_tab_none, now=right_utc, timezone='Asia/Shanghai'
+        )
+        assert len(results) == 1
+        assert results[0].last_slot_day == '2026-11-23'
+        assert results[0].last_slot_hhmm == '10:00'
+
+    async def test_sweep_without_explicit_now_uses_server_timezone(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            tk, 'get_server_timezone', lambda: 'Asia/Shanghai', raising=False
+        )
+        seen_tz = []
+        fixed_utc = datetime(2026, 11, 23, 2, 0, 30, tzinfo=UTC)
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                seen_tz.append(tz)
+                if tz is None:
+                    return fixed_utc.replace(tzinfo=None)
+                return fixed_utc.astimezone(tz)
+
+        monkeypatch.setattr(tk, 'datetime', _FakeDatetime)
+        store = _Store('s-now', ['taobao'])
+
+        async def open_tab_for(s, platform):
+            return None
+
+        results = await tk.sweep_due_stores([store], open_tab_for)
+        assert seen_tz == [ZoneInfo('Asia/Shanghai')]
+        assert len(results) == 1
+        assert results[0].last_slot_day == '2026-11-23'
+        assert results[0].last_slot_hhmm == '10:00'
+
+    async def test_marked_at_most_once_per_local_day_across_dst_free_boundary(
+        self,
+    ):
+        # Pacific/Honolulu (UTC-10, DST-free): slot index 8 is 14:00 local,
+        # which equals 00:00 UTC of the NEXT UTC calendar day.
+        honolulu = 'Pacific/Honolulu'
+        store = _Store('s-hnl', ['taobao'])
+
+        async def open_tab_for(s, platform):
+            return None
+
+        # Pre-seed 8 dummy stores so index 8 lands at 14:00 local.
+        stores = [_Store(f's-{i:02d}', []) for i in range(8)] + [store]
+        assert tk.store_slot_index(store, stores) == 8
+
+        # Nov 23 14:00:30-10:00 == Nov 24 00:00:30 UTC
+        day1_utc = datetime(2026, 11, 24, 0, 0, 30, tzinfo=UTC)
+        first = await tk.sweep_due_stores(
+            stores, open_tab_for, now=day1_utc, timezone=honolulu
+        )
+        assert len(first) == 1
+        assert first[0].last_slot_day == '2026-11-23'
+        assert first[0].last_slot_hhmm == '14:00'
+
+        # Re-check 30s later (still Nov 23 14:01-10): must not fire twice.
+        again = await tk.sweep_due_stores(
+            stores,
+            open_tab_for,
+            now=day1_utc + timedelta(seconds=30),
+            timezone=honolulu,
+        )
+        assert again == []
+
+        # Asia/Shanghai (UTC+8, DST-free): 18:00 UTC Nov 23 is 02:00 Nov 24 local.
+        marked_sh = tk.mark_ran(
+            tk.CheckState('s-sh', 'taobao'),
+            datetime(2026, 11, 23, 18, 0, 30, tzinfo=UTC),
+            timezone='Asia/Shanghai',
+        )
+        assert marked_sh.last_slot_day == '2026-11-24'
+        assert marked_sh.last_slot_hhmm == '02:00'
+        # Already marked for local day 2026-11-24 -> 10:00 local on Nov 24 skips.
+        assert (
+            tk.slot_due(
+                0,
+                datetime(2026, 11, 24, 2, 0, 30, tzinfo=UTC),
+                marked_sh,
+                timezone='Asia/Shanghai',
+            )
+            is False
+        )
+        # Next local day (Nov 25 10:00+08:00 == Nov 25 02:00 UTC) fires once.
+        assert (
+            tk.slot_due(
+                0,
+                datetime(2026, 11, 25, 2, 0, 30, tzinfo=UTC),
+                marked_sh,
+                timezone='Asia/Shanghai',
+            )
+            is True
+        )
+
+    def test_invalid_tzlocal_name_falls_back_to_utc(self, monkeypatch):
+        monkeypatch.setattr(tz_mod, 'get_localzone_name', lambda: 'Bad/Zone')
+        assert tz_mod.get_server_timezone() == 'UTC'

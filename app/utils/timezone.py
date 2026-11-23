@@ -7,6 +7,7 @@ build APScheduler triggers).
 """
 
 import logging
+from zoneinfo import ZoneInfo
 
 from tzlocal import get_localzone_name
 
@@ -23,6 +24,7 @@ def get_server_timezone() -> str:
     try:
         name = get_localzone_name()
         if name:
+            ZoneInfo(name)
             return name
     except Exception:
         logger.debug('Failed to resolve server timezone', exc_info=True)

@@ -4,12 +4,17 @@ import base64
 import ctypes
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from app.browser import cookie_vault as vault, port_ownership as ownership
+from app.browser import (
+    chrome as chrome_mod,
+    cookie_vault as vault,
+    port_ownership as ownership,
+)
 from app.browser.taobao_auth import platform_of
 
 pytestmark = pytest.mark.unit
@@ -130,10 +135,129 @@ async def test_cookie_vault_refuses_profile_and_file_symlink_escapes(tmp_path):
     with pytest.raises(vault.VaultUnavailableError, match='profile root'):
         await c.load(root / 'linked', spec)
     (root / 'store').mkdir()
-    symlink_or_skip(root / 'store' / '.vibe-session-cookies.v1', target)
+    symlink_or_skip(root / 'store' / '.vibe-session-cookies-taobao.v1', target)
     with pytest.raises(vault.VaultUnavailableError):
         await c.save(root / 'store', spec, [cookie()])
     assert target.read_bytes() == b'unchanged'
+
+
+async def test_multiple_platforms_in_same_profile_do_not_overwrite(
+    cookie_vault, tmp_path
+):
+    store = tmp_path / 'store-one'
+    taobao = platform_of('taobao')
+    tmall = platform_of('tmall')
+    ali1688 = platform_of('ali1688')
+    tb_cookies = [cookie('unb', 'tb-unb-value', domain='.taobao.com')]
+    tmall_cookies = [cookie('unb', 'tmall-unb-value', domain='.tmall.com')]
+    ali_cookies = [cookie('_nk_', 'ali-nk-value', domain='.1688.com')]
+
+    assert await cookie_vault.save(store, taobao, tb_cookies) == 1
+    assert await cookie_vault.save(store, tmall, tmall_cookies) == 1
+    assert await cookie_vault.save(store, ali1688, ali_cookies) == 1
+
+    assert await cookie_vault.load(store, taobao) == tb_cookies
+    assert await cookie_vault.load(store, tmall) == tmall_cookies
+    assert await cookie_vault.load(store, ali1688) == ali_cookies
+
+    # Empty snapshot for one platform must not overwrite its own or others' jars.
+    assert await cookie_vault.save(store, tmall, []) == 0
+    assert await cookie_vault.load(store, taobao) == tb_cookies
+    assert await cookie_vault.load(store, tmall) == tmall_cookies
+
+
+async def test_per_platform_symlink_escape_refused_even_with_valid_key(
+    cookie_vault, tmp_path
+):
+    outside = tmp_path / 'outside.bin'
+    outside.write_bytes(b'unchanged')
+    store = tmp_path / 'store-sym'
+    store.mkdir()
+    symlink_or_skip(store / '.vibe-session-cookies-tmall.v1', outside)
+    with pytest.raises(vault.VaultUnavailableError, match='redirected'):
+        await cookie_vault.save(
+            store, platform_of('tmall'), [cookie(domain='.tmall.com')]
+        )
+    assert outside.read_bytes() == b'unchanged'
+
+
+async def test_chrome_snapshot_and_restore_multiple_platforms_keep_both(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(chrome_mod, 'PROFILES_DIR', tmp_path)
+    monkeypatch.setattr(sys, 'platform', 'linux', raising=False)
+    monkeypatch.setenv('VIBE_COOKIE_VAULT_KEY', 'ef' * 32)
+    profile = tmp_path / 's-multi'
+    profile.mkdir()
+
+    stop_jar = [
+        cookie('unb', 'tb-unb', domain='.taobao.com'),
+        cookie('cookie2', 'tmall-c2', domain='.tmall.com'),
+        cookie('_nk_', 'ali-nk', domain='.1688.com'),
+    ]
+    set_calls = []
+
+    class _Page:
+        pass
+
+    class _StopSession:
+        async def send(self, method, params):
+            if method == 'Storage.getCookies':
+                return {'cookies': stop_jar}
+            return {}
+
+    class _StartSession:
+        def __init__(self):
+            self._live: list[dict] = []
+
+        async def send(self, method, params):
+            if method == 'Storage.getCookies':
+                return {'cookies': list(self._live)}
+            if method == 'Storage.setCookies':
+                set_calls.append(params['cookies'])
+                self._live.extend(params['cookies'])
+                return {}
+            return {}
+
+    class _StopCtx:
+        pages = [_Page()]
+
+        async def new_cdp_session(self, page):
+            return _StopSession()
+
+    class _StartCtx:
+        pages = [_Page()]
+
+        def __init__(self):
+            self._sess = _StartSession()
+
+        async def new_cdp_session(self, page):
+            return self._sess
+
+    cfg = {
+        'taobao_platforms': ['taobao', 'tmall', 'ali1688'],
+        'store_slug': 's-multi',
+    }
+    await chrome_mod.snapshot_taobao_cookies(_StopCtx(), cfg)
+
+    v = vault.CookieVault(tmp_path)
+    assert {
+        c['name'] for c in await v.load(profile, platform_of('taobao'))
+    } == {
+        'unb',
+        'cookie2',
+    }
+    assert {c['name'] for c in await v.load(profile, platform_of('tmall'))} == {
+        'unb',
+        'cookie2',
+    }
+    assert {
+        c['name'] for c in await v.load(profile, platform_of('ali1688'))
+    } == {'unb', '_nk_'}
+
+    await chrome_mod.restore_taobao_cookies(_StartCtx(), cfg)
+    restored_names = {c['name'] for batch in set_calls for c in batch}
+    assert restored_names == {'unb', 'cookie2', '_nk_'}
 
 
 async def test_credential_vault_encrypted_crud_and_account_isolation(

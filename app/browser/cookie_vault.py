@@ -30,7 +30,7 @@ from app.browser.taobao_auth import (
 
 _MAGIC = b'VIBE-AES256-GCM\x01'
 _KEY_FILE = '.vibe-cookie-vault.key'
-_COOKIE_FILE = '.vibe-session-cookies.v1'
+_SAFE_PLATFORM_ID = re.compile(r'^[a-z0-9][a-z0-9_-]*$')
 _KEY_ENV = 'VIBE_COOKIE_VAULT_KEY'
 _KEYCHAIN_MISSING = (-25300) % 256  # errSecItemNotFound is an 8-bit exit code.
 _KEYCHAIN_ACCOUNT = 'vibe-seller'
@@ -308,6 +308,15 @@ def _filtered(cookies: Iterable[Cookie], spec: PlatformSpec) -> list[dict]:
     return kept
 
 
+def _cookie_file(spec: PlatformSpec) -> str:
+    if not isinstance(spec.id, str) or not spec.id.strip():
+        raise ValueError('A nonempty platform ID is required')
+    if _SAFE_PLATFORM_ID.fullmatch(spec.id):
+        return f'.vibe-session-cookies-{spec.id}.v1'
+    digest = hashlib.sha256(spec.id.encode('utf-8')).hexdigest()[:16]
+    return f'.vibe-session-cookies-h-{digest}.v1'
+
+
 class CookieVault:
     """Encrypted cookie jar confined to a child of the managed profile root."""
 
@@ -318,6 +327,7 @@ class CookieVault:
     def _entry(
         self, profile_dir: Path, spec: PlatformSpec
     ) -> tuple[Path, Path, bytes]:
+        cookie_file = _cookie_file(spec)
         try:
             root = self._root.resolve()
             profile = Path(profile_dir).resolve()
@@ -328,7 +338,7 @@ class CookieVault:
                     name = name.casefold()
                 return (
                     root,
-                    _direct_file(profile, _COOKIE_FILE),
+                    _direct_file(profile, cookie_file),
                     _aad(
                         'cookies',
                         name,
