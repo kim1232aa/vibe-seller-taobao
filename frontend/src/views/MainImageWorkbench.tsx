@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { main34Api } from '../api'
 import type {
@@ -62,11 +62,15 @@ export function MainImageWorkbench({
     readback_failed: 0,
     done: 0,
   })
+  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+
+  // User visible alert / message banner
+  const [bannerNotice, setBannerNotice] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null)
 
   // Dialog/Panel states
   const [reviewItem, setReviewItem] = useState<Main34Item | null>(null)
@@ -83,10 +87,27 @@ export function MainImageWorkbench({
   const [rejectNote, setRejectNote] = useState('')
   const [submittingReview, setSubmittingReview] = useState(false)
 
-  // Track items requiring manual intervention from writeback response
-  const [manualRequiredItems, setManualRequiredItems] = useState<Record<string, boolean>>({})
+  // AbortController ref for in-flight queries
+  const abortCtrlRef = useRef<AbortController | null>(null)
+
+  // Reset filter/selection when switching stores
+  useEffect(() => {
+    setSelectedIds(new Set())
+    setStatusFilter('all')
+    setSearchQuery('')
+    setBannerNotice(null)
+    setReviewItem(null)
+    setEvidenceItem(null)
+    setReasonItem(null)
+  }, [store.id])
 
   const loadData = useCallback(async (filter?: string, query?: string) => {
+    if (abortCtrlRef.current) {
+      abortCtrlRef.current.abort()
+    }
+    const ctrl = new AbortController()
+    abortCtrlRef.current = ctrl
+
     try {
       setLoading(true)
       const targetFilter = filter !== undefined ? filter : statusFilter
@@ -95,66 +116,110 @@ export function MainImageWorkbench({
         status: targetFilter !== 'all' ? targetFilter : undefined,
         q: targetQuery || undefined,
       })
-      if (res) {
+      if (!ctrl.signal.aborted && res) {
         if (Array.isArray(res.items)) {
           setItems(res.items)
         }
         if (res.counts) {
           setCounts(res.counts)
         }
+        if (res.last_scanned_at) {
+          setLastScannedAt(res.last_scanned_at)
+        }
       }
-    } catch (err) {
-      console.error('Failed to load 3:4 workbench data:', err)
+    } catch (err: unknown) {
+      if (!ctrl.signal.aborted) {
+        console.error('Failed to load 3:4 workbench data:', err)
+        const msg = err instanceof Error ? err.message : String(err)
+        setBannerNotice({ type: 'error', text: msg })
+      }
     } finally {
-      setLoading(false)
+      if (!ctrl.signal.aborted) {
+        setLoading(false)
+      }
     }
   }, [store.id, statusFilter, searchQuery])
 
   useEffect(() => {
     loadData(statusFilter, searchQuery)
+    return () => {
+      if (abortCtrlRef.current) {
+        abortCtrlRef.current.abort()
+      }
+    }
   }, [loadData, statusFilter, searchQuery])
 
   const handleScan = async () => {
     try {
       setScanning(true)
-      await main34Api.scan(store.id)
+      setBannerNotice(null)
+      const res = await main34Api.scan(store.id)
+      if (res && res.gate_resolution === 'human_required') {
+        setBannerNotice({
+          type: 'info',
+          text: res.detail || t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要滑块验证或人工确认，系统已为您准备好合规图片：'),
+        })
+      }
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to scan store images:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setScanning(false)
     }
   }
 
+  // 1. Initial generation uses /generate; Retrying rejected items uses /retry
   const handleGenerateOrRetry = async (item: Main34Item) => {
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
-      await main34Api.retry(store.id, item.item_id)
+      setBannerNotice(null)
+      if (item.status === 'missing_3_4' || item.status === 'unscanned') {
+        await main34Api.generate(store.id, item.item_id)
+      } else {
+        await main34Api.retry(store.id, item.item_id)
+      }
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to generate/retry item:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
   }
 
+  // Batch generation loops single-item calls matching M14 transitions
   const handleBatchGenerate = async () => {
     if (selectedIds.size === 0) return
     try {
       setLoading(true)
+      setBannerNotice(null)
       const selectedItems = items.filter(i => selectedIds.has(i.id))
-      // Sequential/parallel single-item retry calls (M14 has no /candidates/batch endpoint)
+      const errors: string[] = []
       await Promise.all(
-        selectedItems.map(item =>
-          main34Api.retry(store.id, item.item_id).catch(err => {
-            console.error(`Failed to retry item ${item.item_id}:`, err)
-          }),
-        ),
+        selectedItems.map(async item => {
+          try {
+            if (item.status === 'missing_3_4' || item.status === 'unscanned') {
+              await main34Api.generate(store.id, item.item_id)
+            } else if (item.status === 'ai_rejected' || item.status === 'human_rejected' || item.status === 'skipped') {
+              await main34Api.retry(store.id, item.item_id)
+            }
+          } catch (e: unknown) {
+            errors.push(`${item.item_id}: ${e instanceof Error ? e.message : String(e)}`)
+          }
+        }),
       )
+      if (errors.length > 0) {
+        setBannerNotice({ type: 'error', text: errors.slice(0, 3).join('; ') })
+      }
       setSelectedIds(new Set())
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to batch generate:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setLoading(false)
     }
@@ -164,15 +229,21 @@ export function MainImageWorkbench({
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
+      setBannerNotice(null)
       const res = await main34Api.writeback(store.id, item.item_id, {
         candidate_id: candidate?.candidate_id || candidate?.id,
       })
       if (res && res.gate_resolution === 'human_required') {
-        setManualRequiredItems(prev => ({ ...prev, [item.id]: true }))
+        setBannerNotice({
+          type: 'info',
+          text: res.gate?.detail || t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要滑块验证或人工确认，系统已为您准备好合规图片：'),
+        })
       }
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to write back to Qianniu:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
@@ -182,12 +253,21 @@ export function MainImageWorkbench({
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
     try {
       setActionLoading(prev => ({ ...prev, [item.id]: true }))
-      await main34Api.readback(store.id, item.item_id, {
+      setBannerNotice(null)
+      const res = await main34Api.readback(store.id, item.item_id, {
         candidate_id: candidate?.candidate_id || candidate?.id,
       })
+      if (res && res.readback_status === 'mismatch') {
+        setBannerNotice({
+          type: 'error',
+          text: res.writeback?.error || t('mainImageWorkbench.honest.readbackFailedDesc', '千牛页面读取到的图片与上传候选图不一致或未生效，已保留现场证据，禁止自动重复上传以防损坏商品数据。'),
+        })
+      }
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to readback from Qianniu:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setActionLoading(prev => ({ ...prev, [item.id]: false }))
     }
@@ -204,6 +284,7 @@ export function MainImageWorkbench({
     const candidate = reviewItem.latest_candidate || reviewItem.current_candidate || reviewItem.candidates?.[0]
     try {
       setSubmittingReview(true)
+      setBannerNotice(null)
       await main34Api.submitHumanReview(store.id, reviewItem.item_id, {
         decision,
         note: rejectNote || undefined,
@@ -212,8 +293,10 @@ export function MainImageWorkbench({
       })
       setReviewItem(null)
       await loadData()
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Failed to submit human review:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setBannerNotice({ type: 'error', text: msg })
     } finally {
       setSubmittingReview(false)
     }
@@ -257,18 +340,14 @@ export function MainImageWorkbench({
     { key: 'readback_failed', label: t('mainImageWorkbench.filters.readback_failed', '失败') },
   ]
 
+  // 8. lastScannedText uses response last_scanned_at first
   const lastScannedText = useMemo(() => {
-    const itemScan = items.find(i => i.last_scanned_at)?.last_scanned_at
-    if (itemScan) return formatDate(itemScan)
-    return formatDate(store.updated_at)
-  }, [items, store.updated_at])
+    return formatDate(lastScannedAt || store.updated_at)
+  }, [lastScannedAt, store.updated_at])
 
   const renderStatusBadge = (item: Main34Item) => {
-    const isHumanRequired =
-      manualRequiredItems[item.id] ||
-      item.latest_writeback?.status === 'HUMAN_REQUIRED' ||
-      item.latest_writeback?.error?.toLowerCase().includes('slider') ||
-      item.last_error?.toLowerCase().includes('human_required')
+    // 2. Persisted gate_resolution check instead of volatile state
+    const isHumanRequired = item.latest_writeback?.gate_resolution === 'human_required'
 
     switch (item.status) {
       case 'unscanned':
@@ -316,11 +395,10 @@ export function MainImageWorkbench({
   const renderActionButtons = (item: Main34Item) => {
     const isBusy = actionLoading[item.id] || false
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-    const isHumanRequired =
-      manualRequiredItems[item.id] ||
-      item.latest_writeback?.status === 'HUMAN_REQUIRED' ||
-      item.latest_writeback?.error?.toLowerCase().includes('slider') ||
-      item.last_error?.toLowerCase().includes('human_required')
+    // 2. Persisted gate_resolution
+    const isHumanRequired = item.latest_writeback?.gate_resolution === 'human_required'
+    // 10. Read task_id from candidate
+    const taskId = candidate?.task_id
 
     return (
       <div className="flex items-center gap-1.5 flex-wrap">
@@ -336,12 +414,16 @@ export function MainImageWorkbench({
         )}
 
         {item.status === 'generating' && (
-          <button
-            onClick={() => (candidate?.task_id || item.task_id) && onOpenTask?.((candidate?.task_id || item.task_id)!)}
-            className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200"
-          >
-            {t('mainImageWorkbench.actions.viewTask', '查看任务')}
-          </button>
+          taskId ? (
+            <button
+              onClick={() => onOpenTask?.(taskId)}
+              className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200"
+            >
+              {t('mainImageWorkbench.actions.viewTask', '查看任务')}
+            </button>
+          ) : (
+            <span className="text-xs text-blue-600 animate-pulse">{t('mainImageWorkbench.status.generating', '生成中')}</span>
+          )
         )}
 
         {item.status === 'ai_reviewing' && (
@@ -402,7 +484,7 @@ export function MainImageWorkbench({
             {isHumanRequired && (
               <>
                 <a
-                  href={candidate?.download_url || candidate?.image_path}
+                  href={item.latest_writeback?.download_url || candidate?.download_url || candidate?.image_path}
                   download={`taobao_3x4_${item.item_id}.png`}
                   target="_blank"
                   rel="noreferrer"
@@ -411,7 +493,7 @@ export function MainImageWorkbench({
                   {t('mainImageWorkbench.actions.downloadImage', '下载图片')}
                 </a>
                 <a
-                  href={DEFAULT_MANUAL_UPLOAD_URL}
+                  href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
                   target="_blank"
                   rel="noreferrer"
                   className="px-2 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded border border-gray-200 hover:bg-gray-200"
@@ -432,24 +514,30 @@ export function MainImageWorkbench({
 
         {/* Clear two-step guide for pending_publish: Step 1 publish on Qianniu, Step 2 readback */}
         {item.status === 'pending_publish' && (
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <a
-              href={DEFAULT_MANUAL_UPLOAD_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="px-2.5 py-1 text-xs font-medium bg-amber-500 text-white rounded hover:bg-amber-600 flex items-center gap-1"
-            >
-              <span>↗</span>
-              {t('mainImageWorkbench.actions.goToQianniuPublish', '前往千牛发布')}
-            </a>
-            <button
-              data-testid="action-publish-btn"
-              onClick={() => handleReadback(item)}
-              disabled={isBusy}
-              className="px-2.5 py-1 text-xs font-medium bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50"
-            >
-              {isBusy ? t('mainImageWorkbench.actions.publishing', '正在回读…') : t('mainImageWorkbench.actions.confirmPublishedAndReadback', '已发布，验证回读')}
-            </button>
+          <div className="flex flex-col gap-1 w-full">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <a
+                href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="px-2.5 py-1 text-xs font-medium bg-amber-500 text-white rounded hover:bg-amber-600 flex items-center gap-1"
+              >
+                <span>↗</span>
+                {t('mainImageWorkbench.actions.goToQianniuPublish', '前往千牛发布')}
+              </a>
+              <button
+                data-testid="action-publish-btn"
+                onClick={() => handleReadback(item)}
+                disabled={isBusy}
+                className="px-2.5 py-1 text-xs font-medium bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {isBusy ? t('mainImageWorkbench.actions.publishing', '正在回读…') : t('mainImageWorkbench.actions.confirmPublishedAndReadback', '已发布，验证回读')}
+              </button>
+            </div>
+            {/* 4. pendingPublishNotice rendered inline in table row instead of dead modal */}
+            <div className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-1 leading-tight mt-0.5">
+              {t('mainImageWorkbench.humanReview.pendingPublishNotice', '千牛提示：已在千牛素材位落位，请前往千牛页面点击「发布」，确认生效后再点击「已发布，验证回读」。未发布直接刷新会导致落位丢失！')}
+            </div>
           </div>
         )}
 
@@ -492,6 +580,27 @@ export function MainImageWorkbench({
 
   return (
     <div className={`flex flex-col h-full bg-gray-50 overflow-y-auto ${className}`}>
+      {/* User-visible error/info alert banner */}
+      {bannerNotice && (
+        <div
+          className={`p-3 border-b text-xs flex items-center justify-between shrink-0 ${
+            bannerNotice.type === 'error'
+              ? 'bg-red-50 border-red-200 text-red-800'
+              : bannerNotice.type === 'success'
+                ? 'bg-green-50 border-green-200 text-green-800'
+                : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+          }`}
+        >
+          <span>{bannerNotice.text}</span>
+          <button
+            onClick={() => setBannerNotice(null)}
+            className="text-gray-400 hover:text-gray-700 font-bold ml-2 text-sm leading-none"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* 5.2 Header */}
       <div className="bg-white border-b border-gray-200 p-4 shrink-0">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -617,7 +726,7 @@ export function MainImageWorkbench({
                 <th className="py-3 px-3">{t('mainImageWorkbench.table.originalImages', '原 1:1 主图')}</th>
                 <th className="py-3 px-3">{t('mainImageWorkbench.table.candidateImage', '候选 3:4')}</th>
                 <th className="py-3 px-3 w-40">{t('mainImageWorkbench.table.status', '状态')}</th>
-                <th className="py-3 px-3 w-48">{t('mainImageWorkbench.table.actions', '操作')}</th>
+                <th className="py-3 px-3 w-52">{t('mainImageWorkbench.table.actions', '操作')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
@@ -674,7 +783,7 @@ export function MainImageWorkbench({
                         </div>
                       </td>
 
-                      {/* Source 1:1 Images (thumbnails) */}
+                      {/* Source 1:1 Images (thumbnails) with localized alt */}
                       <td className="py-3 px-3 align-middle">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {item.source_images && item.source_images.length > 0 ? (
@@ -685,7 +794,7 @@ export function MainImageWorkbench({
                                 <img
                                   key={idx}
                                   src={url}
-                                  alt={`1:1-${idx}`}
+                                  alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
                                   className="w-10 h-10 object-cover rounded border border-gray-200 bg-gray-100 shrink-0"
                                 />
                               )
@@ -696,14 +805,14 @@ export function MainImageWorkbench({
                         </div>
                       </td>
 
-                      {/* Current Candidate 3:4 Image & Slot State */}
+                      {/* Current Candidate 3:4 Image & Slot State with localized alt */}
                       <td className="py-3 px-3 align-middle">
                         <div className="flex items-center gap-2">
                           {candidate?.download_url || candidate?.image_url || candidate?.image_path ? (
                             <div className="relative group w-12 h-16 rounded overflow-hidden border border-gray-300 bg-gray-100 shadow-sm shrink-0">
                               <img
                                 src={candidate.download_url || candidate.image_url || candidate.image_path}
-                                alt="3:4 candidate"
+                                alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
                                 className="w-full h-full object-cover"
                               />
                               {item.status === 'pending_human_review' && (
@@ -815,14 +924,9 @@ export function MainImageWorkbench({
                     <span>ℹ</span>
                     <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，尺寸 ≥ 200px')}</span>
                   </div>
-                  {reviewItem.status === 'pending_publish' && (
-                    <div className="text-amber-700 text-[10px]">
-                      {t('mainImageWorkbench.humanReview.pendingPublishNotice', '千牛提示：已在千牛素材位落位，请前往千牛页面点击「发布」，确认生效后再点击「已发布，验证回读」。未发布直接刷新会导致落位丢失！')}
-                    </div>
-                  )}
                 </div>
 
-                {/* Images comparison: 1:1 original vs 3:4 candidate */}
+                {/* Images comparison: 1:1 original vs 3:4 candidate with localized alt */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
                   <div>
                     <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.originalSection', '原 1:1 主图（最多 5 张）')}</div>
@@ -835,7 +939,7 @@ export function MainImageWorkbench({
                             <div key={idx} className="flex flex-col items-center">
                               <img
                                 src={url}
-                                alt={`orig-${idx + 1}`}
+                                alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
                                 className="w-16 h-16 object-cover rounded border border-gray-200 bg-white"
                               />
                               <span className="text-[9px] text-gray-400 mt-0.5">#{idx + 1}</span>
@@ -856,7 +960,7 @@ export function MainImageWorkbench({
                           <div key={cand.candidate_id || cand.id || idx} className="w-16 h-22 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col shrink-0">
                             <img
                               src={cand.download_url || cand.image_url || cand.image_path}
-                              alt={`3:4-${idx + 1}`}
+                              alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
                               className="w-full h-full object-cover flex-1"
                             />
                             <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#{idx + 1}</span>
@@ -867,7 +971,7 @@ export function MainImageWorkbench({
                       <div className="w-28 h-38 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col">
                         <img
                           src={candidate.download_url || candidate.image_url || candidate.image_path}
-                          alt="Candidate 3:4"
+                          alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
                           className="w-full h-full object-cover flex-1"
                         />
                         <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#1</span>
@@ -899,6 +1003,7 @@ export function MainImageWorkbench({
                     </span>
                   </div>
 
+                  {/* 4. Only render check items when real AI vision checks exist; else show empty notice */}
                   {aiReview?.vision?.checks && aiReview.vision.checks.length > 0 ? (
                     <ul className="space-y-1 list-none pl-0">
                       {aiReview.vision.checks.map(chk => (
@@ -918,12 +1023,9 @@ export function MainImageWorkbench({
                       ))}
                     </ul>
                   ) : (
-                    <ul className="space-y-1 list-disc list-inside">
-                      <li>{t('mainImageWorkbench.humanReview.aiCheck1', '商品主体完整')}</li>
-                      <li>{t('mainImageWorkbench.humanReview.aiCheckTextMatch', '画面内文字与原图严格一致（严防错别字/乱码）')}</li>
-                      <li>{t('mainImageWorkbench.humanReview.aiCheck2', '未出现价格、联系方式、二维码')}</li>
-                      <li>{t('mainImageWorkbench.humanReview.aiCheck3', '未出现额外商品')}</li>
-                    </ul>
+                    <div className="text-purple-700 italic text-[11px]">
+                      {t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
+                    </div>
                   )}
                 </div>
 

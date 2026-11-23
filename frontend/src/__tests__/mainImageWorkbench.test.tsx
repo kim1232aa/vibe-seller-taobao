@@ -114,7 +114,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     vi.restoreAllMocks()
   })
 
-  it('the tab is hidden for a non-taobao store and shown for a taobao store, and switching from scheduled to main_image works', () => {
+  it('the tab is hidden for a non-taobao store and shown for a taobao store (including platform_countries and case-insensitivity), and switching from scheduled to main_image works', () => {
     // 1. Non-taobao store (e.g. Amazon)
     const amazonStore = makeStore({
       id: 'store-amazon',
@@ -135,11 +135,12 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     // The "主图补齐" tab must NOT be visible
     expect(screen.queryByRole('button', { name: '主图补齐' })).toBeNull()
 
-    // 2. Taobao store
+    // 2. Taobao store with uppercase / platform_countries fallback
     const taobaoStore = makeStore({
       id: 'store-tb',
       name: 'Taobao Flagship Store',
-      platforms: ['taobao'],
+      platforms: [],
+      platform_countries: { Taobao: ['CN'] },
     })
 
     const setTaskSubTabMock = vi.fn()
@@ -332,7 +333,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     })
   })
 
-  it('a HUMAN_REQUIRED writeback renders as pending rather than done with manual entry', async () => {
+  it('a HUMAN_REQUIRED writeback renders as pending rather than done with manual entry (persisted gate_resolution)', async () => {
     const store = makeStore({ id: 'tb-3', name: 'TB Store 3', platforms: ['taobao'] })
 
     const mockItem: Main34Item = {
@@ -345,7 +346,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
       status: 'pending_writeback',
       auto_retry_count: 0,
       max_auto_retries: 2,
-      last_error: 'Qianniu slider captcha requires manual intervention (human_required)',
+      last_error: 'Qianniu slider captcha requires manual intervention',
       last_scanned_at: new Date().toISOString(),
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -368,8 +369,12 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
         before_snapshot: { images_3_4: [] },
         after_snapshot: { images_3_4: [] },
         status: 'pending_writeback',
+        gate_resolution: 'human_required',
+        gate_code: 'SLIDER_CAPTCHA',
+        download_url: '/api/stores/tb-3/main-3-4/candidates/cand-999/download',
+        manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
         auto_reupload_allowed: true,
-        error: 'Qianniu slider captcha requires manual intervention (human_required)',
+        error: 'Qianniu slider captcha requires manual intervention',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       },
@@ -401,7 +406,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
 
     // Must be rendered as "待补图" status badge
     expect(screen.getByTestId('item-status-badge')).toHaveTextContent('待补图')
-    // Must be rendered with "需要人工补图" badge
+    // Must be rendered with "需要人工补图" badge from persisted gate_resolution
     expect(screen.getByTestId('human-required-badge')).toHaveTextContent('需要人工补图')
 
     // Must NOT render as "已完成"
@@ -412,7 +417,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     expect(screen.getByText('打开千牛页面')).toBeInTheDocument()
   })
 
-  it('NEEDS_HUMAN AI verdict does NOT render as pass and completed item view is read-only', async () => {
+  it('NEEDS_HUMAN AI verdict does NOT render as pass, empty AI review displays unreviewed notice, and completed item view is read-only', async () => {
     const store = makeStore({ id: 'tb-4', name: 'TB Store 4', platforms: ['taobao'] })
 
     const mockItemNeedsHuman: Main34Item = {
@@ -521,5 +526,98 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     // Approve and reject buttons must NOT be present
     expect(screen.queryByRole('button', { name: '确认使用这张图' })).toBeNull()
     expect(screen.queryByRole('button', { name: '退回重做' })).toBeNull()
+  })
+
+  it('generate route is called for missing_3_4 and retry is called for ai_rejected', async () => {
+    const store = makeStore({ id: 'tb-5', name: 'TB Store 5', platforms: ['taobao'] })
+
+    const mockItemMissing: Main34Item = {
+      id: 'm-miss',
+      store_id: 'tb-5',
+      item_id: 'item-miss-1',
+      title: '棉麻短袖休闲衬衫',
+      source_images: ['https://example.com/shirt.jpg'],
+      current_3_4_images: [],
+      status: 'missing_3_4',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    const mockItemRejected: Main34Item = {
+      id: 'm-rej',
+      store_id: 'tb-5',
+      item_id: 'item-rej-1',
+      title: '羊毛防寒保暖手套',
+      source_images: ['https://example.com/gloves.jpg'],
+      current_3_4_images: [],
+      status: 'ai_rejected',
+      auto_retry_count: 1,
+      max_auto_retries: 2,
+      last_error: 'subject_intact failed',
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-5',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: {
+        missing_3_4: 1,
+        generating: 0,
+        ai_rejected: 1,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+      },
+      items: [mockItemMissing, mockItemRejected],
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
+    const generateSpy = vi.spyOn(main34Api, 'generate').mockResolvedValue({
+      ...mockItemMissing,
+      status: 'generating',
+    })
+    const retrySpy = vi.spyOn(main34Api, 'retry').mockResolvedValue({
+      ...mockItemRejected,
+      status: 'generating',
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    await waitFor(() => {
+      expect(screen.getByText('棉麻短袖休闲衬衫')).toBeInTheDocument()
+      expect(screen.getByText('羊毛防寒保暖手套')).toBeInTheDocument()
+    })
+
+    // Click "生成" on missing_3_4 item
+    const generateBtn = screen.getByRole('button', { name: '生成' })
+    fireEvent.click(generateBtn)
+
+    await waitFor(() => {
+      // Must call /generate on missing_3_4
+      expect(generateSpy).toHaveBeenCalledWith('tb-5', 'item-miss-1')
+      // Must NOT call /retry on missing_3_4
+      expect(retrySpy).not.toHaveBeenCalled()
+    })
+
+    // Click "重新生成" on ai_rejected item
+    const regenerateBtn = screen.getByRole('button', { name: '重新生成' })
+    fireEvent.click(regenerateBtn)
+
+    await waitFor(() => {
+      // Must call /retry on ai_rejected
+      expect(retrySpy).toHaveBeenCalledWith('tb-5', 'item-rej-1')
+    })
   })
 })

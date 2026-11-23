@@ -25,7 +25,8 @@
     "search": "Search",
     "filter": "Filter",
     "all": "All",
-    "optional": "optional"
+    "optional": "optional",
+    "none": "None"
   },
   "auth": {
     "signIn": "Sign In",
@@ -1352,6 +1353,8 @@
       "noItemsHint": "Click \"Scan Missing Images\" or \"Rescan\" above to scan Qianniu decoration page",
       "noOriginalImages": "No original images",
       "noCandidateImage": "No candidate image",
+      "originalImageAlt": "Original image {{index}}",
+      "candidateImageAlt": "3:4 candidate image",
       "reasonPrefix": "Reason: ",
       "aiVerdictPrefix": "AI: {{verdict}}",
       "aiPassedPrefix": "AI: Passed",
@@ -1393,7 +1396,7 @@
       "writingBack": "Staging…",
       "publish": "Publish",
       "publishAndReadback": "Publish & Readback",
-      "publishing": "Publishing…",
+      "publishing": "Verifying…",
       "goToQianniuPublish": "Open Qianniu & Publish",
       "confirmPublishedAndReadback": "Published, Verify Readback",
       "viewEvidence": "View Evidence",

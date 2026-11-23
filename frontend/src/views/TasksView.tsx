@@ -249,7 +249,15 @@ export function TasksView({
 
   const onetimeTasks = tasks.filter(task => !task.schedule_id)
 
-  const isTaobaoOrTmall = selectedStore?.platforms?.some(p => p === 'taobao' || p === 'tmall') ?? false
+  const isTaobaoOrTmall = useMemo(() => {
+    if (!selectedStore) return false
+    const pcKeys = selectedStore.platform_countries ? Object.keys(selectedStore.platform_countries) : []
+    const platforms = pcKeys.length > 0 ? pcKeys : (selectedStore.platforms || [])
+    return platforms.some(p => {
+      const norm = String(p).trim().toLowerCase()
+      return norm === 'taobao' || norm === 'tmall'
+    })
+  }, [selectedStore])
   const [isMainImageTabSelected, setIsMainImageTabSelected] = useState(false)
   const isMainImageTab = isMainImageTabSelected && isTaobaoOrTmall && taskSubTab !== 'scheduled'
 
@@ -441,6 +449,7 @@ export function TasksView({
           <TaskOpenState error={openingTask.error} onRetry={onRetryTaskLoad} />
         ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
           <MainImageWorkbench
+            key={selectedStore.id}
             store={selectedStore}
             onOpenTask={(taskId) => {
               const t = tasks.find(x => x.id === taskId)

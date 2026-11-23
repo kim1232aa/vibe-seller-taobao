@@ -513,6 +513,11 @@ export interface WritebackOut {
   before_snapshot: Record<string, unknown>
   after_snapshot: Record<string, unknown>
   status: string
+  gate_resolution?: string | null
+  gate_code?: string | null
+  download_url?: string
+  manual_upload_url?: string
+  expected_url?: string | null
   auto_reupload_allowed: boolean
   error: string | null
   created_at: string

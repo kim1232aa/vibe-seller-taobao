@@ -25,7 +25,8 @@
     "search": "搜索",
     "filter": "筛选",
     "all": "全部",
-    "optional": "可选"
+    "optional": "可选",
+    "none": "无"
   },
   "auth": {
     "signIn": "登录",
@@ -1354,6 +1355,8 @@
       "noItemsHint": "点击上方「盘点缺图」或「重新盘点」扫描千牛商品装修页面",
       "noOriginalImages": "暂无原图",
       "noCandidateImage": "暂无候选图",
+      "originalImageAlt": "原图 {{index}}",
+      "candidateImageAlt": "3:4 候选图",
       "reasonPrefix": "原因：",
       "aiVerdictPrefix": "AI：{{verdict}}",
       "aiPassedPrefix": "AI：通过",

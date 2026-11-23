@@ -188,6 +188,11 @@ export const main34Api = {
   },
   scan: (storeId: string, items: unknown[] = []): Promise<ScanResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/scan`, { items }),
+  generate: (
+    storeId: string,
+    itemId: string,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`),
   attachCandidate: (
     storeId: string,
     itemId: string,
