@@ -43,6 +43,25 @@ def test_env_key_wins(tmp_path, monkeypatch):
     assert vision.get_kie_api_key() == 'env-key'
 
 
+def test_magpie_file_and_env_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('MAGPIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    vision.save_vision_config(
+        magpie_api_key='sk-test-0000',
+        magpie_base_url='https://magpie.test/',
+    )
+    assert vision.get_magpie_api_key() == 'sk-test-0000'
+    assert vision.get_magpie_base_url() == 'https://magpie.test'
+    monkeypatch.setenv('MAGPIE_API_KEY', 'sk-env-9999')
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://env.test')
+    assert vision.get_magpie_api_key() == 'sk-env-9999'
+    assert vision.get_magpie_base_url() == 'https://env.test'
+    masked = vision.mask_key(vision.get_magpie_api_key())
+    assert masked.endswith('9999')
+    assert 'sk-env' not in masked
+
+
 def test_is_fake(monkeypatch):
     monkeypatch.setenv('VISION_FAKE', '1')
     assert vision.is_fake() is True

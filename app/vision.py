@@ -1,14 +1,16 @@
-"""Vision image-generation config + kie.ai client + confirm registry.
+"""Vision image-generation config + providers + confirm registry.
 
 Three concerns live here, deliberately together because they are small
 and only ever used as a unit by ``app/routers/vision.py``:
 
-1. **Config** — the kie.ai API key. Stored in ``~/.vibe-seller/vision.json``
+1. **Config** — kie.ai and magpie secrets in ``~/.vibe-seller/vision.json``
    (mirrors ``profiles.json``: a secret, so NOT the DB), read back masked.
-2. **kie.ai client** — create a generation job, poll it, download the
-   result. A ``VISION_FAKE`` env switch short-circuits the network so
-   e2e/CI can exercise the whole confirm→save→display path for free and
-   deterministically.
+   Env vars ``KIE_API_KEY`` / ``MAGPIE_API_KEY`` / ``MAGPIE_BASE_URL`` win.
+2. **Providers** — kie.ai (createTask + poll) and magpie (OpenAI-compatible
+   ``POST {base}/v1/images/generations``). A requested aspect ratio is a
+   request-body parameter, then checked against decoded pixels. A
+   ``VISION_FAKE`` env switch short-circuits the network so e2e/CI can
+   exercise the confirm→save→display path for free and deterministically.
 3. **Confirm registry** — an in-process ``request_id -> asyncio.Future``
    map. The generate endpoint (called by the MCP tool) parks on the
    future after emitting an ``image_request`` SSE event; the confirm
@@ -21,14 +23,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 
 import httpx
 
-from app import vision_catalog
+from app import vision_catalog, vision_models
 from app.config import VIBE_SELLER_DIR
 from app.events.bus import event_bus
 
@@ -151,6 +155,52 @@ def catalog_public(include: str | None = None) -> list[dict]:
     ]
 
 
+def resolve_provider(provider: str | None, model: str | None = None) -> str:
+    """``kie`` (default) or ``magpie``. A slash in the model id is magpie."""
+    if model and '/' in model:
+        return 'magpie'
+    p = (provider or '').strip().lower()
+    if p in ('kie', 'magpie'):
+        return p
+    return 'kie'
+
+
+def build_confirm_card(
+    *,
+    prompt: str,
+    model: str,
+    reference_images: list | None = None,
+    output_name: str = 'image.png',
+    kind: str = '',
+    aspect_ratio: str | None = None,
+    provider: str | None = None,
+) -> dict:
+    """Confirm-card payload: prompt/model/catalog plus ratio and provider."""
+    backend = resolve_provider(provider, model)
+    models = catalog_public(include=model)
+    if backend == 'magpie' and model not in {m['id'] for m in models}:
+        models = models + [
+            {
+                'id': model,
+                'provider': 'Magpie',
+                'label': model,
+                'usd': 0.0,
+                'cny': 0.0,
+                'default': False,
+            }
+        ]
+    return {
+        'prompt': prompt,
+        'model': model,
+        'models': models,
+        'reference_images': list(reference_images or []),
+        'output_name': output_name,
+        'kind': kind,
+        'aspect_ratio': aspect_ratio or '',
+        'provider': backend,
+    }
+
+
 # ─────────────────────────── config ───────────────────────────
 
 
@@ -162,10 +212,22 @@ def load_vision_config() -> dict:
         return {}
 
 
-def save_vision_config(kie_api_key: str) -> None:
-    """Persist the kie.ai key (0600). Empty string clears it."""
+_UNSET = object()
+
+
+def save_vision_config(
+    kie_api_key=_UNSET,
+    magpie_api_key=_UNSET,
+    magpie_base_url=_UNSET,
+) -> None:
+    """Persist vision secrets (0600). Empty string clears a field."""
     cfg = load_vision_config()
-    cfg['kie_api_key'] = (kie_api_key or '').strip()
+    if kie_api_key is not _UNSET:
+        cfg['kie_api_key'] = (kie_api_key or '').strip()
+    if magpie_api_key is not _UNSET:
+        cfg['magpie_api_key'] = (magpie_api_key or '').strip()
+    if magpie_base_url is not _UNSET:
+        cfg['magpie_base_url'] = (magpie_base_url or '').strip()
     VISION_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     try:
         VISION_CONFIG_PATH.chmod(0o600)
@@ -182,6 +244,24 @@ def get_kie_api_key() -> str | None:
     return key or None
 
 
+def get_magpie_api_key() -> str | None:
+    """Magpie gateway key from MAGPIE_API_KEY or vision.json. Env wins."""
+    env = os.environ.get('MAGPIE_API_KEY', '').strip()
+    if env:
+        return env
+    key = (load_vision_config().get('magpie_api_key') or '').strip()
+    return key or None
+
+
+def get_magpie_base_url() -> str | None:
+    """Magpie gateway origin from MAGPIE_BASE_URL or vision.json. Env wins."""
+    env = os.environ.get('MAGPIE_BASE_URL', '').strip()
+    if env:
+        return env.rstrip('/')
+    url = (load_vision_config().get('magpie_base_url') or '').strip()
+    return url.rstrip('/') or None
+
+
 def mask_key(key: str | None) -> str:
     """Last-4 mask for display; never returns the full secret."""
     if not key:
@@ -191,9 +271,32 @@ def mask_key(key: str | None) -> str:
     return '••••' + key[-4:]
 
 
+class VisionConfigError(RuntimeError):
+    """Missing/invalid vision config. ``status_code`` is 400-style."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class RatioUnsupported(RuntimeError):
+    """This family does not accept the requested ratio as a parameter."""
+
+
+class AspectRatioMismatch(RuntimeError):
+    """Decoded pixels do not match the requested aspect ratio."""
+
+
 def is_fake() -> bool:
     """True when the network should be skipped (e2e/CI)."""
     return os.environ.get('VISION_FAKE', '').lower() in ('1', 'true', 'yes')
+
+
+def backend_configured(provider: str | None) -> bool:
+    """Whether the named backend has credentials (not VISION_FAKE)."""
+    if resolve_provider(provider) == 'magpie':
+        return bool(get_magpie_api_key() and get_magpie_base_url())
+    return bool(get_kie_api_key())
 
 
 # ─────────────────────── confirm registry ─────────────────────
@@ -368,6 +471,82 @@ def poll_budget_s(m: ImageModel) -> int:
     )
 
 
+_RATIO_TOLERANCE = 0.02
+
+
+def kie_family_id(model_id: str) -> str:
+    """Catalog model id → IMAGE_FAMILIES id (tier suffix stripped)."""
+    resolved = resolve_model_id(model_id)
+    for fam in vision_models.IMAGE_FAMILIES:
+        fid = fam['id']
+        if resolved == fid or resolved.startswith(fid + '-'):
+            return fid
+    return resolved
+
+
+def apply_kie_ratio(image_input: dict, family_id: str, ratio: str) -> dict:
+    """Write the family's documented ratio field, or raise unsupported."""
+    cap = vision_models.RATIO_CAPABILITIES.get(family_id)
+    wanted = (ratio or '').strip()
+    if not cap or not wanted:
+        raise RatioUnsupported(
+            f'{family_id} does not accept aspect ratio {wanted or ratio!r} '
+            f'(unsupported-for-ratio)'
+        )
+    mapped = (cap.get('map') or {}).get(wanted, wanted)
+    if mapped not in cap['values']:
+        raise RatioUnsupported(
+            f'{family_id} does not accept aspect ratio {wanted} '
+            f'(unsupported-for-ratio; documented values: '
+            f'{", ".join(cap["values"])})'
+        )
+    field = cap['field']
+    image_input[field] = mapped
+    return image_input
+
+
+def _parse_ratio(ratio: str) -> tuple[int, int]:
+    parts = (ratio or '').strip().split(':')
+    if len(parts) != 2:
+        raise ValueError(f'invalid aspect ratio {ratio!r}')
+    w, h = int(parts[0]), int(parts[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f'invalid aspect ratio {ratio!r}')
+    return w, h
+
+
+def _fmt_ratio(width: int, height: int) -> str:
+    g = math.gcd(width, height) or 1
+    return f'{width // g}:{height // g}'
+
+
+def assert_image_aspect(data: bytes, ratio: str, model: str) -> None:
+    """Decode bytes and fail unless width:height matches ``ratio``."""
+    try:
+        from PIL import Image  # noqa: PLC0415 — optional, same as _fake_png
+    except ImportError as e:
+        raise AspectRatioMismatch(
+            f'{model}: cannot verify {ratio} (Pillow not installed)'
+        ) from e
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        width, height = img.size
+    except Exception as e:
+        raise AspectRatioMismatch(
+            f'{model}: returned bytes are not a decodable image '
+            f'(requested {ratio})'
+        ) from e
+    rw, rh = _parse_ratio(ratio)
+    expected = rw / rh
+    actual = width / height
+    if abs(actual - expected) / expected > _RATIO_TOLERANCE:
+        got = _fmt_ratio(width, height)
+        raise AspectRatioMismatch(
+            f'{model} returned {width}x{height} ({got}), not {ratio}'
+        )
+
+
 class GenerationTimeout(RuntimeError):
     """Our poll budget ran out while the kie.ai job was still running.
 
@@ -395,29 +574,98 @@ async def generate_image(
     reference_images: list[str],
     task_dir: Path,
     resume_task_id: str | None = None,
+    aspect_ratio: str | None = None,
+    provider: str | None = None,
 ) -> bytes:
-    """Generate one image via kie.ai and return the PNG bytes.
+    """Generate one image and return the bytes.
 
-    Raises RuntimeError on any kie.ai failure, or
-    :class:`GenerationTimeout` (a subclass, carrying the kie.ai taskId)
-    when the poll budget runs out with the job still in flight. Honours
-    ``VISION_FAKE``.
-
-    ``resume_task_id`` polls an EXISTING kie.ai job instead of creating a
-    new one — the retry path after a ``GenerationTimeout``. It skips both
-    the reference upload and ``createTask``, so the already-billed image
-    is collected rather than paid for twice.
-
-    The ``input`` payload is assembled per-model: every model here goes
-    through the same ``jobs/createTask`` endpoint, but the reference-image
-    field name and cardinality differ (see ``ImageModel``), and each model
-    carries its own static ``extra`` params. Getting this right is what
-    makes a non-nano model actually receive its references instead of
-    silently dropping them.
+    ``provider`` is ``kie`` (default) or ``magpie``. kie.ai behaviour is
+    unchanged when no ratio is asked. A requested ratio is a request-body
+    parameter, then checked against decoded pixels — a 1:1 image is never
+    accepted as 3:4. Honours ``VISION_FAKE``.
     """
+    ratio = (aspect_ratio or '').strip() or None
+    backend = resolve_provider(provider, model)
     if is_fake():
-        return _fake_png(prompt, model)
+        png = _fake_png(prompt, model, ratio)
+        if ratio:
+            assert_image_aspect(png, ratio, model)
+        return png
+    if backend == 'magpie':
+        png = await _generate_magpie(
+            prompt=prompt,
+            model=model,
+            aspect_ratio=ratio,
+        )
+    else:
+        png = await _generate_kie(
+            prompt=prompt,
+            model=model,
+            reference_images=reference_images,
+            task_dir=task_dir,
+            resume_task_id=resume_task_id,
+            aspect_ratio=ratio,
+        )
+    if ratio:
+        assert_image_aspect(png, ratio, model)
+    return png
 
+
+async def _generate_magpie(
+    *, prompt: str, model: str, aspect_ratio: str | None
+) -> bytes:
+    api_key = get_magpie_api_key()
+    if not api_key:
+        raise VisionConfigError('magpie API key not configured')
+    base = get_magpie_base_url()
+    if not base:
+        raise VisionConfigError('magpie base URL not configured')
+    body: dict = {'model': model, 'prompt': prompt}
+    if aspect_ratio:
+        body['aspect_ratio'] = aspect_ratio
+    logger.info('magpie generate model=%s key=%s', model, mask_key(api_key))
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            f'{base}/v1/images/generations',
+            headers={'Authorization': f'Bearer {api_key}'},
+            json=body,
+        )
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            raise RuntimeError(
+                f'magpie generation failed: HTTP {resp.status_code}'
+            ) from e
+        data = payload.get('data') if isinstance(payload, dict) else None
+        if not data:
+            err = (
+                (payload.get('error') or {})
+                if isinstance(payload, dict)
+                else payload
+            )
+            raise RuntimeError(f'magpie generation failed: {err or payload}')
+        item = data[0]
+        raw = item.get('b64_json')
+        if raw:
+            return base64.b64decode(raw)
+        url = item.get('url')
+        if url:
+            img = await client.get(url)
+            return img.content
+        raise RuntimeError(f'magpie generation failed: {payload}')
+
+
+async def _generate_kie(
+    *,
+    prompt: str,
+    model: str,
+    reference_images: list[str],
+    task_dir: Path,
+    resume_task_id: str | None,
+    aspect_ratio: str | None,
+) -> bytes:
+    if aspect_ratio:
+        apply_kie_ratio({}, kie_family_id(model), aspect_ratio)
     api_key = get_kie_api_key()
     if not api_key:
         raise RuntimeError('kie.ai API key not configured')
@@ -425,7 +673,6 @@ async def generate_image(
 
     async with httpx.AsyncClient(timeout=120) as client:
         if resume_task_id:
-            # Resume: the job is already created (and already billed).
             kie_task = resume_task_id
             logger.info(
                 'Resuming kie.ai job %s (model %s) instead of creating a '
@@ -444,10 +691,10 @@ async def generate_image(
             if m.ref_array:
                 image_input[m.ref_field] = resolved
             elif resolved:
-                # Single-reference models (qwen/image-edit, ideogram remix)
-                # take exactly one image; use the primary reference.
                 image_input[m.ref_field] = resolved[0]
             image_input.update(m.extra)
+            if aspect_ratio:
+                apply_kie_ratio(image_input, kie_family_id(model), aspect_ratio)
 
             create = await client.post(
                 f'{_KIE_BASE}/api/v1/jobs/createTask',
@@ -459,8 +706,6 @@ async def generate_image(
             if not kie_task:
                 raise RuntimeError(f'kie.ai createTask failed: {cbody}')
 
-        # Poll recordInfo until success/fail. Budget is per tier — see
-        # ``poll_budget_s``.
         budget_s = poll_budget_s(m)
         result_url = None
         for _ in range(max(1, budget_s // _POLL_EVERY_S)):
@@ -489,22 +734,37 @@ async def generate_image(
         return img.content
 
 
-def _fake_png(prompt: str, model: str) -> bytes:
+def _fake_png(
+    prompt: str, model: str, aspect_ratio: str | None = None
+) -> bytes:
     """A deterministic placeholder PNG for VISION_FAKE mode.
 
     Uses Pillow when present for a legible tile; otherwise a bundled
     1x1 PNG so the display path still renders an ``<img>``.
     """
     try:
-        import io  # noqa: PLC0415 — lazy: Pillow is optional
-
         from PIL import Image, ImageDraw  # noqa: PLC0415
 
-        img = Image.new('RGB', (512, 512), (240, 240, 245))
+        width, height = 512, 512
+        if aspect_ratio:
+            rw, rh = _parse_ratio(aspect_ratio)
+            if rw <= rh:
+                width, height = max(1, 512 * rw // rh), 512
+            else:
+                width, height = 512, max(1, 512 * rh // rw)
+        img = Image.new('RGB', (width, height), (240, 240, 245))
         draw = ImageDraw.Draw(img)
-        draw.rectangle([8, 8, 503, 503], outline=(30, 41, 82), width=4)
+        draw.rectangle(
+            [8, 8, max(9, width - 9), max(9, height - 9)],
+            outline=(30, 41, 82),
+            width=4,
+        )
         draw.text((20, 20), f'FAKE\n{model}', fill=(30, 41, 82))
-        draw.text((20, 470), (prompt or '')[:60], fill=(90, 90, 100))
+        draw.text(
+            (20, max(20, height - 42)),
+            (prompt or '')[:60],
+            fill=(90, 90, 100),
+        )
         buf = io.BytesIO()
         img.save(buf, format='PNG')
         return buf.getvalue()
