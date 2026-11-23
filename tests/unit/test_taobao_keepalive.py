@@ -696,26 +696,92 @@ class TestKeepaliveTimezone:
         assert marked_sh.last_slot_day == '2026-11-24'
         assert marked_sh.last_slot_hhmm == '02:00'
         # Already marked for local day 2026-11-24 -> 10:00 local on Nov 24 skips.
-        assert (
-            tk.slot_due(
-                0,
-                datetime(2026, 11, 24, 2, 0, 30, tzinfo=UTC),
-                marked_sh,
-                timezone='Asia/Shanghai',
-            )
-            is False
+        nov24_10_sh = datetime(2026, 11, 24, 2, 0, 30, tzinfo=UTC)
+        assert not tk.slot_due(
+            0, nov24_10_sh, marked_sh, timezone='Asia/Shanghai'
         )
         # Next local day (Nov 25 10:00+08:00 == Nov 25 02:00 UTC) fires once.
-        assert (
-            tk.slot_due(
-                0,
-                datetime(2026, 11, 25, 2, 0, 30, tzinfo=UTC),
-                marked_sh,
-                timezone='Asia/Shanghai',
-            )
-            is True
-        )
+        nov25_10_sh = datetime(2026, 11, 25, 2, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, nov25_10_sh, marked_sh, timezone='Asia/Shanghai')
 
     def test_invalid_tzlocal_name_falls_back_to_utc(self, monkeypatch):
         monkeypatch.setattr(tz_mod, 'get_localzone_name', lambda: 'Bad/Zone')
         assert tz_mod.get_server_timezone() == 'UTC'
+
+    async def test_legacy_utc_state_does_not_double_fire_in_shanghai(self):
+        # Legacy UTC sweep at 2026-11-23T16:00:30Z (2026-11-24T00:00:30+08:00)
+        # saved last_slot_day='2026-11-23', last_slot_hhmm='16:00'.
+        store = _Store('s-sh-legacy', ['taobao'])
+        stores = [_Store(f's-{i:02d}', []) for i in range(12)] + [store]
+        assert tk.store_slot_index(store, stores) == 12
+        _write_legacy_state(
+            's-sh-legacy',
+            'taobao',
+            '2026-11-23',
+            '16:00',
+            '2026-11-23T16:00:35+00:00',
+        )
+
+        async def open_tab_for(s, platform):
+            return None
+
+        sh = ZoneInfo('Asia/Shanghai')
+        same_day = datetime(2026, 11, 24, 16, 0, 30, tzinfo=sh)
+        assert (
+            await tk.sweep_due_stores(
+                stores, open_tab_for, now=same_day, timezone=sh
+            )
+            == []
+        )
+        next_day = datetime(2026, 11, 25, 16, 0, 30, tzinfo=sh)
+        ran = await tk.sweep_due_stores(
+            stores, open_tab_for, now=next_day, timezone=sh
+        )
+        assert len(ran) == 1 and ran[0].last_slot_day == '2026-11-25'
+        assert ran[0].last_slot_hhmm == '16:00'
+
+    async def test_legacy_utc_state_does_not_skip_day_in_pago_pago(self):
+        # Legacy UTC sweep at 2026-11-24T10:00:30Z (2026-11-23T23:00:30-11:00)
+        # saved last_slot_day='2026-11-24', last_slot_hhmm='10:00'.
+        store = _Store('s-ppg-legacy', ['taobao'])
+        _write_legacy_state('s-ppg-legacy', 'taobao', '2026-11-24', '10:00')
+
+        async def open_tab_for(s, platform):
+            return None
+
+        pago = ZoneInfo('Pacific/Pago_Pago')
+        next_local = datetime(2026, 11, 24, 10, 0, 30, tzinfo=pago)
+        ran = await tk.sweep_due_stores(
+            [store], open_tab_for, now=next_local, timezone=pago
+        )
+        assert len(ran) == 1 and ran[0].last_slot_day == '2026-11-24'
+        assert ran[0].last_slot_hhmm == '10:00'
+        assert ran[0].last_slot_at == '2026-11-24T10:00:30-11:00'
+        again = next_local + timedelta(seconds=30)
+        assert (
+            await tk.sweep_due_stores(
+                [store], open_tab_for, now=again, timezone=pago
+            )
+            == []
+        )
+
+
+def _write_legacy_state(
+    store_id: str,
+    platform: str,
+    last_slot_day: str,
+    last_slot_hhmm: str,
+    last_check_at: str | None = None,
+) -> None:
+    path = tk.state_path(store_id, platform)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({
+            'last_check_at': last_check_at,
+            'last_login_at': last_check_at,
+            'last_check_error': None,
+            'last_slot_day': last_slot_day,
+            'last_slot_hhmm': last_slot_hhmm,
+        }),
+        encoding='utf-8',
+    )

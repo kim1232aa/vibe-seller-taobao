@@ -30,6 +30,7 @@ from app.browser.taobao_auth import (
 
 _MAGIC = b'VIBE-AES256-GCM\x01'
 _KEY_FILE = '.vibe-cookie-vault.key'
+_LEGACY_COOKIE_FILE = '.vibe-session-cookies.v1'
 _SAFE_PLATFORM_ID = re.compile(r'^[a-z0-9][a-z0-9_-]*$')
 _KEY_ENV = 'VIBE_COOKIE_VAULT_KEY'
 _KEYCHAIN_MISSING = (-25300) % 256  # errSecItemNotFound is an 8-bit exit code.
@@ -380,7 +381,10 @@ class CookieVault:
         root, path, scope = self._entry(profile_dir, spec)
         raw = _read(path)
         if raw is None:
-            return []
+            legacy = _direct_file(path.parent, _LEGACY_COOKIE_FILE)
+            raw = _read(legacy)
+            if raw is None:
+                return []
         try:
             key = _master_key(root, self._platform, create=False)
         except OSError:

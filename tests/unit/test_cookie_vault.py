@@ -2,12 +2,15 @@
 
 import base64
 import ctypes
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
 from types import SimpleNamespace
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import pytest
 
 from app.browser import (
@@ -258,6 +261,113 @@ async def test_chrome_snapshot_and_restore_multiple_platforms_keep_both(
     await chrome_mod.restore_taobao_cookies(_StartCtx(), cfg)
     restored_names = {c['name'] for batch in set_calls for c in batch}
     assert restored_names == {'unb', 'cookie2', '_nk_'}
+
+
+def _write_legacy_vault_file(
+    store_dir: Path,
+    store_name: str,
+    spec,
+    cookies: list[dict],
+    key_hex: str = '33' * 32,
+) -> Path:
+    store_dir.mkdir(parents=True, exist_ok=True)
+    legacy = store_dir / '.vibe-session-cookies.v1'
+    nonce = os.urandom(12)
+    aad = vault._MAGIC + vault._aad(
+        'cookies', store_name, spec.id, spec.account_type
+    )
+    data = json.dumps(cookies, allow_nan=False).encode('utf-8')
+    payload = AESGCM(bytes.fromhex(key_hex)).encrypt(nonce, data, aad)
+    legacy.write_bytes(vault._MAGIC + nonce + payload)
+    return legacy
+
+
+async def test_legacy_cookie_file_restores_when_new_file_absent(
+    cookie_vault, tmp_path, monkeypatch
+):
+    store = tmp_path / 'store-one'
+    spec = platform_of('taobao')
+    legacy_cookie = cookie('unb', 'legacy-unb', domain='.taobao.com')
+    legacy_path = _write_legacy_vault_file(
+        store, 'store-one', spec, [legacy_cookie]
+    )
+
+    assert await cookie_vault.load(store, spec) == [legacy_cookie]
+
+    # Wrong platform, role, or store must still be rejected with current AAD.
+    with pytest.raises(vault.VaultUnavailableError):
+        await cookie_vault.load(store, platform_of('tmall'))
+    with pytest.raises(vault.VaultUnavailableError):
+        await cookie_vault.load(store, platform_of('taobao', 'buyer'))
+
+    other_store = tmp_path / 'store-two'
+    other_store.mkdir()
+    (other_store / '.vibe-session-cookies.v1').write_bytes(
+        legacy_path.read_bytes()
+    )
+    with pytest.raises(vault.VaultUnavailableError):
+        await cookie_vault.load(other_store, spec)
+
+    # Empty snapshot must not create a new file or clobber the legacy backup.
+    before = legacy_path.read_bytes()
+    assert await cookie_vault.save(store, spec, []) == 0
+    assert legacy_path.read_bytes() == before
+    assert not (store / '.vibe-session-cookies-taobao.v1').exists()
+
+    # Verify chrome.restore_taobao_cookies actually restores from legacy file.
+    monkeypatch.setattr(chrome_mod, 'PROFILES_DIR', tmp_path)
+    monkeypatch.setattr(sys, 'platform', 'linux', raising=False)
+    set_calls = []
+
+    class _Page:
+        pass
+
+    class _Sess:
+        async def send(self, method, params):
+            if method == 'Storage.getCookies':
+                return {'cookies': []}
+            if method == 'Storage.setCookies':
+                set_calls.append(params['cookies'])
+                return {}
+            return {}
+
+    class _Ctx:
+        pages = [_Page()]
+
+        async def new_cdp_session(self, page):
+            return _Sess()
+
+    await chrome_mod.restore_taobao_cookies(
+        _Ctx(), {'taobao_platforms': ['taobao'], 'store_slug': 'store-one'}
+    )
+    assert len(set_calls) == 1
+    assert [c['name'] for c in set_calls[0]] == ['unb']
+    assert set_calls[0][0]['value'] == 'legacy-unb'
+
+
+async def test_new_cookie_file_takes_precedence_and_legacy_refuses_symlink(
+    cookie_vault, tmp_path
+):
+    store = tmp_path / 'store-one'
+    spec = platform_of('taobao')
+    legacy_cookie = cookie('unb', 'legacy-unb', domain='.taobao.com')
+    new_cookie = cookie('unb', 'new-unb', domain='.taobao.com')
+    legacy_path = _write_legacy_vault_file(
+        store, 'store-one', spec, [legacy_cookie]
+    )
+
+    # Symlinked legacy file must be refused when new file does not exist.
+    outside = tmp_path / 'outside-legacy.bin'
+    outside.write_bytes(legacy_path.read_bytes())
+    legacy_path.unlink()
+    symlink_or_skip(legacy_path, outside)
+    with pytest.raises(vault.VaultUnavailableError, match='redirected'):
+        await cookie_vault.load(store, spec)
+
+    # Once a new per-platform snapshot exists, legacy is ignored completely
+    # (even if legacy is symlinked/tampered) and never overwrites new data.
+    assert await cookie_vault.save(store, spec, [new_cookie]) == 1
+    assert await cookie_vault.load(store, spec) == [new_cookie]
 
 
 async def test_credential_vault_encrypted_crud_and_account_isolation(

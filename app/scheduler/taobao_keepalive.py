@@ -20,7 +20,14 @@ Design (ported from the reference project's scheduler semantics):
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, time as dt_time, timedelta, tzinfo
+from datetime import (
+    UTC,
+    date,
+    datetime,
+    time as dt_time,
+    timedelta,
+    tzinfo,
+)
 import json
 import logging
 from pathlib import Path
@@ -68,10 +75,31 @@ class CheckState:
     last_check_error: str | None = None
     last_slot_day: str | None = None
     last_slot_hhmm: str | None = None
+    last_slot_at: str | None = None
 
 
 def state_path(store_id: str, platform: str) -> Path:
     return _KEEPALIVE_DIR / f'{store_id}-{platform}.json'
+
+
+def _legacy_utc_slot_at(raw: dict) -> str | None:
+    """Reconstruct an aware UTC timestamp for pre-timezone state files."""
+    day = raw.get('last_slot_day')
+    if not isinstance(day, str) or not day:
+        return None
+    hhmm = raw.get('last_slot_hhmm')
+    try:
+        parsed_day = date.fromisoformat(day)
+        parsed_time = (
+            dt_time.fromisoformat(hhmm)
+            if isinstance(hhmm, str) and hhmm
+            else dt_time(0, 0)
+        )
+    except ValueError:
+        return None
+    return datetime.combine(parsed_day, parsed_time, tzinfo=UTC).isoformat(
+        timespec='seconds'
+    )
 
 
 def load_state(store_id: str, platform: str) -> CheckState:
@@ -82,6 +110,11 @@ def load_state(store_id: str, platform: str) -> CheckState:
         return CheckState(store_id, platform)
     if not isinstance(raw, dict):
         return CheckState(store_id, platform)
+    last_slot_at = (
+        raw.get('last_slot_at')
+        if 'last_slot_at' in raw
+        else _legacy_utc_slot_at(raw)
+    )
     return CheckState(
         store_id=store_id,
         platform=platform,
@@ -90,6 +123,7 @@ def load_state(store_id: str, platform: str) -> CheckState:
         last_check_error=raw.get('last_check_error'),
         last_slot_day=raw.get('last_slot_day'),
         last_slot_hhmm=raw.get('last_slot_hhmm'),
+        last_slot_at=last_slot_at,
     )
 
 
@@ -104,6 +138,7 @@ def save_state(state: CheckState) -> None:
                 'last_check_error': state.last_check_error,
                 'last_slot_day': state.last_slot_day,
                 'last_slot_hhmm': state.last_slot_hhmm,
+                'last_slot_at': state.last_slot_at,
             },
             ensure_ascii=False,
         ),
@@ -131,6 +166,19 @@ def slot_time(index: int) -> dt_time:
     return (base + timedelta(minutes=_SLOT_STAGGER_MINUTES * index)).time()
 
 
+def _last_slot_local_day(state: CheckState, tz: tzinfo) -> str | None:
+    if state.last_slot_at:
+        try:
+            recorded = datetime.fromisoformat(state.last_slot_at)
+        except ValueError:
+            recorded = None
+        if recorded is not None:
+            if recorded.tzinfo is None:
+                recorded = recorded.replace(tzinfo=UTC)
+            return recorded.astimezone(tz).date().isoformat()
+    return state.last_slot_day
+
+
 def slot_due(
     index: int,
     now: datetime,
@@ -155,7 +203,7 @@ def slot_due(
     ).total_seconds()
     if delta < 0 or delta > grace_seconds:
         return False
-    return state.last_slot_day != local_now.date().isoformat()
+    return _last_slot_local_day(state, tz) != local_now.date().isoformat()
 
 
 def mark_ran(
@@ -170,6 +218,7 @@ def mark_ran(
         state,
         last_slot_day=local_now.date().isoformat(),
         last_slot_hhmm=local_now.strftime('%H:%M'),
+        last_slot_at=local_now.isoformat(timespec='seconds'),
     )
 
 
