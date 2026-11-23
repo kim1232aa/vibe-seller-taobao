@@ -429,149 +429,234 @@ export interface StoreEmailLink {
   last_polled_at: string | null
 }
 
-// ─── 3:4 Main Image Workbench (Design §5, §9) ─────────
-export type Main34ItemStatus =
-  | 'missing'
+// ─── 3:4 Main Image Workbench (M14 Domain Layer Contract) ───
+export type WorkbenchItemStatus =
+  | 'unscanned'
+  | 'missing_3_4'
   | 'generating'
   | 'ai_reviewing'
   | 'ai_rejected'
-  | 'pending_human'
+  | 'pending_human_review'
   | 'human_rejected'
   | 'pending_writeback'
-  | 'writing_back'
-  | 'staged_pending_publish'
+  | 'writing'
   | 'pending_publish'
-  | 'PENDING_PUBLISH'
-  | 'reading_back'
-  | 'completed'
-  | 'published'
-  | 'PUBLISHED'
+  | 'readback_checking'
   | 'readback_failed'
+  | 'done'
+  | 'skipped'
 
-export interface Main34AiReview {
-  passed: boolean
-  confidence?: number
+export type Main34ItemStatus = WorkbenchItemStatus
+
+export type AIReviewVerdict = 'pass' | 'reject' | 'needs_human'
+
+export interface VisionCheckItem {
+  key: string
+  passed?: boolean | null
+  reason?: string | null
+}
+
+export interface DeterministicCheckResult {
+  ok: boolean
   reasons: string[]
-  reject_reason?: string
+  width?: number | null
+  height?: number | null
+  image_format?: string | null
+  size_bytes?: number | null
+  aspect?: string | null
+  is_blank?: boolean | null
 }
 
-export interface Main34HumanReview {
-  action: 'approve' | 'reject'
-  note?: string
-  reviewed_at?: string
+export interface VisionReviewOutcome {
+  verdict: AIReviewVerdict
+  reasons: string[]
+  checks: VisionCheckItem[]
+  model?: string | null
+  raw_output?: string | null
 }
 
-export interface Main34Candidate {
-  id: string
-  item_id: string
-  task_id?: string
-  slot_index?: number // 0..4 (corresponding to up to 5 main images)
-  image_path?: string
-  image_url?: string
-  image_urls?: string[]
-  prompt_version?: string
-  model?: string
-  reference_images?: string[]
-  ai_review?: Main34AiReview | null
-  human_review?: Main34HumanReview | null
-  created_at: string
+export interface AIReviewResult {
+  verdict: AIReviewVerdict
+  deterministic?: DeterministicCheckResult
+  vision?: VisionReviewOutcome | null
+  reasons?: string[]
 }
 
-export interface Main34Writeback {
-  id: string
+export interface CandidateOut {
   candidate_id: string
   item_id: string
-  status:
-    | 'pending_writeback'
-    | 'writing_back'
-    | 'staged_pending_publish'
-    | 'pending_publish'
-    | 'PENDING_PUBLISH'
-    | 'completed'
-    | 'published'
-    | 'PUBLISHED'
-    | 'readback_failed'
-    | 'HUMAN_REQUIRED'
-  before_snapshot?: string | null
-  after_snapshot?: string | null
-  error?: string | null
-  evidence?: string | null
+  task_id: string | null
+  image_path: string
+  prompt_version: string
+  model: string
+  reference_images: unknown[]
+  ai_review: AIReviewResult | Record<string, unknown> | null
+  human_review: {
+    decision?: string
+    note?: string
+    reviewer_id?: string
+    reviewed_at?: string
+    checklist?: Record<string, boolean>
+  } | null
+  download_url: string
   created_at: string
+  // Aliases for compatibility
+  id?: string
+  image_url?: string
 }
 
-export interface Main34Item {
+export type Main34Candidate = CandidateOut
+
+export interface WritebackOut {
+  writeback_id: string
+  candidate_id: string
+  before_snapshot: Record<string, unknown>
+  after_snapshot: Record<string, unknown>
+  status: string
+  auto_reupload_allowed: boolean
+  error: string | null
+  created_at: string
+  updated_at: string
+  // Aliases for compatibility
+  id?: string
+  evidence?: string | null
+}
+
+export type Main34Writeback = WritebackOut
+
+export interface GateOut {
+  code: string
+  resolution: string
+  detail: string
+  download_path?: string | null
+  download_url?: string | null
+  manual_upload_url?: string | null
+}
+
+export interface WorkbenchItemOut {
   id: string
   store_id: string
   item_id: string
   title: string
-  source_images: string[]
-  current_3_4_images: string[]
-  status: Main34ItemStatus
-  last_scanned_at?: string | null
-  candidates?: Main34Candidate[]
-  current_candidate?: Main34Candidate | null
-  latest_writeback?: Main34Writeback | null
+  source_images: unknown[]
+  current_3_4_images: unknown[]
+  status: WorkbenchItemStatus
+  auto_retry_count: number
+  max_auto_retries: number
+  last_error: string | null
+  last_scanned_at: string | null
+  created_at: string
+  updated_at: string
+  latest_candidate: CandidateOut | null
+  latest_writeback: WritebackOut | null
+  // Compatibility getters/aliases
+  candidates?: CandidateOut[]
+  current_candidate?: CandidateOut | null
   reject_reason?: string | null
   error?: string | null
   task_id?: string | null
 }
 
-export interface Main34Counts {
-  all?: number
-  missing: number
-  generating: number
-  ai_rejected: number
-  pending_human: number
-  pending_writeback: number
-  readback_failed: number
-  completed?: number
+export type Main34Item = WorkbenchItemOut
+
+export interface WorkbenchListResponse {
+  store_id: string
+  supported: boolean
+  platforms: string[]
+  last_scanned_at: string | null
+  counts: Record<string, number>
+  items: WorkbenchItemOut[]
+  // Pagination aliases
+  total?: number
+  limit?: number
+  offset?: number
 }
 
-export interface Main34ItemsResponse {
-  items: Main34Item[]
-  counts: Main34Counts
-  total: number
-  limit: number
-  offset: number
-}
+export type Main34ItemsResponse = WorkbenchListResponse
+export type Main34Counts = Record<string, number>
 
-export interface Main34ScanResponse {
-  ok: boolean
-  scanned_count?: number
-  missing_count?: number
-  message?: string
-}
-
-export interface Main34CandidateResponse {
-  ok: boolean
-  candidate?: Main34Candidate
-  item?: Main34Item
-  task_id?: string
-}
-
-export interface Main34HumanReviewResponse {
-  ok: boolean
-  candidate_id: string
+export interface ScanItemInput {
   item_id: string
-  status: Main34ItemStatus
+  title?: string
+  source_images?: unknown[]
+  current_3_4_images?: unknown[]
 }
 
-export interface Main34WritebackResponse {
-  ok: boolean
-  writeback_id?: string
-  status: 'pending_writeback' | 'writing_back' | 'staged_pending_publish' | 'completed' | 'readback_failed' | 'HUMAN_REQUIRED'
-  error?: string | null
-  evidence?: string | null
+export interface ScanRequest {
+  items?: ScanItemInput[]
 }
 
-export interface Main34ReadbackResponse {
+export interface ScanResponse {
   ok: boolean
-  writeback_id?: string
-  status: 'completed' | 'readback_failed'
-  matched: boolean
-  before_snapshot?: string | null
-  after_snapshot?: string | null
-  error?: string | null
-  evidence?: string | null
+  store_id: string
+  scanned_count: number
+  gate_resolution: string
+  detail?: string | null
+  last_scanned_at?: string | null
+  counts: Record<string, number>
+  items: WorkbenchItemOut[]
 }
+
+export type Main34ScanResponse = ScanResponse
+
+export interface AttachCandidateRequest {
+  image_path: string
+  task_id?: string
+  prompt_version?: string
+  model?: string
+  reference_images?: string[]
+  automatic?: boolean
+}
+
+export interface AIReviewRequest {
+  candidate_id?: string
+  auto_retry?: boolean
+}
+
+export interface AIReviewResponse {
+  item: WorkbenchItemOut
+  candidate: CandidateOut
+  review: AIReviewResult
+  auto_retry_eligible: boolean
+  auto_retried: boolean
+  parked: boolean
+}
+
+export interface RetryRequest {
+  automatic?: boolean
+}
+
+export interface HumanReviewRequest {
+  decision: 'approve' | 'reject'
+  note?: string
+  candidate_id?: string
+  checklist?: Record<string, boolean>
+}
+
+export interface WritebackRequestBody {
+  candidate_id?: string
+  automatic?: boolean
+}
+
+export interface ReadbackRequestBody {
+  candidate_id?: string
+}
+
+export interface WritebackActionResponse {
+  gate_resolution: string
+  readback_status: string
+  auto_reupload_allowed: boolean
+  gate?: GateOut | null
+  download_path?: string | null
+  download_url?: string | null
+  manual_upload_url: string
+  writeback?: WritebackOut | null
+  item: WorkbenchItemOut
+}
+
+export type Main34WritebackResponse = WritebackActionResponse
+export type Main34ReadbackResponse = WritebackActionResponse
+export type Main34CandidateResponse = WorkbenchItemOut
+export type Main34HumanReviewResponse = WorkbenchItemOut
+
 

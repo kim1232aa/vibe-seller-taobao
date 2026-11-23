@@ -6,12 +6,16 @@
 import type {
   ApiToken,
   CreatedApiToken,
-  Main34ItemsResponse,
-  Main34ScanResponse,
-  Main34CandidateResponse,
-  Main34HumanReviewResponse,
-  Main34WritebackResponse,
-  Main34ReadbackResponse,
+  WorkbenchListResponse,
+  ScanResponse,
+  WorkbenchItemOut,
+  AIReviewRequest,
+  AIReviewResponse,
+  WritebackActionResponse,
+  AttachCandidateRequest,
+  HumanReviewRequest,
+  WritebackRequestBody,
+  ReadbackRequestBody,
 } from './types'
 import {
   DEFAULT_TIMEOUT_MS, RequestTimeoutError, type RequestOptions,
@@ -168,14 +172,12 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
   if (!r.ok) throw new Error(`upload failed (${r.status})`)
 }
 
-// ─── 3:4 Main Image Workbench API (M14 / Design §9) ───
-// Note: Backend routes are specified by design §9 / M14 contract.
-// Interface shape subject to final calibration against M14 backend router.
+// ─── 3:4 Main Image Workbench API (Strictly aligned with M14 Router) ───
 export const main34Api = {
   getItems: (
     storeId: string,
     params?: { status?: string; q?: string; limit?: number; offset?: number },
-  ): Promise<Main34ItemsResponse> => {
+  ): Promise<WorkbenchListResponse> => {
     const qs = new URLSearchParams()
     if (params?.status && params.status !== 'all') qs.set('status', params.status)
     if (params?.q) qs.set('q', params.q)
@@ -184,43 +186,45 @@ export const main34Api = {
     const query = qs.toString() ? `?${qs.toString()}` : ''
     return api.get(`/api/stores/${storeId}/main-3-4/items${query}`)
   },
-  scan: (storeId: string): Promise<Main34ScanResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/scan`),
-  generateCandidate: (
+  scan: (storeId: string, items: unknown[] = []): Promise<ScanResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan`, { items }),
+  attachCandidate: (
     storeId: string,
     itemId: string,
-  ): Promise<Main34CandidateResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/candidates`),
-  batchGenerate: (
+    body: AttachCandidateRequest,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/candidates`, body),
+  aiReview: (
     storeId: string,
-    itemIds: string[],
-  ): Promise<{ ok: boolean; count: number }> =>
-    api.post(`/api/stores/${storeId}/main-3-4/candidates/batch`, { item_ids: itemIds }),
-  reviewCandidate: (
+    itemId: string,
+    body?: AIReviewRequest,
+  ): Promise<AIReviewResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/ai-review`, body || {}),
+  retry: (
     storeId: string,
-    candidateId: string,
-  ): Promise<{ ok: boolean }> =>
-    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/review`),
+    itemId: string,
+    body?: { automatic?: boolean },
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}),
+  skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
   submitHumanReview: (
     storeId: string,
-    candidateId: string,
-    payload: { action: 'approve' | 'reject'; note?: string },
-  ): Promise<Main34HumanReviewResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/human`, payload),
+    itemId: string,
+    payload: HumanReviewRequest,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/human-review`, payload),
   writeback: (
     storeId: string,
-    candidateId: string,
-  ): Promise<Main34WritebackResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/writeback`),
-  publish: (
-    storeId: string,
-    writebackId: string,
-  ): Promise<Main34ReadbackResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/writebacks/${writebackId}/publish`),
+    itemId: string,
+    body?: WritebackRequestBody,
+  ): Promise<WritebackActionResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback`, body || {}),
   readback: (
     storeId: string,
-    writebackId: string,
-  ): Promise<Main34ReadbackResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/writebacks/${writebackId}/readback`),
+    itemId: string,
+    body?: ReadbackRequestBody,
+  ): Promise<WritebackActionResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
 }
 

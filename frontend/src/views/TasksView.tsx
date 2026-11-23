@@ -306,6 +306,7 @@ export function TasksView({
                   <button
                     onClick={() => {
                       setIsMainImageTabSelected(true)
+                      setTaskSubTab('onetime')
                       setSelectedTask(null)
                       setSelectedSchedule(null)
                     }}

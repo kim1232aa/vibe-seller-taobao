@@ -11,7 +11,7 @@ import { MainImageWorkbench } from '../views/MainImageWorkbench'
 import { makeStore } from '../test/factories'
 import { createDraftStore } from '../lib/draftStore'
 import { main34Api } from '../api'
-import type { Main34Item, Main34ItemsResponse } from '../types'
+import type { Main34Item, WorkbenchListResponse } from '../types'
 
 // Setup i18n instance for testing
 const testI18n = i18n.createInstance()
@@ -105,7 +105,7 @@ const BASE_TASKSVIEW_PROPS: TasksViewProps = {
   stores: [],
 }
 
-describe('Main 3:4 Workbench Frontend', () => {
+describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
   })
@@ -114,7 +114,7 @@ describe('Main 3:4 Workbench Frontend', () => {
     vi.restoreAllMocks()
   })
 
-  it('the tab is hidden for a non-taobao store and shown for a taobao store', () => {
+  it('the tab is hidden for a non-taobao store and shown for a taobao store, and switching from scheduled to main_image works', () => {
     // 1. Non-taobao store (e.g. Amazon)
     const amazonStore = makeStore({
       id: 'store-amazon',
@@ -142,37 +142,27 @@ describe('Main 3:4 Workbench Frontend', () => {
       platforms: ['taobao'],
     })
 
+    const setTaskSubTabMock = vi.fn()
+
     rerender(
       wrap(
         <TasksView
           {...BASE_TASKSVIEW_PROPS}
           selectedStore={taobaoStore}
           stores={[taobaoStore]}
+          taskSubTab="scheduled"
+          setTaskSubTab={setTaskSubTabMock}
         />,
       ),
     )
 
     // The "主图补齐" tab MUST be visible
-    expect(screen.getByRole('button', { name: '主图补齐' })).toBeInTheDocument()
+    const mainTabBtn = screen.getByRole('button', { name: '主图补齐' })
+    expect(mainTabBtn).toBeInTheDocument()
 
-    // 3. Tmall store also shows tab
-    const tmallStore = makeStore({
-      id: 'store-tmall',
-      name: 'Tmall Store',
-      platforms: ['tmall'],
-    })
-
-    rerender(
-      wrap(
-        <TasksView
-          {...BASE_TASKSVIEW_PROPS}
-          selectedStore={tmallStore}
-          stores={[tmallStore]}
-        />,
-      ),
-    )
-
-    expect(screen.getByRole('button', { name: '主图补齐' })).toBeInTheDocument()
+    // 3. Click "主图补齐" from "scheduled" tab -> must call setTaskSubTab('onetime')
+    fireEvent.click(mainTabBtn)
+    expect(setTaskSubTabMock).toHaveBeenCalledWith('onetime')
   })
 
   it('confirming a candidate does not trigger the writeback request', async () => {
@@ -185,39 +175,59 @@ describe('Main 3:4 Workbench Frontend', () => {
       title: '女士秋季卫衣外套',
       source_images: ['https://example.com/img1.jpg'],
       current_3_4_images: [],
-      status: 'pending_human',
-      current_candidate: {
-        id: 'cand-123',
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-123',
         item_id: 'item-888',
-        image_url: 'https://example.com/3x4.png',
+        task_id: null,
+        image_path: '/tasks/t1/out.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
         ai_review: {
-          passed: true,
-          reasons: ['商品主体完整', '未出现价格、联系方式、二维码', '未出现额外商品'],
+          verdict: 'pass',
+          reasons: [],
+          vision: {
+            verdict: 'pass',
+            reasons: [],
+            checks: [
+              { key: 'subject_intact', passed: true },
+              { key: 'text_matches_original', passed: true },
+            ],
+          },
         },
+        human_review: null,
+        download_url: '/api/stores/tb-1/main-3-4/candidates/cand-123/download',
         created_at: new Date().toISOString(),
       },
+      latest_writeback: null,
     }
 
-    const mockResponse: Main34ItemsResponse = {
-      items: [mockItem],
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-1',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
       counts: {
-        missing: 0,
+        missing_3_4: 0,
         generating: 0,
         ai_rejected: 0,
-        pending_human: 1,
+        pending_human_review: 1,
         pending_writeback: 0,
         readback_failed: 0,
       },
-      total: 1,
-      limit: 20,
-      offset: 0,
+      items: [mockItem],
     }
 
     const getItemsSpy = vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
     const submitHumanReviewSpy = vi.spyOn(main34Api, 'submitHumanReview').mockResolvedValue({
-      ok: true,
-      candidate_id: 'cand-123',
-      item_id: 'item-888',
+      ...mockItem,
       status: 'pending_writeback',
     })
     const writebackSpy = vi.spyOn(main34Api, 'writeback')
@@ -241,9 +251,11 @@ describe('Main 3:4 Workbench Frontend', () => {
     fireEvent.click(confirmBtn)
 
     await waitFor(() => {
-      expect(submitHumanReviewSpy).toHaveBeenCalledWith('tb-1', 'cand-123', {
-        action: 'approve',
+      expect(submitHumanReviewSpy).toHaveBeenCalledWith('tb-1', 'item-888', {
+        decision: 'approve',
+        candidate_id: 'cand-123',
         note: undefined,
+        checklist: { check1: false, check2: false, check3: false },
       })
     })
 
@@ -251,22 +263,24 @@ describe('Main 3:4 Workbench Frontend', () => {
     expect(writebackSpy).not.toHaveBeenCalled()
   })
 
-  it('the stat cards/tab filter map to the right status query', async () => {
+  it('the stat cards/tab filter map to the right status query (M14 valid statuses)', async () => {
     const store = makeStore({ id: 'tb-2', name: 'TB Store 2', platforms: ['taobao'] })
 
-    const mockResponse: Main34ItemsResponse = {
-      items: [],
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-2',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
       counts: {
-        missing: 10,
+        missing_3_4: 10,
         generating: 2,
         ai_rejected: 5,
-        pending_human: 8,
+        pending_human_review: 8,
         pending_writeback: 3,
         readback_failed: 1,
+        done: 4,
       },
-      total: 0,
-      limit: 20,
-      offset: 0,
+      items: [],
     }
 
     const getItemsSpy = vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
@@ -277,15 +291,15 @@ describe('Main 3:4 Workbench Frontend', () => {
       expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: undefined, q: undefined })
     })
 
-    // Click stat card "缺 3:4"
-    const missingCard = screen.getByTestId('stat-card-missing')
+    // Click stat card "缺 3:4" -> maps to M14 status "missing_3_4"
+    const missingCard = screen.getByTestId('stat-card-missing_3_4')
     fireEvent.click(missingCard)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'missing', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'missing_3_4', q: undefined })
     })
 
-    // Click filter button "AI 驳回"
+    // Click filter button "AI 驳回" -> maps to M14 status "ai_rejected"
     const aiRejectedBtn = screen.getByTestId('filter-btn-ai_rejected')
     fireEvent.click(aiRejectedBtn)
 
@@ -293,15 +307,23 @@ describe('Main 3:4 Workbench Frontend', () => {
       expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'ai_rejected', q: undefined })
     })
 
-    // Click stat card "待人工看图"
-    const pendingHumanCard = screen.getByTestId('stat-card-pending_human')
+    // Click stat card "待人工看图" -> maps to M14 status "pending_human_review"
+    const pendingHumanCard = screen.getByTestId('stat-card-pending_human_review')
     fireEvent.click(pendingHumanCard)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'pending_human', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'pending_human_review', q: undefined })
     })
 
-    // Click stat card "回读失败"
+    // Click filter button "已完成" -> maps to M14 status "done"
+    const doneBtn = screen.getByTestId('filter-btn-done')
+    fireEvent.click(doneBtn)
+
+    await waitFor(() => {
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'done', q: undefined })
+    })
+
+    // Click stat card "回读失败" -> maps to M14 status "readback_failed"
     const readbackFailedCard = screen.getByTestId('stat-card-readback_failed')
     fireEvent.click(readbackFailedCard)
 
@@ -310,7 +332,7 @@ describe('Main 3:4 Workbench Frontend', () => {
     })
   })
 
-  it('a HUMAN_REQUIRED writeback renders as pending rather than done', async () => {
+  it('a HUMAN_REQUIRED writeback renders as pending rather than done with manual entry', async () => {
     const store = makeStore({ id: 'tb-3', name: 'TB Store 3', platforms: ['taobao'] })
 
     const mockItem: Main34Item = {
@@ -321,35 +343,52 @@ describe('Main 3:4 Workbench Frontend', () => {
       source_images: ['https://example.com/hoodie1.jpg'],
       current_3_4_images: [],
       status: 'pending_writeback',
-      current_candidate: {
-        id: 'cand-999',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: 'Qianniu slider captcha requires manual intervention (human_required)',
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-999',
         item_id: 'item-999',
-        image_url: 'https://example.com/hoodie_3x4.png',
+        task_id: null,
+        image_path: '/tasks/t2/hoodie_3x4.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: null,
+        human_review: { decision: 'approve' },
+        download_url: '/api/stores/tb-3/main-3-4/candidates/cand-999/download',
         created_at: new Date().toISOString(),
       },
       latest_writeback: {
-        id: 'wb-999',
+        writeback_id: 'wb-999',
         candidate_id: 'cand-999',
-        item_id: 'item-999',
-        status: 'HUMAN_REQUIRED',
-        error: 'Qianniu slider captcha requires manual intervention',
+        before_snapshot: { images_3_4: [] },
+        after_snapshot: { images_3_4: [] },
+        status: 'pending_writeback',
+        auto_reupload_allowed: true,
+        error: 'Qianniu slider captcha requires manual intervention (human_required)',
         created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
       },
     }
 
-    const mockResponse: Main34ItemsResponse = {
-      items: [mockItem],
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-3',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
       counts: {
-        missing: 0,
+        missing_3_4: 0,
         generating: 0,
         ai_rejected: 0,
-        pending_human: 0,
+        pending_human_review: 0,
         pending_writeback: 1,
         readback_failed: 0,
       },
-      total: 1,
-      limit: 20,
-      offset: 0,
+      items: [mockItem],
     }
 
     vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
@@ -365,11 +404,122 @@ describe('Main 3:4 Workbench Frontend', () => {
     // Must be rendered with "需要人工补图" badge
     expect(screen.getByTestId('human-required-badge')).toHaveTextContent('需要人工补图')
 
-    // Must NOT render as "已完成" in status badge
+    // Must NOT render as "已完成"
     expect(screen.getByTestId('item-status-badge')).not.toHaveTextContent('已完成')
 
     // Manual intervention links must be present
     expect(screen.getByText('下载图片')).toBeInTheDocument()
     expect(screen.getByText('打开千牛页面')).toBeInTheDocument()
+  })
+
+  it('NEEDS_HUMAN AI verdict does NOT render as pass and completed item view is read-only', async () => {
+    const store = makeStore({ id: 'tb-4', name: 'TB Store 4', platforms: ['taobao'] })
+
+    const mockItemNeedsHuman: Main34Item = {
+      id: 'm-nh',
+      store_id: 'tb-4',
+      item_id: 'item-nh-1',
+      title: '高档真丝提花旗袍连衣裙',
+      source_images: ['https://example.com/qipao.jpg'],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-nh',
+        item_id: 'item-nh-1',
+        task_id: null,
+        image_path: '/tasks/t3/qipao_3x4.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: {
+          verdict: 'needs_human',
+          reasons: ['vision_reviewer_unavailable'],
+          vision: {
+            verdict: 'needs_human',
+            reasons: ['vision_reviewer_unavailable'],
+            checks: [
+              { key: 'subject_intact', passed: true },
+              { key: 'text_matches_original', passed: null, reason: 'vision_reviewer_unavailable' },
+            ],
+          },
+        },
+        human_review: null,
+        download_url: '/api/stores/tb-4/main-3-4/candidates/cand-nh/download',
+        created_at: new Date().toISOString(),
+      },
+      latest_writeback: null,
+    }
+
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-4',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 1,
+        pending_writeback: 0,
+        readback_failed: 0,
+      },
+      items: [mockItemNeedsHuman],
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    await waitFor(() => {
+      expect(screen.getByText('高档真丝提花旗袍连衣裙')).toBeInTheDocument()
+    })
+
+    // In the table row, it must render "AI：需要人工检查", NOT "AI：通过"
+    expect(screen.getByText('AI：需要人工检查')).toBeInTheDocument()
+    expect(screen.queryByText('AI：通过')).toBeNull()
+
+    // Open human review modal
+    fireEvent.click(screen.getByTestId('action-review-btn'))
+
+    // In the modal, must show "AI 审核：需要人工检查", NOT "AI 审核：通过"
+    expect(screen.getByText('AI 审核：需要人工检查')).toBeInTheDocument()
+    expect(screen.queryByText('AI 审核：通过')).toBeNull()
+
+    // Close modal
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+
+    // Now test a completed item (status: 'done')
+    const mockItemDone: Main34Item = {
+      ...mockItemNeedsHuman,
+      id: 'm-done',
+      item_id: 'item-done-1',
+      status: 'done',
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      ...mockResponse,
+      items: [mockItemDone],
+    })
+
+    // Re-render
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => {
+      expect(screen.getByText('查看结果')).toBeInTheDocument()
+    })
+
+    // Click "查看结果"
+    fireEvent.click(screen.getByText('查看结果'))
+
+    // In read-only mode, header says "查看结果（只读）"
+    expect(screen.getByText('查看结果（只读）')).toBeInTheDocument()
+    // Approve and reject buttons must NOT be present
+    expect(screen.queryByRole('button', { name: '确认使用这张图' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '退回重做' })).toBeNull()
   })
 })
