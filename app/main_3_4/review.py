@@ -85,9 +85,6 @@ class VisionReviewInput(BaseModel):
     title: str
     candidate_image_path: str
     reference_images: tuple[str, ...] = ()
-    slot_index: int | None = None
-    generation_method: str | None = None
-    strict_text_check: bool = False
 
 
 class VisionReviewOutcome(BaseModel):

@@ -1,4 +1,4 @@
-"""Offline unit tests for AI 3:4 main-image generation and text-density guard."""
+"""Offline unit tests for AI 3:4 outpaint generation and text-density advisory."""
 
 from __future__ import annotations
 
@@ -12,19 +12,25 @@ import urllib.request
 
 import aiohttp
 import httpx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 import pytest
 
 from app import vision, vision_models
-from app.main_3_4 import ai_generator, ai_generator_prompts
+from app.main_3_4 import (
+    ai_generator,
+    ai_generator_prompts,
+    ai_orchestration,
+    orchestrator,
+)
 from app.main_3_4.ai_generator import (
     AI_QC_CHECK_MAP,
     DEFAULT_AI_ASPECT_RATIO,
-    DEFAULT_BOTTOM_BAND_RATIO,
-    DEFAULT_TOP_BAND_RATIO,
+    DEFAULT_WORKBENCH_AI_MODEL,
     RISK_FULL_IMAGE_TEXT_DISTORTION,
     RISK_NONE,
     RISK_TEXT_HEAVY,
+    RISK_VISIBLE_SEAM,
+    SEAM_VISIBLE_COLOR_STEP_THRESHOLD,
     AIGenerationError,
     AIGenerationFailureReason,
     AIMode,
@@ -32,11 +38,16 @@ from app.main_3_4.ai_generator import (
     ai_candidate_filename,
     ai_review_extra_instructions,
     build_ai_generation_prompt,
+    build_outpaint_reference,
     build_slot_options,
+    compose_outpaint_canvas,
     detect_text_heavy,
     generate_ai_3_4_image,
+    measure_seam_color_step,
     resolve_slot_method,
+    scale_source_for_outpaint,
 )
+from app.main_3_4.ai_generator_prompts import parse_ai_mode
 from app.main_3_4.generator import (
     TARGET_HEIGHT,
     TARGET_WIDTH,
@@ -88,30 +99,23 @@ def _make_white_bg_product_bytes(
 def _make_text_heavy_product_bytes(
     *,
     size: int = 800,
-    top_bg: tuple[int, int, int] = (230, 50, 50),
+    edge_bg: tuple[int, int, int] = (242, 238, 232),
     mid_color: tuple[int, int, int] = (40, 110, 210),
-    bot_bg: tuple[int, int, int] = (40, 175, 70),
 ) -> bytes:
-    img = Image.new('RGB', (size, size), (250, 250, 250))
+    img = Image.new('RGB', (size, size), edge_bg)
     draw = ImageDraw.Draw(img)
-    top_h = round(size * DEFAULT_TOP_BAND_RATIO)
-    bot_h = round(size * DEFAULT_BOTTOM_BAND_RATIO)
-    draw.rectangle([0, 0, size, top_h], fill=top_bg)
-    draw.rectangle([0, size - bot_h, size, size], fill=bot_bg)
-    draw.rectangle(
-        [160, top_h + 40, size - 160, size - bot_h - 40], fill=mid_color
-    )
-    for y in range(14, top_h - 10, 16):
+    draw.rectangle([160, 180, size - 160, size - 200], fill=mid_color)
+    for y in range(20, 140, 16):
         draw.text(
             (16, y),
             'PROMO 4 PACK COTTON AAA SALE NEW HOT DEAL LIMITED OFFER 100% PURE COTTON SOFT FIT EXTRA',
-            fill=(255, 255, 255),
+            fill=(25, 25, 25),
         )
-    for y in range(size - bot_h + 10, size - 16, 16):
+    for y in range(size - 160, size - 24, 16):
         draw.text(
             (16, y),
             'LIMITED OFFER BUY 3 GET 1 FREE QUALITY ASSURANCE TOP RATED FACTORY DIRECT FAST SHIP NOW',
-            fill=(255, 255, 255),
+            fill=(25, 25, 25),
         )
     return _png_bytes(img)
 
@@ -120,7 +124,7 @@ def _make_ai_3_4_bytes(
     *,
     width: int = 1086,
     height: int = 1448,
-    fill: tuple[int, int, int] = (180, 140, 220),
+    fill: tuple[int, int, int] = (242, 238, 232),
 ) -> bytes:
     img = Image.new('RGB', (width, height), fill)
     draw = ImageDraw.Draw(img)
@@ -129,6 +133,10 @@ def _make_ai_3_4_bytes(
         fill=(90, 60, 170),
     )
     return _png_bytes(img)
+
+
+def _path_exists(p: Path) -> bool:
+    return p.exists()
 
 
 def test_detect_text_heavy_distinguishes_white_bg_and_text_heavy():
@@ -154,23 +162,24 @@ def test_resolve_slot_method_never_silently_downgrades_user_ai_choice():
     white = detect_text_heavy(_make_white_bg_product_bytes())
     heavy = detect_text_heavy(_make_text_heavy_product_bytes())
 
-    # Default when omitted is extend.
     d_default = resolve_slot_method(1, heavy, opts=None)
     assert d_default.effective_method is GenerationMethod.EXTEND
     assert d_default.risk == RISK_NONE
 
-    # Item-level 'ai' honors 'ai' even on text-heavy slots and annotates risk.
     opts_item_ai = build_slot_options(generation_method='ai')
-    d_heavy_crop = resolve_slot_method(1, heavy, opts=opts_item_ai)
-    assert d_heavy_crop.effective_method is GenerationMethod.AI
-    assert d_heavy_crop.ai_mode is AIMode.CROP_RECOMPOSITE
-    assert d_heavy_crop.risk == RISK_TEXT_HEAVY
+    d_heavy_out = resolve_slot_method(1, heavy, opts=opts_item_ai)
+    assert d_heavy_out.effective_method is GenerationMethod.AI
+    assert d_heavy_out.ai_mode is AIMode.OUTPAINT
+    assert d_heavy_out.risk == RISK_TEXT_HEAVY
 
-    d_white_crop = resolve_slot_method(2, white, opts=opts_item_ai)
-    assert d_white_crop.effective_method is GenerationMethod.AI
-    assert d_white_crop.risk == RISK_NONE
+    d_white_out = resolve_slot_method(2, white, opts=opts_item_ai)
+    assert d_white_out.effective_method is GenerationMethod.AI
+    assert d_white_out.risk == RISK_NONE
 
-    # full_image adds full_image_text_distortion risk.
+    # Legacy alias maps cleanly to OUTPAINT.
+    assert AIMode.CROP_RECOMPOSITE is AIMode.OUTPAINT
+    assert parse_ai_mode('crop_recomposite') is AIMode.OUTPAINT
+
     opts_full = build_slot_options(generation_method='ai', ai_mode='full_image')
     assert resolve_slot_method(1, white, opts=opts_full).risk == (
         RISK_FULL_IMAGE_TEXT_DISTORTION
@@ -180,15 +189,17 @@ def test_resolve_slot_method_never_silently_downgrades_user_ai_choice():
     )
 
 
-def test_prompts_and_qc_mapping_cover_required_constraints():
-    crop_prompt = build_ai_generation_prompt(
-        'Acme Cotton Briefs', 2, ai_mode='crop_recomposite'
+def test_prompts_and_qc_mapping_cover_outpaint_and_full_image_constraints():
+    outpaint_prompt = build_ai_generation_prompt(
+        'Acme Cotton Briefs', 2, ai_mode='outpaint'
     )
-    assert '3:4' in crop_prompt
-    assert '第 2 张' in crop_prompt
-    assert '不许改变商品本身' in crop_prompt
-    assert '禁止出现任何文字' in crop_prompt
-    assert '禁止乱码' in crop_prompt
+    assert '3:4' in outpaint_prompt
+    assert 'Slot #2' in outpaint_prompt
+    assert 'Keep the whole centre area EXACTLY as it is' in outpaint_prompt
+    assert 'NO text' in outpaint_prompt
+    assert 'NO logos' in outpaint_prompt
+    assert 'NO extra products' in outpaint_prompt
+    assert 'NO frame lines' in outpaint_prompt
 
     full_prompt = build_ai_generation_prompt(
         'Acme Cotton Briefs', 3, ai_mode='full_image'
@@ -204,7 +215,7 @@ def test_prompts_and_qc_mapping_cover_required_constraints():
     assert '卖点' in full_prompt and '价格' in full_prompt
     assert '促销语' in full_prompt and '品牌' in full_prompt
 
-    extra = ai_review_extra_instructions('{"seam_y":[259,1603]}')
+    extra = ai_review_extra_instructions('{"seam_y":[240,1680]}')
     assert '无乱码' in extra and 'text_matches_original' in extra
     assert '货对版' in extra and 'same_product' in extra
     assert '无变形' in extra and 'no_artifacts' in extra
@@ -213,31 +224,66 @@ def test_prompts_and_qc_mapping_cover_required_constraints():
     assert set(AI_QC_CHECK_MAP) >= {'货对版', '无乱码', '无变形'}
 
 
-async def test_generate_ai_crop_recomposite_passes_middle_crop_and_pastes_bands(
+def test_compose_outpaint_canvas_keeps_center_pixels_bit_identical():
+    src = Image.new('RGB', (1440, 1440), (242, 238, 232))
+    draw = ImageDraw.Draw(src)
+    draw.rectangle([200, 200, 1240, 1240], fill=(35, 115, 205))
+    draw.text((40, 40), 'ORIGINAL CORNER TEXT 123', fill=(15, 15, 15))
+    draw.text((40, 1360), 'BOTTOM CORNER BADGE 4X', fill=(210, 40, 40))
+
+    # Build reference and verify reference size + top/bottom edge mean fill.
+    ref_img, y0, top_c, bot_c = build_outpaint_reference(src)
+    assert ref_img.size == (TARGET_WIDTH, TARGET_HEIGHT)
+    assert y0 == 240
+    assert all(abs(top_c[c] - (242, 238, 232)[c]) <= 4 for c in range(3))
+    assert all(abs(bot_c[c] - (242, 238, 232)[c]) <= 4 for c in range(3))
+
+    # AI returns a matching 3:4 background (smooth seam) with a completely
+    # different middle colour — pasting original must overwrite the middle 100%.
+    ai_match = Image.new('RGB', (1086, 1448), (242, 238, 232))
+    ImageDraw.Draw(ai_match).rectangle(
+        [200, 300, 880, 1140], fill=(10, 200, 10)
+    )
+    final, geom = compose_outpaint_canvas(
+        src, ai_match, source_size=(1440, 1440)
+    )
+    assert geom.placed_box == (0, 240, 1440, 1680)
+    assert geom.seam_y == (240, 1680)
+    assert final.crop(geom.placed_box).tobytes() == src.tobytes()
+    assert geom.seam_color_step_max <= SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+
+    # Mismatched AI background colour must produce a high measured seam step.
+    ai_clash = Image.new('RGB', (1086, 1448), (40, 40, 40))
+    final_clash, geom_clash = compose_outpaint_canvas(
+        src, ai_clash, source_size=(1440, 1440)
+    )
+    assert final_clash.crop(geom_clash.placed_box).tobytes() == src.tobytes()
+    assert geom_clash.seam_color_step_max > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+    assert (
+        measure_seam_color_step(final_clash, 240)
+        > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+    )
+
+
+async def test_generate_ai_outpaint_default_preserves_original_center_and_records_seam(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     captured: dict = {}
-    ai_fill = (175, 130, 225)
-    ai_png = _make_ai_3_4_bytes(width=1086, height=1448, fill=ai_fill)
+    edge_bg = (242, 238, 232)
+    ai_png = _make_ai_3_4_bytes(width=1086, height=1448, fill=edge_bg)
 
     async def _stub_generate_image(**kwargs):
         captured.update(kwargs)
         ref_path = Path(kwargs['task_dir']) / kwargs['reference_images'][0]
         with Image.open(ref_path) as ref_im:
             captured['ref_size'] = ref_im.size
-            captured['ref_center_rgb'] = ref_im.convert('RGB').getpixel((
-                ref_im.width // 2,
-                ref_im.height // 2,
-            ))
+            captured['ref_format'] = ref_im.format
         return ai_png
 
     monkeypatch.setattr(vision, 'generate_image', _stub_generate_image)
 
     src_bytes = _make_text_heavy_product_bytes(
-        size=800,
-        top_bg=(220, 40, 40),
-        mid_color=(40, 110, 210),
-        bot_bg=(40, 175, 70),
+        size=800, edge_bg=edge_bg, mid_color=(40, 110, 210)
     )
     out_dir = tmp_path / 'out'
     res = await generate_ai_3_4_image(
@@ -249,22 +295,17 @@ async def test_generate_ai_crop_recomposite_passes_middle_crop_and_pastes_bands(
         staging_dir=tmp_path / 'stage',
     )
 
-    # Verify Magpie contract via app.vision.generate_image.
+    # Verify Magpie contract via app.vision.generate_image & workbench default model.
     assert captured['provider'] == 'magpie'
     assert captured['aspect_ratio'] == DEFAULT_AI_ASPECT_RATIO == '3:4'
-    assert captured['model'] == vision_models.MAGPIE_MODEL_IDS[0]
+    assert captured['model'] == DEFAULT_WORKBENCH_AI_MODEL
+    assert vision_models.MAGPIE_MODEL_IDS[0] == 'auto/MiniMax-Image'
     assert len(captured['reference_images']) == 1
-    expected_mid_h = 800 - round(800 * 0.18) - round(800 * 0.22)
-    assert captured['ref_size'] == (800, expected_mid_h)
-    assert captured['ref_center_rgb'] == (40, 110, 210)
+    assert captured['ref_size'] == (1440, 1920)
+    assert captured['ref_format'] == 'JPEG'
+    assert not _path_exists(Path(captured['task_dir']))
 
-    # Temp task_dir cleaned up after completion.
-    def _exists(p: Path) -> bool:
-        return p.exists()
-
-    assert not _exists(Path(captured['task_dir']))
-
-    # Verify output path, dimensions, and non-colliding filename.
+    # Output dimensions, filename, and risk.
     assert res.filename == '1_100000000001_2_ai.jpg'
     assert res.filename != candidate_filename('100000000001', 2)
     assert res.output_path == out_dir / '1_100000000001_2_ai.jpg'
@@ -272,45 +313,77 @@ async def test_generate_ai_crop_recomposite_passes_middle_crop_and_pastes_bands(
     assert (res.width, res.height) == (TARGET_WIDTH, TARGET_HEIGHT)
     assert (res.raw_ai_width, res.raw_ai_height) == (1086, 1448)
     assert res.generation_method is GenerationMethod.AI
-    assert res.ai_mode is AIMode.CROP_RECOMPOSITE
+    assert res.ai_mode is AIMode.OUTPAINT
     assert res.risk == RISK_TEXT_HEAVY
 
-    # Verify original top/bottom bands were hard-pasted onto 1440x1920 canvas.
-    geom = res.recomposite_geometry
+    geom = res.outpaint_geometry
     assert geom is not None
-    assert geom.top_band_ratio == DEFAULT_TOP_BAND_RATIO
-    assert geom.bottom_band_ratio == DEFAULT_BOTTOM_BAND_RATIO
-    assert geom.top_paste_box is not None
-    assert geom.bottom_paste_box is not None
-    assert len(geom.seam_y) == 2
+    assert geom.placed_box == (0, 240, 1440, 1680)
+    assert geom.seam_y == (240, 1680)
+    assert geom.seam_color_step_max <= SEAM_VISIBLE_COLOR_STEP_THRESHOLD
 
-    with Image.open(res.output_path) as out_im:
+    # Saved JPEG center matches JPEG-encoded source byte-for-byte on 16x16 MCU grid.
+    with Image.open(io.BytesIO(src_bytes)) as src_im:
+        src_placed = scale_source_for_outpaint(src_im.convert('RGB'))
+    ref_buf = io.BytesIO()
+    src_placed.save(
+        ref_buf,
+        format='JPEG',
+        quality=res.jpeg_quality,
+        subsampling=0,
+        optimize=True,
+    )
+    with (
+        Image.open(res.output_path) as out_im,
+        Image.open(io.BytesIO(ref_buf.getvalue())) as ref_sq,
+    ):
         assert out_im.format == 'JPEG'
         assert out_im.size == (1440, 1920)
-        rgb = out_im.convert('RGB')
-        # Top-right corner of top band stays red from original top band.
-        top_px = rgb.getpixel((1380, 10))
-        assert top_px[0] > 180 and top_px[1] < 80
-        # Bottom-right corner of bottom band stays green from original band.
-        bot_px = rgb.getpixel((1380, 1910))
-        assert bot_px[1] > 140 and bot_px[0] < 80
-        # Middle band comes from AI output (purple/lavender), not original blue.
-        mid_px = rgb.getpixel((20, 960))
-        assert mid_px[0] > 140 and mid_px[2] > 180
+        out_center = out_im.convert('RGB').crop(geom.placed_box)
+        assert out_center.tobytes() == ref_sq.convert('RGB').tobytes()
+        diff = ImageChops.difference(out_center, src_placed)
+        assert sum(ImageStat.Stat(diff).mean) / 3.0 < 1.0
 
-    # Verify generation_note transparently records thresholds, blocks, and seams.
+    # generation_note records outpaint geometry, seam steps, and text analysis.
     note = json.loads(res.generation_note)
     assert note['generation_method'] == 'ai'
-    assert note['ai_mode'] == 'crop_recomposite'
+    assert note['ai_mode'] == 'outpaint'
     assert note['aspect_ratio'] == '3:4'
-    assert note['model'] == vision_models.MAGPIE_MODEL_IDS[0]
-    assert note['risk'] == RISK_TEXT_HEAVY
+    assert note['model'] == DEFAULT_WORKBENCH_AI_MODEL
+    assert note['seam_y'] == [240, 1680]
+    assert 'seam_color_step_top' in note
+    assert 'seam_color_step_bottom' in note
     assert len(note['text_analysis']['block_densities']) == 16
-    assert note['recomposite']['seam_y'] == list(geom.seam_y)
-    assert note['recomposite']['top_paste_box'] == list(geom.top_paste_box)
-    assert note['recomposite']['bottom_paste_box'] == list(
-        geom.bottom_paste_box
+
+
+async def test_outpaint_flags_visible_seam_and_handles_non_square_source(
+    tmp_path: Path,
+):
+    # Non-square landscape 1200x900 (>= 750 on both sides) scales to 1440x1080.
+    wide = Image.new('RGB', (1200, 900), (250, 250, 250))
+    ImageDraw.Draw(wide).rectangle([200, 150, 1000, 750], fill=(60, 120, 200))
+
+    async def _clashing_ai(**_kwargs):
+        # Dark background clashes with bright white edges -> visible_seam risk.
+        return _make_ai_3_4_bytes(width=1086, height=1448, fill=(30, 30, 30))
+
+    res = await generate_ai_3_4_image(
+        _png_bytes(wide),
+        'widget-006',
+        1,
+        output_dir=tmp_path / 'out_wide',
+        generate_image_fn=_clashing_ai,
     )
+    geom = res.outpaint_geometry
+    assert geom is not None
+    assert geom.source_size == (1200, 900)
+    assert geom.placed_size == (1440, 1080)
+    assert geom.placed_box == (0, 420, 1440, 1500)
+    assert geom.top_band_px == 420
+    assert geom.bottom_band_px == 420
+    assert geom.seam_y == (420, 1500)
+    assert geom.seam_color_step_max > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+    assert RISK_VISIBLE_SEAM in res.risk.split(',')
 
 
 async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
@@ -326,7 +399,7 @@ async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
         return _make_ai_3_4_bytes(width=900, height=1200)
 
     res = await generate_ai_3_4_image(
-        _make_white_bg_product_bytes(size=600),
+        _make_white_bg_product_bytes(size=800),
         'widget-006',
         1,
         title='Demo Widget',
@@ -335,13 +408,13 @@ async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
         ai_mode='full_image',
         generate_image_fn=_stub,
     )
-    assert captured['ref_size'] == (600, 600)
+    assert captured['ref_size'] == (800, 800)
     assert captured['aspect_ratio'] == '3:4'
     assert captured['model'] == 'gptfree-pool/gpt-image-2.6'
     assert '逐字保留' in captured['prompt']
     assert res.ai_mode is AIMode.FULL_IMAGE
     assert res.risk == RISK_FULL_IMAGE_TEXT_DISTORTION
-    assert res.recomposite_geometry is None
+    assert res.outpaint_geometry is None
     assert res.output_path.is_file()
 
 
@@ -410,15 +483,28 @@ async def test_honest_typed_failures_write_no_candidate_file(
             generate_image_fn=_stub,
         )
     assert exc_info.value.reason is expected_reason
-    assert not (out_dir / '1_widget-006_1_ai.jpg').exists()
-    assert not (out_dir / '1_widget-006_1.jpg').exists()
+    assert not _path_exists(out_dir / '1_widget-006_1_ai.jpg')
+    assert not _path_exists(out_dir / '1_widget-006_1.jpg')
 
 
-async def test_invalid_inputs_repo_guard_and_size_limit(tmp_path: Path):
-    white = _make_white_bg_product_bytes()
+async def test_source_below_750_repo_guard_model_check_and_size_limit(
+    tmp_path: Path,
+):
+    white = _make_white_bg_product_bytes(size=800)
 
     async def _ok_stub(**_kwargs):
         return _make_ai_3_4_bytes(width=900, height=1200)
+
+    # Source smaller than 750x750 fails with SOURCE_TOO_SMALL.
+    with pytest.raises(AIGenerationError) as small_exc:
+        await generate_ai_3_4_image(
+            _make_white_bg_product_bytes(size=600),
+            'widget-006',
+            1,
+            output_dir=tmp_path / 'out_small',
+            generate_image_fn=_ok_stub,
+        )
+    assert small_exc.value.reason is AIGenerationFailureReason.SOURCE_TOO_SMALL
 
     # Repo output_dir rejected.
     with pytest.raises(AIGenerationError) as repo_exc:
@@ -446,18 +532,6 @@ async def test_invalid_inputs_repo_guard_and_size_limit(tmp_path: Path):
         )
     assert model_exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
 
-    # Invalid crop ratios rejected.
-    with pytest.raises(AIGenerationError) as ratio_exc:
-        await generate_ai_3_4_image(
-            white,
-            'widget-006',
-            1,
-            output_dir=tmp_path / 'out',
-            top_band_ratio=0.5,
-            generate_image_fn=_ok_stub,
-        )
-    assert ratio_exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
-
     # Output size cap enforced honestly.
     with pytest.raises(AIGenerationError) as cap_exc:
         await generate_ai_3_4_image(
@@ -469,10 +543,10 @@ async def test_invalid_inputs_repo_guard_and_size_limit(tmp_path: Path):
             generate_image_fn=_ok_stub,
         )
     assert cap_exc.value.reason is AIGenerationFailureReason.AI_OUTPUT_TOO_LARGE
-    assert not (tmp_path / 'out_cap' / '1_widget-006_1_ai.jpg').exists()
+    assert not _path_exists(tmp_path / 'out_cap' / '1_widget-006_1_ai.jpg')
 
 
-def test_filename_uniqueness_and_module_hygiene():
+def test_filename_uniqueness_and_module_line_limit_hygiene():
     for slot in range(1, 6):
         ext_name = candidate_filename('100000000001', slot)
         ai_name = ai_candidate_filename('100000000001', slot)
@@ -483,7 +557,12 @@ def test_filename_uniqueness_and_module_hygiene():
     drive_re = re.compile(r'(?:^|[\s\'"])[A-Za-z]:(?:\\|/(?!/))')
     exe_re = re.compile(r'[A-Za-z0-9_-]+\.exe\b', re.IGNORECASE)
     os_path_tok = 'os.' + 'path'
-    for mod in (ai_generator, ai_generator_prompts):
+    for mod in (
+        ai_generator,
+        ai_generator_prompts,
+        ai_orchestration,
+        orchestrator,
+    ):
         path = Path(mod.__file__)
         text = path.read_text(encoding='utf-8')
         assert len(text.splitlines()) <= 800, f'{path} exceeded 800 lines'

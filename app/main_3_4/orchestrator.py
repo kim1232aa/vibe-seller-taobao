@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import VIBE_SELLER_DIR
+from app.main_3_4.ai_orchestration import ai_slot
 from app.main_3_4.generator import (
     MAX_MAIN_3_4_SLOTS,
     ExtensionMethod,
@@ -413,6 +414,8 @@ async def _process_source_slot(
             'Fetcher returned 0 bytes',
         )
 
+    if out := await ai_slot(slot_index, raw_bytes, item_id, source_url, cfg):
+        return out
     try:
         gen_res = await asyncio.to_thread(
             generate_slot_from_bytes,

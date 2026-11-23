@@ -84,19 +84,18 @@ requires: [qianniu-shared]
 
 ### 法三：AI 生成（工作台）
 
-工作台默认仍走零改动扩边（`generation_method='extend'`），支持在请求体中按整件（`generation_method='ai'`）或按格（`generation_methods={'1': 'ai', ...}`）显式启用 AI 生成，底层复用 `app.vision.generate_image`（Magpie 通道、`aspect_ratio='3:4'`），输出规范为 `1440×1920` 3:4 JPEG，文件名加 `_ai` 后缀（`1_<itemId>_<n>_ai.jpg`），与扩边候选 `1_<itemId>_<n>.jpg` 并存供人工对照、互不覆盖。
+工作台默认仍走零改动扩边（`generation_method='extend'`），支持在请求体中按整件（`generation_method='ai'`）或按格（`generation_methods={'1': 'ai', ...}`）显式启用 AI 生成，底层复用 `app.vision.generate_image`（Magpie 通道、`aspect_ratio='3:4'`，工作台默认模型 `gptfree-pool/gpt-image-2.6`，实测 `auto/MiniMax-Image` 当前返回 HTTP 502），输出规范为 `1440×1920` 3:4 JPEG，文件名加 `_ai` 后缀（`1_<itemId>_<n>_ai.jpg`），与扩边候选 `1_<itemId>_<n>.jpg` 并存供人工对照、互不覆盖。
 
 - **两种送图模式（`ai_mode` 可按格配置）**：
-  - `crop_recomposite`（默认，沿用 `refs/taobao-shop-growth` 第 4 节思路）：先从第 i 张 1:1 原图裁掉上下文字带（参数 `top_band_ratio` / `bottom_band_ratio`，默认 `0.18` / `0.22`），仅把中间商品区喂给模型，提示词禁止生成任何文字/乱码/变形；拿回无文字 3:4 底图后，把原图上下文字带等比硬贴回画布顶部与底部（不做羽化/模糊掩盖接缝），并将边带高度、贴回坐标与接缝 `seam_y` 写入 `generation_note`。
+  - `outpaint`（默认，**原图不动、AI 只向外画背景**）：原图等比缩放至宽 `1440`（1:1 缩成 `1440×1440`，非正方形缩至宽 `1440` 且高 ≤ `1440`；任一边小于 `750px` 按 `source_too_small` 拒绝），居中放入 `1440×1920` 画布；上下空带用原图上下边缘均色填充，仅在给模型看的参考图上用 `GaussianBlur(28)` 在中间外围 `60px` 环带柔化，提示词要求中间原样保留、仅向外延展连续背景且禁文字/Logo/额外商品/边框线；模型返回 3:4 图缩放至 `1440×1920` 作为底层后，把原图**原像素盖回中间**（不羽化成品接缝，编码前中间区与原图逐字节相同），并在 `generation_note` 记录 `placed_box`、`seam_y` 与实测接缝色差（超过 `12/255` 自动在 `risk` 追加 `visible_seam`）。
   - `full_image`（可选，不替用户砍掉）：整图送给模型，提示词要求逐字保留原图中文/数字/英文且不新增卖点/价格/促销语/品牌；参考项目实测仍有约 1/5 概率乱码，候选上固定标注 `risk='full_image_text_distortion'`。
-- **适用条件与文字带风险**：
-  - 纯白底无文字商品图最适合 AI 生成（建议 `top_band_ratio=0.0`、`bottom_band_ratio=0.0`，无贴回接缝）。
-  - 系统提供可解释的 4×4 分块边缘密度初版启发式检测，将阈值与全部 16 块数值写入 `generation_note`，判定为文字多时在 AI 候选上标注 `risk='text_heavy'`（`full_image` 叠加为 `text_heavy,full_image_text_distortion`）。**启发式只做告知与风险标注，绝不静默把用户选的 `'ai'` 改回 `'extend'`**；复杂印花或低对比大字可能误判，以人工/视觉 QC 为准。
-- **裁剪比例实测边界（18%/22% 不是跨类目圣旨）**：
-  - 默认 `0.18 / 0.22` 来自参考项目在「玻璃仪器」类目（主体居中、上下为独立纯色文字条带）的实测。
-  - 在服装/儿童内衣类目真实样图上的冒烟实测（`gptfree-pool/gpt-image-2.6`，原始返回 `1086×1448`）：AI 中间区主体还原度高且未产生乱码，但**对满幅实拍+角落叠加角标的主图，`0.18 / 0.22` 水平条带裁剪并不合适**——下 22% 会切穿左下角高度约 26% 的数量角标顶部，且上下边带已切入商品边缘与容器，硬贴回后在接缝 `y=259` / `y=1604` 处出现明显水平断层与容器/主体重影。建议：满幅角标图优先走零改动扩边；仅顶部有文字、底部无字条的图设 `bottom_band_ratio=0.0`；纯白底无字图设 `0.0 / 0.0`。
-- **审核重点与诚实失败**：
-  - 候选 `generation_method='ai'` 时自动开启严格文字核对（`strict_text_check=True`），对照原图重点查三项 QC（**货对版** `same_product` / **无乱码** `text_matches_original` / **无变形** `subject_intact` + `no_artifacts`）、**无新增元素**（`no_extra_items` / `no_prohibited_overlay`）以及贴回接缝是否割裂/重影。AI 审核不通过且开启自动重试时，退回扩边版交付（受 2 次自动重试上限约束），不循环用 AI 返工。
+- **适用条件与真实样图实测观察**：
+  - 早期方案曾尝试参考项目视频管线的「上 18% / 下 22% 水平切三条 + 贴回」，在满幅+角落角标主图上实测会切穿角标并造成双主体重影，已彻底废弃替换为 `outpaint`。
+  - 使用 `outpaint` 在 4 类真实服装样图上实测（`gptfree-pool/gpt-image-2.6`，均返回 `1086×1448`）：4 张成品中间 `1440×1440` 区域与原图逐像素一致（文字、角标、主体零改坏、零重影）；纯白底无字图接缝色差 `1.0/1.0`（肉眼不可见），斜纹面料图 `9.3/5.8`（基本无缝），满幅针织背景+角标图 `10.5/13.3`，亮暗不均实拍图 `25.3/15.0`（超阈值已由 `visible_seam` 诚实标出供人工复核）。
+  - 4×4 边缘密度初版启发式检测结果（阈值与 16 块数值）全部写入 `generation_note` 并按需标注 `risk='text_heavy'`。**启发式只做标注告知，绝不静默把用户选的 `'ai'` 改回 `'extend'`**。
+- **审核重点、重试原则与诚实失败**：
+  - 候选 `generation_method='ai'` 时自动开启严格文字核对（`strict_text_check=True`），对照原图重点查三项 QC（**货对版** `same_product` / **无乱码** `text_matches_original` / **无变形** `subject_intact` + `no_artifacts`）、**无新增元素**（`no_extra_items` / `no_prohibited_overlay`）以及上下延展背景接缝色差/伪影。
+  - **绝不静默改回扩边**：AI 候选审核驳回后的自动重试沿用该格原生成方式（仍受 2 次自动重试上限约束，第 3 次不通过停在 `ai_rejected` 等人）；`POST /retry` 未显式传生成参数时沿用该格上一次的 `generation_method` / `ai_mode` / `ai_model`，仅当用户显式切回 `'extend'` 才走扩边。
   - Magpie 未配置、超时、HTTP 报错（如网关返回 502）、返回图非 3:4、分辨率低于 `750×1000` 或文件损坏时，该格如实报告类型化 `SlotFailure` 且不产候选，**绝不拿扩边图冒充 AI 图**，其余格不受影响。
 
 ## AI 失败模式（为什么第一版不许 AI 重绘）

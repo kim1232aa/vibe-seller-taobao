@@ -23,10 +23,17 @@ from app.main_3_4.generator import (
 )
 
 DEFAULT_AI_ASPECT_RATIO = '3:4'
-DEFAULT_TOP_BAND_RATIO = 0.18
-DEFAULT_BOTTOM_BAND_RATIO = 0.22
-MAX_SINGLE_BAND_RATIO = 0.45
-MAX_COMBINED_BAND_RATIO = 0.85
+# Workbench-local default Magpie model. Live Magpie verification (2026-11-24)
+# observed HTTP 502 on global MAGPIE_MODEL_IDS[0] ('auto/MiniMax-Image'), while
+# 'gptfree-pool/gpt-image-2.6' consistently returned genuine 1086x1448 3:4
+# outpaint images in ~30s. Keep vision_models.MAGPIE_MODEL_IDS untouched.
+DEFAULT_WORKBENCH_AI_MODEL = 'gptfree-pool/gpt-image-2.6'
+
+MIN_AI_SOURCE_SIDE_PX = 750
+OUTPAINT_EDGE_SAMPLE_PX = 12
+OUTPAINT_REF_BLUR_RADIUS = 28
+OUTPAINT_REF_FEATHER_PX = 60
+SEAM_VISIBLE_COLOR_STEP_THRESHOLD = 12.0
 
 DEFAULT_TEXT_GRID_ROWS = 4
 DEFAULT_TEXT_GRID_COLS = 4
@@ -38,6 +45,7 @@ TEXT_ANALYSIS_SIZE = 256
 RISK_NONE = 'none'
 RISK_TEXT_HEAVY = 'text_heavy'
 RISK_FULL_IMAGE_TEXT_DISTORTION = 'full_image_text_distortion'
+RISK_VISIBLE_SEAM = 'visible_seam'
 TEXT_HEAVY_DISCLAIMER = (
     '初版启发式边缘密度检测，可能对复杂纹理/印花或低对比大字误判；'
     '仅用于风险标注与告知，不会改变用户指定的生成方式'
@@ -64,10 +72,19 @@ class GenerationMethod(StrEnum):
 
 
 class AIMode(StrEnum):
-    """How source pixels are sent to the image model in AI mode."""
+    """How source pixels are handled in AI mode.
 
-    CROP_RECOMPOSITE = 'crop_recomposite'
+    ``OUTPAINT`` (default): keeps the scaled original centered pixel-for-pixel
+    untouched while AI outpaints only the top/bottom background bands.
+    ``FULL_IMAGE`` (opt-in): sends the whole image for full AI generation with
+    explicit text-preservation prompt and risk label.
+    ``CROP_RECOMPOSITE`` is kept only as a backwards-compatibility alias for
+    ``OUTPAINT``; the legacy 3-strip cut path has been removed.
+    """
+
+    OUTPAINT = 'outpaint'
     FULL_IMAGE = 'full_image'
+    CROP_RECOMPOSITE = 'outpaint'
 
 
 class AIGenerationFailureReason(StrEnum):
@@ -82,7 +99,6 @@ class AIGenerationFailureReason(StrEnum):
     AI_OUTPUT_TOO_LARGE = 'ai_output_too_large'
     SOURCE_UNDECODABLE = 'source_undecodable'
     SOURCE_TOO_SMALL = 'source_too_small'
-    SOURCE_NOT_SQUARE = 'source_not_square'
     INVALID_REQUEST = 'invalid_request'
     OUTPUT_DIR_INSIDE_REPO = 'output_dir_inside_repo'
     PILLOW_UNAVAILABLE = 'pillow_unavailable'
@@ -139,20 +155,25 @@ class TextDensityAnalysis(BaseModel):
     disclaimer: str = TEXT_HEAVY_DISCLAIMER
 
 
-class CropRecompositeGeometry(BaseModel):
-    """Recorded crop/paste geometry so humans and QC can inspect seams."""
+class OutpaintGeometry(BaseModel):
+    """Measured outpaint placement and seam colour-jump metrics."""
 
     model_config = ConfigDict(frozen=True)
 
-    top_band_ratio: float
-    bottom_band_ratio: float
     source_size: tuple[int, int]
-    top_source_px: int
-    bottom_source_px: int
-    top_paste_box: tuple[int, int, int, int] | None
-    middle_ai_box: tuple[int, int, int, int]
-    bottom_paste_box: tuple[int, int, int, int] | None
+    placed_size: tuple[int, int]
+    placed_box: tuple[int, int, int, int]
+    top_band_px: int
+    bottom_band_px: int
     seam_y: tuple[int, ...]
+    seam_color_step_top: float | None = None
+    seam_color_step_bottom: float | None = None
+    seam_color_step_max: float = 0.0
+    seam_visible_threshold: float = SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+    ref_blur_radius: int = OUTPAINT_REF_BLUR_RADIUS
+    ref_feather_px: int = OUTPAINT_REF_FEATHER_PX
+    top_edge_rgb: tuple[int, int, int] = (255, 255, 255)
+    bottom_edge_rgb: tuple[int, int, int] = (255, 255, 255)
 
 
 class SlotMethodDecision(BaseModel):
@@ -175,11 +196,10 @@ class SlotGenerationOptions(BaseModel):
 
     generation_method: GenerationMethod = GenerationMethod.EXTEND
     generation_methods: dict[int, GenerationMethod] = {}
-    ai_mode: AIMode = AIMode.CROP_RECOMPOSITE
+    ai_mode: AIMode = AIMode.OUTPAINT
     ai_modes: dict[int, AIMode] = {}
     ai_model: str | None = None
-    top_band_ratio: float = DEFAULT_TOP_BAND_RATIO
-    bottom_band_ratio: float = DEFAULT_BOTTOM_BAND_RATIO
+    ai_models: dict[int, str] = {}
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None
 
 
@@ -204,28 +224,10 @@ class AIGeneratedImageResult(BaseModel):
     risk: str = RISK_NONE
     generation_note: str
     text_analysis: TextDensityAnalysis
-    recomposite_geometry: CropRecompositeGeometry | None = None
+    outpaint_geometry: OutpaintGeometry | None = None
     jpeg_quality: int
     quality_downshifted: bool
     encode_attempts: int
-
-
-class SlotDispatchOutcome(BaseModel):
-    """Unified output returned to the orchestrator for one generated slot."""
-
-    model_config = ConfigDict(frozen=True)
-
-    image_path: Path
-    filename: str
-    width: int
-    height: int
-    size_bytes: int
-    extension_method: Any = None
-    model_used: str | None = None
-    generation_method: GenerationMethod
-    generation_note: str
-    risk: str = RISK_NONE
-    aspect_ratio: str = DEFAULT_AI_ASPECT_RATIO
 
 
 def _clean_title(title: str) -> str:
@@ -236,41 +238,45 @@ def build_ai_generation_prompt(
     title: str,
     slot_index: int,
     *,
-    ai_mode: str = 'crop_recomposite',
+    ai_mode: str = 'outpaint',
 ) -> str:
     """Build the Magpie image-generation prompt for slot *slot_index*."""
+    resolved = parse_ai_mode(ai_mode)
     clean_title = _clean_title(title)
+
+    if resolved is AIMode.OUTPAINT:
+        title_clause = (
+            f' Product title context: {clean_title}.' if clean_title else ''
+        )
+        return (
+            'This is an e-commerce product main photo that sits in the '
+            'vertical centre of a taller 3:4 canvas. '
+            f'Slot #{slot_index}.{title_clause} '
+            'Keep the whole centre area EXACTLY as it is: do not redraw, '
+            'move, resize, recolour or crop the product, props, or any text. '
+            'Only extend the background OUTWARD into the bands above and '
+            'below, matching the exact background colour, brightness, '
+            'lighting, and surface texture right at the top and bottom edges '
+            '(if the original background is plain solid white or flat solid '
+            'colour, keep the extended bands strictly flat solid colour with '
+            'no added folds, gradients, or shadows) so that it reads as one '
+            'continuous photograph. The new background must contain NO text, '
+            'NO logos, NO extra products, NO people and NO frame lines. '
+            'Output the full vertical 3:4 image.'
+        )
+
     title_clause = f'商品标题参考：{clean_title}。' if clean_title else ''
-    slot_clause = f'这是第 {slot_index} 张商品主图。'
-
-    if ai_mode == AIMode.CROP_RECOMPOSITE.value:
-        return (
-            '请基于参考图中的商品主体，生成一张 3:4 竖版电商主图底图。'
-            f'{slot_clause}{title_clause}'
-            '严格要求：'
-            '1. 仅优化背景并自然延展为 3:4 竖版构图，将商品主体完整居中放置，'
-            '上下保留干净的背景留白以便后续贴回原图边带；'
-            '2. 不许改变商品本身，必须严格保持商品的款式、轮廓、颜色、图案、'
-            '材质与主体占比，禁止缩小商品或造成商品变形；'
-            '3. 画面中禁止出现任何文字、中文、英文、数字、卖点标语、价格、'
-            '促销角标、品牌 Logo 或水印（原图文字带已裁出，将在生成后原像素贴回）；'
-            '4. 禁止乱码、禁止扭曲变形、禁止新增原图不存在的物体或装饰元素。'
-        )
-
-    if ai_mode == AIMode.FULL_IMAGE.value:
-        return (
-            '请基于参考图生成一张 3:4 竖版电商主图。'
-            f'{slot_clause}{title_clause}'
-            '严格要求：'
-            '1. 输出必须为 3:4 竖版构图；'
-            '2. 必须逐字保留原图上所有文字（包括中文、数字、英文）的原样内容、'
-            '字形、笔画和相对位置，绝不可改写、遗漏、扭曲或重绘成乱码；'
-            '3. 不许改商品本身，严格保持商品的款式、外观、颜色、细节与主体比例，'
-            '禁止商品变形或明显缩小；'
-            '4. 禁止新增任何原图不存在的卖点、价格、促销语、品牌、角标、水印或额外元素。'
-        )
-
-    raise ValueError(f'Unsupported ai_mode: {ai_mode!r}')
+    return (
+        '请基于参考图生成一张 3:4 竖版电商主图。'
+        f'这是第 {slot_index} 张商品主图。{title_clause}'
+        '严格要求：'
+        '1. 输出必须为 3:4 竖版构图；'
+        '2. 必须逐字保留原图上所有文字（包括中文、数字、英文）的原样内容、'
+        '字形、笔画和相对位置，绝不可改写、遗漏、扭曲或重绘成乱码；'
+        '3. 不许改商品本身，严格保持商品的款式、外观、颜色、细节与主体比例，'
+        '禁止商品变形或明显缩小；'
+        '4. 禁止新增任何原图不存在的卖点、价格、促销语、品牌、角标、水印或额外元素。'
+    )
 
 
 def ai_review_extra_instructions(generation_note: str = '') -> str:
@@ -287,40 +293,17 @@ def ai_review_extra_instructions(generation_note: str = '') -> str:
         'subject_intact、no_artifacts）：核对商品本体是否与原图一致，'
         '是否存在改形、换款、变色、明显缩小或画面畸变；'
         '3. 无新增元素（no_extra_items、no_prohibited_overlay）：'
-        '核对是否新增了原图不存在的文字、卖点、价格、促销语、品牌或额外物体；'
-        '4. 接缝核查：若采用了原图上下边带贴回（crop_recomposite），'
-        '检查上下边带与中间 AI 区域的衔接线是否存在明显割裂、错位或重影。'
+        '核对上下延展背景或画面中是否新增了原图不存在的文字、卖点、价格、'
+        '促销语、品牌、边框线或额外物体；'
+        '4. 接缝与色差核查：若采用原图居中、AI 只向外延展背景（outpaint），'
+        '检查上下延展背景与原图边界接缝处是否存在明显色差、断层或重影'
+        '（如有问题写入 reasons，不新增 check key）。'
         '任一项不通过必须判 reject，不得放行。'
     )
     note = (generation_note or '').strip()
     if note:
         return f'{base} 生成元数据参考：{note[:600]}'
     return base
-
-
-def validate_band_ratios(
-    top_band_ratio: float, bottom_band_ratio: float
-) -> tuple[float, float]:
-    """Validate parameterized top/bottom text-band crop ratios."""
-    if not (0.0 <= top_band_ratio < MAX_SINGLE_BAND_RATIO):
-        raise AIGenerationError(
-            _R.INVALID_REQUEST,
-            f'top_band_ratio must be in [0, {MAX_SINGLE_BAND_RATIO}); '
-            f'got {top_band_ratio}',
-        )
-    if not (0.0 <= bottom_band_ratio < MAX_SINGLE_BAND_RATIO):
-        raise AIGenerationError(
-            _R.INVALID_REQUEST,
-            f'bottom_band_ratio must be in [0, {MAX_SINGLE_BAND_RATIO}); '
-            f'got {bottom_band_ratio}',
-        )
-    if top_band_ratio + bottom_band_ratio >= MAX_COMBINED_BAND_RATIO:
-        raise AIGenerationError(
-            _R.INVALID_REQUEST,
-            'top_band_ratio + bottom_band_ratio must be < '
-            f'{MAX_COMBINED_BAND_RATIO}',
-        )
-    return float(top_band_ratio), float(bottom_band_ratio)
 
 
 def ai_candidate_filename(
@@ -371,17 +354,18 @@ def parse_method(value: GenerationMethod | str | None) -> GenerationMethod:
 
 def parse_ai_mode(value: AIMode | str | None) -> AIMode:
     if value is None:
-        return AIMode.CROP_RECOMPOSITE
+        return AIMode.OUTPAINT
     if isinstance(value, AIMode):
         return value
     cleaned = str(value).strip().lower()
+    if cleaned == 'crop_recomposite':
+        return AIMode.OUTPAINT
     try:
         return AIMode(cleaned)
     except ValueError as exc:
         raise AIGenerationError(
             _R.INVALID_REQUEST,
-            f'Invalid ai_mode {value!r}; expected crop_recomposite or '
-            'full_image',
+            f'Invalid ai_mode {value!r}; expected outpaint or full_image',
         ) from exc
 
 
@@ -393,8 +377,7 @@ def build_slot_options(
     ai_mode: AIMode | str | None = None,
     ai_modes: Mapping[str | int, AIMode | str] | None = None,
     ai_model: str | None = None,
-    top_band_ratio: float | None = None,
-    bottom_band_ratio: float | None = None,
+    ai_models: Mapping[str | int, str] | None = None,
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None,
 ) -> SlotGenerationOptions | None:
     """Validate and pack per-item/per-slot generation options."""
@@ -404,24 +387,22 @@ def build_slot_options(
         ai_mode is not None,
         bool(ai_modes),
         ai_model is not None,
-        top_band_ratio is not None,
-        bottom_band_ratio is not None,
+        bool(ai_models),
         ai_generate_fn is not None,
     ))
     if not has_any:
         return None
-    top_r, bot_r = validate_band_ratios(
-        DEFAULT_TOP_BAND_RATIO if top_band_ratio is None else top_band_ratio,
-        DEFAULT_BOTTOM_BAND_RATIO
-        if bottom_band_ratio is None
-        else bottom_band_ratio,
-    )
     per_slot_methods = {
         parse_slot_key(k): parse_method(v)
         for k, v in (generation_methods or {}).items()
     }
     per_slot_modes = {
         parse_slot_key(k): parse_ai_mode(v) for k, v in (ai_modes or {}).items()
+    }
+    per_slot_models = {
+        parse_slot_key(k): str(v).strip()
+        for k, v in (ai_models or {}).items()
+        if str(v).strip()
     }
     clean_model = (ai_model or '').strip() or None
     return SlotGenerationOptions(
@@ -430,14 +411,13 @@ def build_slot_options(
         ai_mode=parse_ai_mode(ai_mode),
         ai_modes=per_slot_modes,
         ai_model=clean_model,
-        top_band_ratio=top_r,
-        bottom_band_ratio=bot_r,
+        ai_models=per_slot_models,
         ai_generate_fn=ai_generate_fn,
     )
 
 
 def extract_generation_request_kwargs(body: Any) -> dict[str, Any]:
-    """Extract non-default AI/per-slot kwargs from GenerateRequest/RetryRequest."""
+    """Extract explicit AI/per-slot kwargs from GenerateRequest/RetryRequest."""
     if body is None:
         return {}
     out: dict[str, Any] = {}
@@ -447,8 +427,6 @@ def extract_generation_request_kwargs(body: Any) -> dict[str, Any]:
         'ai_mode',
         'ai_modes',
         'ai_model',
-        'top_band_ratio',
-        'bottom_band_ratio',
     ):
         val = getattr(body, field, None)
         if val is not None:
@@ -467,22 +445,15 @@ def requested_method_for_slot(
     return opts.generation_method
 
 
-def expected_slot_filenames(
-    item_id: str, slot_index: int, opts: SlotGenerationOptions | None
-) -> tuple[str, ...]:
-    """Filenames that slot *slot_index* will read or produce."""
-    if requested_method_for_slot(slot_index, opts) is GenerationMethod.AI:
-        return (ai_candidate_filename(item_id, slot_index),)
-    return (candidate_filename(item_id, slot_index),)
-
-
-def target_filename_for_slot(
-    item_id: str, slot_index: int, opts: SlotGenerationOptions | None
-) -> str:
-    """Target filename for *slot_index* under *opts*."""
-    if requested_method_for_slot(slot_index, opts) is GenerationMethod.AI:
-        return ai_candidate_filename(item_id, slot_index)
-    return candidate_filename(item_id, slot_index)
+def requested_model_for_slot(
+    slot_index: int, opts: SlotGenerationOptions | None
+) -> str | None:
+    """Return explicit per-slot or item-level AI model, or None for default."""
+    if opts is None:
+        return None
+    if slot_index in opts.ai_models:
+        return opts.ai_models[slot_index]
+    return opts.ai_model
 
 
 def ensure_outside_repo(target_dir: Path) -> Path:
@@ -497,13 +468,21 @@ def ensure_outside_repo(target_dir: Path) -> Path:
     return target_dir
 
 
-def compute_ai_risk(text_analysis: TextDensityAnalysis, ai_mode: AIMode) -> str:
+def compute_ai_risk(
+    text_analysis: TextDensityAnalysis,
+    ai_mode: AIMode,
+    *,
+    seam_color_step_max: float | None = None,
+    seam_threshold: float = SEAM_VISIBLE_COLOR_STEP_THRESHOLD,
+) -> str:
     """Return advisory risk label(s) for an AI candidate (never empty)."""
     risks: list[str] = []
     if text_analysis.is_text_heavy:
         risks.append(RISK_TEXT_HEAVY)
     if ai_mode is AIMode.FULL_IMAGE:
         risks.append(RISK_FULL_IMAGE_TEXT_DISTORTION)
+    if seam_color_step_max is not None and seam_color_step_max > seam_threshold:
+        risks.append(RISK_VISIBLE_SEAM)
     return ','.join(risks) if risks else RISK_NONE
 
 
@@ -522,7 +501,7 @@ def resolve_slot_method(
     ai_mode = (
         opts.ai_modes.get(slot_index, opts.ai_mode)
         if opts is not None
-        else AIMode.CROP_RECOMPOSITE
+        else AIMode.OUTPAINT
     )
     if req_method is GenerationMethod.EXTEND:
         return SlotMethodDecision(
@@ -533,7 +512,6 @@ def resolve_slot_method(
             text_heavy_advisory=text_analysis.is_text_heavy,
             risk=RISK_NONE,
         )
-
     return SlotMethodDecision(
         slot_index=slot_index,
         requested_method=req_method,
@@ -553,7 +531,7 @@ def format_generation_note(
     text_analysis: TextDensityAnalysis | None = None,
     ai_mode: AIMode | None = None,
     risk: str = RISK_NONE,
-    recomposite_geometry: CropRecompositeGeometry | None = None,
+    outpaint_geometry: OutpaintGeometry | None = None,
     raw_ai_size: tuple[int, int] | None = None,
     output_size: tuple[int, int] | None = None,
     extension_method: str | None = None,
@@ -577,28 +555,14 @@ def format_generation_note(
         payload['extension_method'] = extension_method
     if choice_reason is not None:
         payload['choice_reason'] = choice_reason
-    if recomposite_geometry is not None:
-        payload['recomposite'] = recomposite_geometry.model_dump(mode='json')
+    if outpaint_geometry is not None:
+        payload['outpaint'] = outpaint_geometry.model_dump(mode='json')
+        payload['seam_y'] = list(outpaint_geometry.seam_y)
+        payload['seam_color_step_top'] = outpaint_geometry.seam_color_step_top
+        payload['seam_color_step_bottom'] = (
+            outpaint_geometry.seam_color_step_bottom
+        )
+        payload['seam_color_step_max'] = outpaint_geometry.seam_color_step_max
     if text_analysis is not None:
         payload['text_analysis'] = text_analysis.model_dump(mode='json')
     return json.dumps(payload, ensure_ascii=False)
-
-
-def apply_candidate_generation_fields(cand: Any, prod: Any) -> None:
-    """Assign M34/M37 candidate generation fields directly on ORM record."""
-    cand.slot_index = prod.slot_index
-    cand.generation_method = prod.generation_method
-    cand.generation_note = prod.generation_note
-    cand.risk = prod.risk
-
-
-def resolve_candidate_generation_method(candidate: Any) -> str:
-    """Read ``candidate.generation_method`` when populated, else infer from path."""
-    if hasattr(candidate, 'generation_method'):
-        val = candidate.generation_method
-        if isinstance(val, str) and val.strip():
-            return val.strip().lower()
-    image_path = getattr(candidate, 'image_path', '') or ''
-    if Path(image_path).stem.endswith('_ai'):
-        return GenerationMethod.AI.value
-    return GenerationMethod.EXTEND.value

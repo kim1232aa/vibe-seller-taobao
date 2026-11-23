@@ -1,19 +1,22 @@
 """AI-assisted 3:4 main-image generation per slot via Magpie.
 
 Reuses ``app.vision.generate_image`` (Magpie provider, ``aspect_ratio='3:4'``)
-without duplicating gateway transport logic, and implements:
-- Explainable block edge-density text detection (advisory only: tags
-  ``risk='text_heavy'`` and logs thresholds/block scores; never silently
-  downgrades a user's ``'ai'`` choice to ``'extend'``).
-- ``crop_recomposite`` (default): crop top/bottom marketing text bands
-  (default 18% / 22% from ``refs/taobao-shop-growth`` §4, parameterized),
-  send only the middle product area to AI generation for a text-free 3:4
-  base, then hard-paste the untouched original bands back at exact coordinates
-  (no feathering/blur hiding seams) and log coordinates in ``generation_note``.
-- ``full_image`` (opt-in): send the full source with strict verbatim text
-  preservation instructions and tag ``risk='full_image_text_distortion'``.
+without duplicating gateway transport logic:
+- ``AIMode.OUTPAINT`` (default): scales the original source to width 1440
+  (1440x1440 for 1:1; height <= 1440 for non-square), places it centered on a
+  1440x1920 canvas with edge-mean top/bottom bands softened in an outer 60px
+  ring as the *model reference only*, asks Magpie to extend only the
+  background outward, then pastes the untouched original pixels back over the
+  center (asserting byte-for-byte identity pre-encode) and measures actual
+  seam colour jumps (tagging ``risk='visible_seam'`` above threshold).
+- ``AIMode.FULL_IMAGE`` (opt-in): sends the full original with explicit
+  verbatim text-preservation instructions and tags
+  ``risk='full_image_text_distortion'``.
+- Explainable 4x4 edge-density text detection tags ``risk='text_heavy'`` and
+  writes all thresholds and block scores into ``generation_note``; it never
+  silently downgrades a user's ``'ai'`` choice to ``'extend'``.
 - Honest typed per-slot failures: never substitutes border-extension output
-  for a failed AI call, and never marks failures as success.
+  for a failed AI call.
 """
 
 from __future__ import annotations
@@ -34,54 +37,52 @@ from app.main_3_4.ai_generator_prompts import (
     AI_QC_CHECK_MAP as AI_QC_CHECK_MAP,
     DEFAULT_AI_ASPECT_RATIO as DEFAULT_AI_ASPECT_RATIO,
     DEFAULT_BLOCK_DENSITY_THRESHOLD as DEFAULT_BLOCK_DENSITY_THRESHOLD,
-    DEFAULT_BOTTOM_BAND_RATIO as DEFAULT_BOTTOM_BAND_RATIO,
     DEFAULT_EDGE_PIXEL_THRESHOLD as DEFAULT_EDGE_PIXEL_THRESHOLD,
     DEFAULT_HEAVY_BLOCK_RATIO_THRESHOLD as DEFAULT_HEAVY_BLOCK_RATIO_THRESHOLD,
     DEFAULT_TEXT_GRID_COLS as DEFAULT_TEXT_GRID_COLS,
     DEFAULT_TEXT_GRID_ROWS as DEFAULT_TEXT_GRID_ROWS,
-    DEFAULT_TOP_BAND_RATIO as DEFAULT_TOP_BAND_RATIO,
+    DEFAULT_WORKBENCH_AI_MODEL as DEFAULT_WORKBENCH_AI_MODEL,
     FATAL_AI_FAILURE_REASONS as FATAL_AI_FAILURE_REASONS,
+    MIN_AI_SOURCE_SIDE_PX as MIN_AI_SOURCE_SIDE_PX,
+    OUTPAINT_EDGE_SAMPLE_PX as OUTPAINT_EDGE_SAMPLE_PX,
+    OUTPAINT_REF_BLUR_RADIUS as OUTPAINT_REF_BLUR_RADIUS,
+    OUTPAINT_REF_FEATHER_PX as OUTPAINT_REF_FEATHER_PX,
     RISK_FULL_IMAGE_TEXT_DISTORTION as RISK_FULL_IMAGE_TEXT_DISTORTION,
     RISK_NONE as RISK_NONE,
     RISK_TEXT_HEAVY as RISK_TEXT_HEAVY,
+    RISK_VISIBLE_SEAM as RISK_VISIBLE_SEAM,
+    SEAM_VISIBLE_COLOR_STEP_THRESHOLD as SEAM_VISIBLE_COLOR_STEP_THRESHOLD,
     TEXT_ANALYSIS_SIZE as TEXT_ANALYSIS_SIZE,
     TEXT_HEAVY_DISCLAIMER as TEXT_HEAVY_DISCLAIMER,
     AIGeneratedImageResult as AIGeneratedImageResult,
     AIGenerationError as AIGenerationError,
     AIGenerationFailureReason as AIGenerationFailureReason,
     AIMode as AIMode,
-    CropRecompositeGeometry as CropRecompositeGeometry,
     GenerationMethod as GenerationMethod,
-    SlotDispatchOutcome as SlotDispatchOutcome,
+    OutpaintGeometry as OutpaintGeometry,
     SlotGenerationOptions as SlotGenerationOptions,
     SlotMethodDecision as SlotMethodDecision,
     TextDensityAnalysis as TextDensityAnalysis,
     ai_candidate_filename as ai_candidate_filename,
     ai_review_extra_instructions as ai_review_extra_instructions,
-    apply_candidate_generation_fields as apply_candidate_generation_fields,
     build_ai_generation_prompt as build_ai_generation_prompt,
     build_slot_options as build_slot_options,
     compute_ai_risk,
     ensure_outside_repo,
-    expected_slot_filenames as expected_slot_filenames,
     extract_generation_request_kwargs as extract_generation_request_kwargs,
     format_generation_note as format_generation_note,
     parse_ai_mode,
     requested_method_for_slot as requested_method_for_slot,
-    resolve_candidate_generation_method as resolve_candidate_generation_method,
+    requested_model_for_slot as requested_model_for_slot,
     resolve_slot_method as resolve_slot_method,
-    target_filename_for_slot as target_filename_for_slot,
-    validate_band_ratios,
 )
 from app.main_3_4.generator import (
     DEFAULT_JPEG_QUALITY,
     FALLBACK_JPEG_QUALITY,
     MAX_OUTPUT_BYTES,
-    MIN_SOURCE_SIDE_PX,
     TARGET_ASPECT_RATIO,
     TARGET_HEIGHT,
     TARGET_WIDTH,
-    GeneratedImageResult,
 )
 from app.main_3_4.review import MIN_HEIGHT, MIN_WIDTH
 from app.taobao_publish.models import (
@@ -95,20 +96,23 @@ if TYPE_CHECKING:
 
 _R = AIGenerationFailureReason
 _TRANSPARENT_CANVAS_RGB = (255, 255, 255)
+_REFERENCE_JPEG_QUALITY = 90
 
 
-def _load_pillow() -> tuple[Any, Any, Any]:
+def _load_pillow() -> tuple[Any, Any, Any, Any, Any]:
     try:
         from PIL import (  # noqa: PLC0415 -- lazy: Pillow is optional
             Image,
+            ImageDraw,
             ImageFilter,
             ImageOps,
+            ImageStat,
         )
     except ImportError as exc:
         raise AIGenerationError(
             _R.PILLOW_UNAVAILABLE, 'Pillow is required for AI 3:4 generation'
         ) from exc
-    return Image, ImageFilter, ImageOps
+    return Image, ImageDraw, ImageFilter, ImageOps, ImageStat
 
 
 def _to_opaque_rgb(img: PILImage.Image, image_mod: Any) -> PILImage.Image:
@@ -135,7 +139,7 @@ def _decode_rgb_bytes(
     label: str,
     slot_index: int | None = None,
 ) -> PILImage.Image:
-    Image, _flt, ImageOps = _load_pillow()
+    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
     if not raw_bytes:
         raise AIGenerationError(
             reason, f'{label}: empty bytes', slot_index=slot_index
@@ -160,7 +164,7 @@ def detect_text_heavy_image(
     heavy_block_ratio_threshold: float = DEFAULT_HEAVY_BLOCK_RATIO_THRESHOLD,
 ) -> TextDensityAnalysis:
     """Pure, explainable block edge-density heuristic for text-heavy images."""
-    Image, ImageFilter, _ops = _load_pillow()
+    Image, _draw, ImageFilter, _ops, _stat = _load_pillow()
     if grid_rows < 1 or grid_cols < 1:
         raise AIGenerationError(
             _R.INVALID_REQUEST,
@@ -234,11 +238,171 @@ def detect_text_heavy(
     )
 
 
-def _decode_and_validate_source(
-    source_bytes: bytes,
+def _edge_mean_rgb(
+    im: PILImage.Image, box: tuple[int, int, int, int]
+) -> tuple[int, int, int]:
+    _Image, _draw, _flt, _ops, ImageStat = _load_pillow()
+    mean = ImageStat.Stat(im.crop(box)).mean[:3]
+    return (
+        max(0, min(255, int(mean[0]))),
+        max(0, min(255, int(mean[1]))),
+        max(0, min(255, int(mean[2]))),
+    )
+
+
+def measure_seam_color_step(im: PILImage.Image, y: int) -> float:
+    """Mean per-channel RGB jump across row *y* (0 = perfectly continuous)."""
+    tw = im.width
+    above = im.crop((0, max(0, y - 6), tw, max(1, y - 2))).resize((48, 1))
+    below = im.crop((
+        0,
+        min(im.height - 1, y + 3),
+        tw,
+        min(im.height, y + 7),
+    )).resize((48, 1))
+    a_bytes = above.tobytes()
+    b_bytes = below.tobytes()
+    if not a_bytes or len(a_bytes) != len(b_bytes):
+        return 0.0
+    return round(
+        sum(abs(a - b) for a, b in zip(a_bytes, b_bytes, strict=True))
+        / len(a_bytes),
+        2,
+    )
+
+
+def scale_source_for_outpaint(src_rgb: PILImage.Image) -> PILImage.Image:
+    """Scale source to width 1440 with height <= 1440 (square -> 1440x1440)."""
+    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
+    src_w, src_h = src_rgb.size
+    if src_w == src_h:
+        if (src_w, src_h) == (TARGET_WIDTH, TARGET_WIDTH):
+            return src_rgb.copy()
+        return ImageOps.fit(
+            src_rgb,
+            (TARGET_WIDTH, TARGET_WIDTH),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.5),
+        )
+    scaled_h = round(src_h * TARGET_WIDTH / src_w)
+    if scaled_h <= TARGET_WIDTH:
+        return src_rgb.resize(
+            (TARGET_WIDTH, max(1, scaled_h)), Image.Resampling.LANCZOS
+        )
+    return ImageOps.fit(
+        src_rgb,
+        (TARGET_WIDTH, TARGET_WIDTH),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
+
+
+def build_outpaint_reference(
+    src_placed: PILImage.Image,
     *,
-    slot_index: int,
-    aspect_tolerance: float,
+    blur_radius: int = OUTPAINT_REF_BLUR_RADIUS,
+    feather_px: int = OUTPAINT_REF_FEATHER_PX,
+) -> tuple[PILImage.Image, int, tuple[int, int, int], tuple[int, int, int]]:
+    """Build the 1440x1920 model reference image for background outpainting.
+
+    Fills top/bottom bands with edge-strip mean RGB and blends a Gaussian-blurred
+    version within the 60px ring outside the centered source so the model sees
+    one continuous photograph instead of a hard collage boundary.
+    This image is sent ONLY to the model as reference, never used as final.
+    """
+    Image, ImageDraw, ImageFilter, _ops, _stat = _load_pillow()
+    placed_w, placed_h = src_placed.size
+    sample_h = min(OUTPAINT_EDGE_SAMPLE_PX, placed_h)
+    top_c = _edge_mean_rgb(src_placed, (0, 0, placed_w, sample_h))
+    bot_c = _edge_mean_rgb(
+        src_placed, (0, max(0, placed_h - sample_h), placed_w, placed_h)
+    )
+    y0 = (TARGET_HEIGHT - placed_h) // 2
+    y1 = y0 + placed_h
+
+    canvas = Image.new('RGB', (TARGET_WIDTH, TARGET_HEIGHT), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    if y0 > 0:
+        draw.rectangle((0, 0, TARGET_WIDTH, y0), fill=top_c)
+    if y1 < TARGET_HEIGHT:
+        draw.rectangle((0, y1, TARGET_WIDTH, TARGET_HEIGHT), fill=bot_c)
+    canvas.paste(src_placed, (0, y0))
+
+    if blur_radius > 0 and feather_px > 0:
+        blurred = canvas.filter(ImageFilter.GaussianBlur(blur_radius))
+        mask = Image.new('L', (TARGET_WIDTH, TARGET_HEIGHT), 0)
+        mask_draw = ImageDraw.Draw(mask)
+        if y0 > 0:
+            mask_draw.rectangle(
+                (0, max(0, y0 - feather_px), TARGET_WIDTH, y0), fill=255
+            )
+        if y1 < TARGET_HEIGHT:
+            mask_draw.rectangle(
+                (0, y1, TARGET_WIDTH, min(TARGET_HEIGHT, y1 + feather_px)),
+                fill=255,
+            )
+        canvas = Image.composite(blurred, canvas, mask)
+    return canvas, y0, top_c, bot_c
+
+
+def compose_outpaint_canvas(
+    src_placed: PILImage.Image,
+    ai_rgb: PILImage.Image,
+    *,
+    source_size: tuple[int, int] | None = None,
+    top_edge_rgb: tuple[int, int, int] = (255, 255, 255),
+    bottom_edge_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> tuple[PILImage.Image, OutpaintGeometry]:
+    """Composite untouched ``src_placed`` over AI-outpainted 1440x1920 base.
+
+    Never feathers the final seam; asserts byte-for-byte identity of the center
+    placed rectangle and measures actual seam colour jumps on the composite.
+    """
+    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
+    placed_w, placed_h = src_placed.size
+    y0 = (TARGET_HEIGHT - placed_h) // 2
+    y1 = y0 + placed_h
+    placed_box = (0, y0, placed_w, y1)
+
+    ai_fit = ImageOps.fit(
+        ai_rgb,
+        (TARGET_WIDTH, TARGET_HEIGHT),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
+    final = ai_fit.copy()
+    final.paste(src_placed, (0, y0))
+    if final.crop(placed_box).tobytes() != src_placed.tobytes():
+        raise AssertionError('Center placed pixels drifted from original')
+
+    seams: list[int] = []
+    step_top: float | None = None
+    step_bot: float | None = None
+    if y0 >= 6:
+        seams.append(y0)
+        step_top = measure_seam_color_step(final, y0)
+    if y1 <= TARGET_HEIGHT - 7:
+        seams.append(y1)
+        step_bot = measure_seam_color_step(final, y1)
+    steps = [s for s in (step_top, step_bot) if s is not None]
+    geometry = OutpaintGeometry(
+        source_size=source_size or src_placed.size,
+        placed_size=(placed_w, placed_h),
+        placed_box=placed_box,
+        top_band_px=y0,
+        bottom_band_px=TARGET_HEIGHT - y1,
+        seam_y=tuple(seams),
+        seam_color_step_top=step_top,
+        seam_color_step_bottom=step_bot,
+        seam_color_step_max=max(steps) if steps else 0.0,
+        top_edge_rgb=top_edge_rgb,
+        bottom_edge_rgb=bottom_edge_rgb,
+    )
+    return final, geometry
+
+
+def _decode_and_validate_source(
+    source_bytes: bytes, *, slot_index: int
 ) -> PILImage.Image:
     rgb = _decode_rgb_bytes(
         source_bytes,
@@ -247,18 +411,10 @@ def _decode_and_validate_source(
         slot_index=slot_index,
     )
     w, h = rgb.size
-    if w < MIN_SOURCE_SIDE_PX or h < MIN_SOURCE_SIDE_PX:
+    if w < MIN_AI_SOURCE_SIDE_PX or h < MIN_AI_SOURCE_SIDE_PX:
         raise AIGenerationError(
             _R.SOURCE_TOO_SMALL,
-            f'Source {w}x{h} < {MIN_SOURCE_SIDE_PX}px',
-            slot_index=slot_index,
-            width=w,
-            height=h,
-        )
-    if image_aspect(w, h, aspect_tolerance) != ImageAspect.SQUARE:
-        raise AIGenerationError(
-            _R.SOURCE_NOT_SQUARE,
-            f'Source {w}x{h} is not 1:1 (tol={aspect_tolerance})',
+            f'Source {w}x{h} < {MIN_AI_SOURCE_SIDE_PX}px',
             slot_index=slot_index,
             width=w,
             height=h,
@@ -271,64 +427,41 @@ def _prepare_reference_sync(
     *,
     slot_index: int,
     ai_mode: AIMode,
-    top_band_ratio: float,
-    bottom_band_ratio: float,
-    aspect_tolerance: float,
     staging_dir: Path | None,
     existing_analysis: TextDensityAnalysis | None,
 ) -> tuple[
     Path,
     str,
+    tuple[int, int],
     PILImage.Image,
     TextDensityAnalysis,
-    PILImage.Image | None,
-    PILImage.Image | None,
-    int,
-    int,
+    tuple[int, int, int],
+    tuple[int, int, int],
 ]:
-    rgb = _decode_and_validate_source(
-        source_bytes, slot_index=slot_index, aspect_tolerance=aspect_tolerance
-    )
+    rgb = _decode_and_validate_source(source_bytes, slot_index=slot_index)
     analysis = (
         existing_analysis
         if existing_analysis is not None
         else detect_text_heavy_image(rgb)
     )
-    src_w, src_h = rgb.size
-    top_band: PILImage.Image | None = None
-    bottom_band: PILImage.Image | None = None
-    top_src_px = 0
-    bot_src_px = 0
-
-    if ai_mode is AIMode.CROP_RECOMPOSITE:
-        top_src_px = round(src_h * top_band_ratio)
-        bot_src_px = round(src_h * bottom_band_ratio)
-        if top_src_px > 0:
-            top_band = rgb.crop((0, 0, src_w, top_src_px))
-        if bot_src_px > 0:
-            bottom_band = rgb.crop((0, src_h - bot_src_px, src_w, src_h))
-        ref_img = rgb.crop((0, top_src_px, src_w, src_h - bot_src_px))
-        ref_name = f'slot_{slot_index}_middle.png'
+    top_c = (255, 255, 255)
+    bot_c = (255, 255, 255)
+    if ai_mode is AIMode.OUTPAINT:
+        src_placed = scale_source_for_outpaint(rgb)
+        ref_img, _y0, top_c, bot_c = build_outpaint_reference(src_placed)
+        ref_name = f'slot_{slot_index}_outpaint_ref.jpg'
     else:
+        src_placed = rgb
         ref_img = rgb
-        ref_name = f'slot_{slot_index}_full.png'
+        ref_name = f'slot_{slot_index}_full.jpg'
 
     if staging_dir is not None:
         staging_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix='main34_ai_', dir=staging_dir))
     buf = io.BytesIO()
-    ref_img.save(buf, format='PNG')
+    ref_img.save(buf, format='JPEG', quality=_REFERENCE_JPEG_QUALITY)
     (tmp_dir / ref_name).write_bytes(buf.getvalue())
-    return (
-        tmp_dir,
-        ref_name,
-        rgb,
-        analysis,
-        top_band,
-        bottom_band,
-        top_src_px,
-        bot_src_px,
-    )
+    return tmp_dir, ref_name, rgb.size, src_placed, analysis, top_c, bot_c
 
 
 def _encode_jpeg_bytes(
@@ -361,101 +494,26 @@ def _write_bytes_atomic(target: Path, data: bytes) -> None:
         raise
 
 
-def _recomposite_canvas(
-    ai_rgb: PILImage.Image,
-    *,
-    src_size: tuple[int, int],
-    top_band: PILImage.Image | None,
-    bottom_band: PILImage.Image | None,
-    top_band_ratio: float,
-    bottom_band_ratio: float,
-    top_src_px: int,
-    bot_src_px: int,
-    slot_index: int,
-) -> tuple[PILImage.Image, CropRecompositeGeometry]:
-    Image, _flt, ImageOps = _load_pillow()
-    src_w, _src_h = src_size
-    top_out_h = round(top_src_px * TARGET_WIDTH / src_w) if top_band else 0
-    bot_out_h = round(bot_src_px * TARGET_WIDTH / src_w) if bottom_band else 0
-    mid_out_h = TARGET_HEIGHT - top_out_h - bot_out_h
-    if mid_out_h <= 0:
-        raise AIGenerationError(
-            _R.INVALID_REQUEST,
-            f'Band heights ({top_out_h}+{bot_out_h}) exceed canvas '
-            f'{TARGET_HEIGHT}',
-            slot_index=slot_index,
-        )
-    canvas = Image.new('RGB', (TARGET_WIDTH, TARGET_HEIGHT), (255, 255, 255))
-    middle_fitted = ImageOps.fit(
-        ai_rgb,
-        (TARGET_WIDTH, mid_out_h),
-        method=Image.Resampling.LANCZOS,
-        centering=(0.5, 0.5),
-    )
-    canvas.paste(middle_fitted, (0, top_out_h))
-
-    top_box: tuple[int, int, int, int] | None = None
-    bot_box: tuple[int, int, int, int] | None = None
-    seams: list[int] = []
-    if top_band is not None and top_out_h > 0:
-        top_scaled = top_band.resize(
-            (TARGET_WIDTH, top_out_h), Image.Resampling.LANCZOS
-        )
-        # Hard paste without feathering/blur so any seam stays inspectable.
-        canvas.paste(top_scaled, (0, 0))
-        top_box = (0, 0, TARGET_WIDTH, top_out_h)
-        if canvas.crop(top_box).tobytes() != top_scaled.tobytes():
-            raise AssertionError('Top band pixels drifted on composite')
-        seams.append(top_out_h)
-    if bottom_band is not None and bot_out_h > 0:
-        bot_scaled = bottom_band.resize(
-            (TARGET_WIDTH, bot_out_h), Image.Resampling.LANCZOS
-        )
-        bot_y0 = TARGET_HEIGHT - bot_out_h
-        canvas.paste(bot_scaled, (0, bot_y0))
-        bot_box = (0, bot_y0, TARGET_WIDTH, TARGET_HEIGHT)
-        if canvas.crop(bot_box).tobytes() != bot_scaled.tobytes():
-            raise AssertionError('Bottom band pixels drifted on composite')
-        seams.append(bot_y0)
-
-    geometry = CropRecompositeGeometry(
-        top_band_ratio=top_band_ratio,
-        bottom_band_ratio=bottom_band_ratio,
-        source_size=src_size,
-        top_source_px=top_src_px,
-        bottom_source_px=bot_src_px,
-        top_paste_box=top_box,
-        middle_ai_box=(0, top_out_h, TARGET_WIDTH, TARGET_HEIGHT - bot_out_h),
-        bottom_paste_box=bot_box,
-        seam_y=tuple(seams),
-    )
-    return canvas, geometry
-
-
 def _finalize_ai_output_sync(
     ai_raw_bytes: bytes,
     *,
-    src_size: tuple[int, int],
+    source_size: tuple[int, int],
+    src_placed: PILImage.Image,
     ai_mode: AIMode,
-    top_band: PILImage.Image | None,
-    bottom_band: PILImage.Image | None,
-    top_band_ratio: float,
-    bottom_band_ratio: float,
-    top_src_px: int,
-    bot_src_px: int,
+    top_edge_rgb: tuple[int, int, int],
+    bottom_edge_rgb: tuple[int, int, int],
     output_path: Path,
     slot_index: int,
     max_bytes: int,
     aspect_tolerance: float,
-) -> tuple[int, int, int, int, bool, int, CropRecompositeGeometry | None]:
-    Image, _flt, ImageOps = _load_pillow()
+) -> tuple[int, int, int, int, bool, int, OutpaintGeometry | None]:
+    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
     ai_rgb = _decode_rgb_bytes(
         ai_raw_bytes,
         reason=_R.AI_OUTPUT_CORRUPT,
         label='AI generator returned corrupt/undecodable image',
         slot_index=slot_index,
     )
-
     raw_w, raw_h = ai_rgb.size
     if image_aspect(raw_w, raw_h, aspect_tolerance) != ImageAspect.PORTRAIT:
         raise AIGenerationError(
@@ -474,18 +532,14 @@ def _finalize_ai_output_sync(
             height=raw_h,
         )
 
-    geometry: CropRecompositeGeometry | None = None
-    if ai_mode is AIMode.CROP_RECOMPOSITE:
-        canvas, geometry = _recomposite_canvas(
+    geometry: OutpaintGeometry | None = None
+    if ai_mode is AIMode.OUTPAINT:
+        canvas, geometry = compose_outpaint_canvas(
+            src_placed,
             ai_rgb,
-            src_size=src_size,
-            top_band=top_band,
-            bottom_band=bottom_band,
-            top_band_ratio=top_band_ratio,
-            bottom_band_ratio=bottom_band_ratio,
-            top_src_px=top_src_px,
-            bot_src_px=bot_src_px,
-            slot_index=slot_index,
+            source_size=source_size,
+            top_edge_rgb=top_edge_rgb,
+            bottom_edge_rgb=bottom_edge_rgb,
         )
     else:
         canvas = ImageOps.fit(
@@ -595,9 +649,7 @@ async def generate_ai_3_4_image(
     output_dir: str | Path,
     staging_dir: str | Path | None = None,
     model: str | None = None,
-    ai_mode: AIMode | str = AIMode.CROP_RECOMPOSITE,
-    top_band_ratio: float = DEFAULT_TOP_BAND_RATIO,
-    bottom_band_ratio: float = DEFAULT_BOTTOM_BAND_RATIO,
+    ai_mode: AIMode | str = AIMode.OUTPAINT,
     max_bytes: int = MAX_OUTPUT_BYTES,
     aspect_tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     text_analysis: TextDensityAnalysis | None = None,
@@ -606,14 +658,14 @@ async def generate_ai_3_4_image(
 ) -> AIGeneratedImageResult:
     """Generate one 1440x1920 3:4 AI candidate via ``app.vision.generate_image``."""
     resolved_mode = parse_ai_mode(ai_mode)
-    top_r, bot_r = validate_band_ratios(top_band_ratio, bottom_band_ratio)
     filename = ai_candidate_filename(item_id, slot_index)
     target_dir = ensure_outside_repo(Path(output_dir))
     resolved_staging = (
         ensure_outside_repo(Path(staging_dir)) if staging_dir else None
     )
+    requested_model = (model or '').strip() or DEFAULT_WORKBENCH_AI_MODEL
     try:
-        resolved_model = vision.resolve_request_model('magpie', model)
+        resolved_model = vision.resolve_request_model('magpie', requested_model)
     except vision.VisionConfigError as exc:
         raise AIGenerationError(
             _R.INVALID_REQUEST, str(exc), slot_index=slot_index
@@ -622,20 +674,16 @@ async def generate_ai_3_4_image(
     (
         tmp_dir,
         ref_name,
-        src_rgb,
+        source_size,
+        src_placed,
         analysis,
-        top_band,
-        bottom_band,
-        top_src_px,
-        bot_src_px,
+        top_c,
+        bot_c,
     ) = await asyncio.to_thread(
         _prepare_reference_sync,
         source_bytes,
         slot_index=slot_index,
         ai_mode=resolved_mode,
-        top_band_ratio=top_r,
-        bottom_band_ratio=bot_r,
-        aspect_tolerance=aspect_tolerance,
         staging_dir=resolved_staging,
         existing_analysis=text_analysis,
     )
@@ -673,14 +721,11 @@ async def generate_ai_3_4_image(
         ) = await asyncio.to_thread(
             _finalize_ai_output_sync,
             ai_raw_bytes,
-            src_size=src_rgb.size,
+            source_size=source_size,
+            src_placed=src_placed,
             ai_mode=resolved_mode,
-            top_band=top_band,
-            bottom_band=bottom_band,
-            top_band_ratio=top_r,
-            bottom_band_ratio=bot_r,
-            top_src_px=top_src_px,
-            bot_src_px=bot_src_px,
+            top_edge_rgb=top_c,
+            bottom_edge_rgb=bot_c,
             output_path=output_path,
             slot_index=slot_index,
             max_bytes=max_bytes,
@@ -689,8 +734,10 @@ async def generate_ai_3_4_image(
     finally:
         await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
-    risk = compute_ai_risk(analysis, resolved_mode)
-
+    seam_max = geometry.seam_color_step_max if geometry is not None else None
+    risk = compute_ai_risk(
+        analysis, resolved_mode, seam_color_step_max=seam_max
+    )
     note = format_generation_note(
         generation_method=GenerationMethod.AI,
         requested_method=GenerationMethod.AI,
@@ -699,7 +746,7 @@ async def generate_ai_3_4_image(
         text_analysis=analysis,
         ai_mode=resolved_mode,
         risk=risk,
-        recomposite_geometry=geometry,
+        outpaint_geometry=geometry,
         raw_ai_size=(raw_w, raw_h),
         output_size=(TARGET_WIDTH, TARGET_HEIGHT),
     )
@@ -720,78 +767,8 @@ async def generate_ai_3_4_image(
         risk=risk,
         generation_note=note,
         text_analysis=analysis,
-        recomposite_geometry=geometry,
+        outpaint_geometry=geometry,
         jpeg_quality=quality_used,
         quality_downshifted=downshifted,
         encode_attempts=attempts,
-    )
-
-
-async def generate_slot_with_policy(
-    raw_bytes: bytes,
-    *,
-    item_id: str,
-    title: str,
-    slot_index: int,
-    output_dir: Path,
-    staging_dir: Path | None,
-    opts: SlotGenerationOptions | None,
-    extend_fn: Callable[[], GeneratedImageResult],
-) -> SlotDispatchOutcome:
-    """Dispatch one slot to extend or AI strictly honoring user selection."""
-    req_method = requested_method_for_slot(slot_index, opts)
-    if req_method is GenerationMethod.EXTEND:
-        gen_res = await asyncio.to_thread(extend_fn)
-        note = format_generation_note(
-            generation_method=GenerationMethod.EXTEND,
-            requested_method=GenerationMethod.EXTEND,
-            model='',
-            aspect_ratio=DEFAULT_AI_ASPECT_RATIO,
-            risk=RISK_NONE,
-            output_size=(gen_res.width, gen_res.height),
-            extension_method=gen_res.method.value,
-            choice_reason=gen_res.choice_reason,
-        )
-        return SlotDispatchOutcome(
-            image_path=gen_res.output_path,
-            filename=gen_res.filename,
-            width=gen_res.width,
-            height=gen_res.height,
-            size_bytes=gen_res.size_bytes,
-            extension_method=gen_res.method,
-            model_used=None,
-            generation_method=GenerationMethod.EXTEND,
-            generation_note=note,
-            risk=RISK_NONE,
-        )
-
-    assert opts is not None
-    analysis = await asyncio.to_thread(detect_text_heavy, raw_bytes)
-    decision = resolve_slot_method(slot_index, analysis, opts=opts)
-    ai_res = await generate_ai_3_4_image(
-        raw_bytes,
-        item_id,
-        slot_index,
-        title=title,
-        output_dir=output_dir,
-        staging_dir=staging_dir,
-        model=opts.ai_model,
-        ai_mode=decision.ai_mode,
-        top_band_ratio=opts.top_band_ratio,
-        bottom_band_ratio=opts.bottom_band_ratio,
-        text_analysis=analysis,
-        generate_image_fn=opts.ai_generate_fn,
-    )
-    return SlotDispatchOutcome(
-        image_path=ai_res.output_path,
-        filename=ai_res.filename,
-        width=ai_res.width,
-        height=ai_res.height,
-        size_bytes=ai_res.size_bytes,
-        extension_method=None,
-        model_used=ai_res.model_used,
-        generation_method=GenerationMethod.AI,
-        generation_note=ai_res.generation_note,
-        risk=ai_res.risk,
-        aspect_ratio=ai_res.aspect_ratio,
     )
