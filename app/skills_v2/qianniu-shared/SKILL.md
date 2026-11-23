@@ -150,6 +150,94 @@ and `stores/`, which hold curated facts every task reads.
 > Decode with `encoding='gb18030'` (pandas/`open`) or headers/values render
 > as mojibake. Excel (`.xlsx`) exports are fine as-is.
 
+## 6. Single-item v2 editor: trusted input and verified submit
+
+Use the per-store `browser-use` wrapper only. Confirm the bound store (§ 2.1)
+**before any read or write**, and obtain the user's approval for the exact
+item and fields (see `qianniu-listing`). Open the editor through the exact
+item's listing row; don't guess an edit URL or reuse the previous item's tab.
+Stop on an unexpected page, login, CAPTCHA, slider, or SMS prompt and hand it
+back to the user (§ 2). **Never force-kill or restart the browser to recover
+CDP** — close only a task-owned tab when needed; keep the store session intact.
+
+Use `.claude/skills/qianniu-shared/scripts/qianniu_cdp.py` **inside** one
+`browser-use` heredoc. It uses the wrapper's existing `js`, `cdp`,
+`fill_input`, and `click_at_xy` helpers; it does not connect on its own.
+The import and call pattern below assumes three task-local callbacks:
+`open_editor` opens the approved item afresh and waits for the title field;
+`read_editor` returns a fresh `EditorState` (described below); and
+`wait_for_result` waits for the submit outcome, then returns the observed URL.
+
+```python
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path('.claude/skills/qianniu-shared/scripts/qianniu_cdp.py').parent))
+import qianniu_cdp as editor
+
+result = editor.guarded_edit(
+    item_id=item_id, old_title=old_title, new_title=new_title,
+    open_editor=open_editor, read_editor=read_editor,
+    stage=lambda: editor.stage_title(new_title, js=js, cdp=cdp,
+                                    click_at_xy=click_at_xy),
+    js=js, click_at_xy=click_at_xy, wait_for_result=wait_for_result,
+)
+```
+
+- **PRE:** Reopen from the listing. Compare the live item ID and exact old
+  title with the approved change. `js(editor.TITLE_STATE_JS)` returns the
+  title, current URL, and document token together. Use the URL/DOM of the
+  actual editor to identify the item; never fill `item_id` from the plan.
+  If the URL and DOM disagree or the identity is unknown, return `None`.
+- **FILL:** `stage_title` clicks, selects the existing text, checks the
+  selection, and uses CDP `Input.insertText`. Do not set `.value` or just
+  dispatch events: **a matching title counter does not prove React state
+  updated**. For `EditorState(item_id, title, errors, title_count, fields,
+  document_token=...)`, use the editor's observed error count and used count
+  (the first number in `n/60`), not the Python title length. Unknown signals
+  stay `None`; a changed document, nonzero errors, a count outside 1–60, or
+  a mismatch in any intended value stops before submit. The
+  guard blurs the active field, removes only the known tool overlay or a
+  closed dropdown remnant, and rechecks that the trusted click will hit the
+  unique `提交宝贝信息` button. Never bypass an unknown overlay with `.click()`.
+- **POST:** `success.htm` must report the exact `primaryId`, **then** reopen
+  the editor from the listing and read the intended values again. Carry
+  `performance.timeOrigin` from `TITLE_STATE_JS` into each `EditorState`
+  so the gate rejects a reused pre-submit document. Only `POST/VERIFIED`
+  counts as saved. `SKIP` before the click means don't submit; `POST/SKIP`
+  means a write may have landed but is unverified. Stop and inspect; don't
+  replay it blindly.
+- **Portability:** `select_all_chord()` uses `Meta+A` on macOS and
+  `Control+A` on Windows/Linux. If the attached browser runs on a different
+  OS than the agent, pass its platform explicitly (`darwin`, `win32`, or
+  `linux`) to `stage_title`; do not hardcode `Ctrl+A` or a host profile path.
+
+### Brand, media picker, and virtual SKU rows
+
+- **Brand:** Call `stage_brand` from `stage` and include the selected brand
+  in `expected_fields`. Fill the visible input and immediately click the
+  one exact linked suggestion. No match or multiple matches means stop;
+  **never press Enter** (it can submit the entire form). Read the selected
+  brand, not the raw autocomplete text, for FILL and POST.
+- **Video:** Within the `stage` callback, open the intended video slot and
+  use `stage_media` with live asset and confirmation locators. Read the
+  host iframe's **content** rectangle in the top viewport and the intended
+  element's `getBoundingClientRect()` in its own frame via `js(...,
+  target_id=...)`. `iframe_click_point` accepts only the actual HTTPS
+  `sucai.wangpu.taobao.com` frame URL and converts the target center to top
+  viewport CSS pixels. Use an untransformed frame, account for border and
+  padding, don't add scroll or device pixel ratio, and check the hit in both
+  documents. Re-find the confirm control after selecting the asset; a
+  missing or detached frame means stop. Verify the exact video ID in
+  `expected_fields`. Confirm and submit in **the same heredoc without a
+  reload, tab switch, or user pause**; the binding is unsaved form state.
+- **Virtual SKU tables:** After scrolling to and verifying the exact SKU
+  row, gather its visible candidate input boxes even if rendered outside
+  the row's DOM subtree. `sku_column_index` takes the header and candidate
+  boxes in the same viewport; it returns the unique input within 50 CSS
+  pixels of the header's center X or `None` on ambiguity. X matches the
+  column, not the row. This helper does not authorize a SKU or stock change.
+
 ## See also
 
 - `qianniu-listing` — CRUD listings via the Excel bulk round trip.
