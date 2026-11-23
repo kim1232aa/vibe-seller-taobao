@@ -4,11 +4,25 @@
 
 General-purpose image generation for tasks: product photos, marketplace
 listing images, infographics, banners, or an image the user just wants,
-via kie.ai's unified API. The agent proposes; the **user confirms and can
-edit** the prompt/model before anything is generated; the result renders
-inline in the task stream and is saved in the task workspace.
+through two configured providers: **kie** (kie.ai's unified API) and
+**magpie** (an OpenAI-compatible `/v1/images/generations` gateway). The
+agent proposes; the **user confirms and can edit** the prompt/model/ratio
+before anything is generated; the result renders inline in the task
+stream and is saved in the task workspace.
 
-## Model catalog (one key, many providers)
+## Model catalog and capability metadata
+
+Both providers expose confirm-card model rows with derived capability
+metadata so the frontend never mirrors a second copy of
+`RATIO_CAPABILITIES` or reference rules:
+
+* `aspect_ratios` — list of `W:H` strings the model actually accepts
+  (excluding `'auto'`; empty list means ratio selection is unsupported).
+* `supports_references` (`bool`) and `max_references` (`int`, `0` when
+  references are not accepted, `1` for single-reference models, `14` for
+  array/multi-reference models).
+
+### kie.ai (`provider='kie'`)
 
 kie.ai is a unified aggregator — a **single** configured key reaches every
 image model through the same `POST /api/v1/jobs/createTask` endpoint. The
@@ -16,10 +30,40 @@ selectable set is a **curated** catalog in `app/vision_models.py`
 (`IMAGE_FAMILIES`, plain literals), flattened to one `ImageModel` per
 tier: our stable `id` (the contract the agent/frontend/tool pass and we
 validate) → kie.ai's exact `slug`, plus the `provider`/`label` and a
-per-image `usd` price. The confirm card shows the price as **$**
-(English) or **¥** (Chinese, fixed `USD_CNY` rate — an illustrative hint,
-not a bill). Default is the first tier of the first family, **Nano Banana
-Pro · 2K**.
+per-image `usd` price. Per-model `aspect_ratios` and reference limits in
+`catalog_public()` are derived directly from `RATIO_CAPABILITIES`
+(including `map`-remapped families such as Ideogram) and `ref_field` /
+`ref_array` in `app/vision_magpie.py`. The confirm card shows the price
+as **$** (English) or **¥** (Chinese, fixed `USD_CNY` rate — an
+illustrative hint, not a bill). Default is the first tier of the first
+family, **Nano Banana Pro · 2K**.
+
+### Magpie (`provider='magpie'`)
+
+Magpie talks to an OpenAI-compatible gateway at `{magpie_base_url}/v1/images/generations`.
+`MAGPIE_MODEL_IDS` in `app/vision_models.py` holds the verified image-output
+gateway model ids (`magpie_catalog_public()` serves them offline). Every
+outgoing magpie request (generation POST and URL image download GET)
+sends a browser-like `User-Agent` header (`MAGPIE_USER_AGENT`) so gateway
+edge protections do not reject requests with HTTP 403 (`error code: 1010`).
+Magpie computes `size` (`WxH`) via `magpie_size()` and exposes
+`MAGPIE_STANDARD_ASPECT_RATIOS` (`1:1`, `3:4`, `4:3`, `2:3`, `3:2`, `9:16`,
+`16:9` — `1:1` and `3:4` live-verified, remaining ratios inferred from
+the same `magpie_size()` mechanism) with `max_references = 14`.
+
+### Provider selection (`resolve_provider`)
+
+`resolve_provider(provider, model)` routes requests in order:
+
+1. A slash (`/`) in `model` always selects `'magpie'`.
+2. An explicit `'kie'` or `'magpie'` `provider` argument is honoured.
+3. Otherwise it falls back to the persisted `default_provider` in
+   `vision.json` (`'kie'` when unset, preserving existing installs).
+
+Unknown model ids without a slash keep their provider's existing
+behaviour and are never silently mapped to the other provider. Passing a
+known kie catalog id with explicit/default `'magpie'` is rejected with
+HTTP 400 before the confirm card.
 
 **Curation rules** (do not import kie.ai's whole list — it has ~240
 models): image-to-image/editing only; each major vendor's current
@@ -101,7 +145,8 @@ their own skills on top of the same tool.
 | Concern | Where |
 |---|---|
 | Config + kie.ai client + confirm registry | `app/vision.py` |
-| Model catalog (curated data) | `app/vision_models.py` |
+| Magpie gateway client + `https://` / UA / capability derivation | `app/vision_magpie.py` |
+| Model catalog (curated data + `MAGPIE_MODEL_IDS`) | `app/vision_models.py` |
 | Catalog sync: main + live prices + availability | `app/vision_catalog.py`, job `vision_catalog` in `app/sync/jobs.py` |
 | HTTP endpoints | `app/routers/vision.py` |
 | MCP tool `vibe_seller_generate_image` | `app/mcp_tool_schemas.py` + `app/mcp_server.py` |
@@ -111,10 +156,30 @@ their own skills on top of the same tool.
 
 ## Config / secret
 
-The kie.ai key lives in `~/.vibe-seller/vision.json` (mode 0600) — a
-secret, so **not** the DB, mirroring `profiles.json`. It is read back
-masked (last-4). Admin-only to set. The `KIE_API_KEY` env var overrides
-the file (for CI). See `app/vision.py`.
+Vision configuration lives in `~/.vibe-seller/vision.json` (mode 0600) —
+kept out of the DB, mirroring `profiles.json`:
+
+* `kie_api_key` — kie.ai API key (write-only secret; read back only as
+  `kie_api_key_set` + last-4 `kie_api_key_masked`). `KIE_API_KEY` env var
+  overrides the file.
+* `magpie_api_key` — Magpie gateway API key (write-only secret; read back
+  only as `magpie_api_key_set` + last-4 `magpie_api_key_masked`).
+  `MAGPIE_API_KEY` env var overrides the file.
+* `magpie_base_url` — Magpie gateway origin (an endpoint, **not** a
+  secret — returned in plaintext alongside `magpie_base_url_set`, mirroring
+  profile `ANTHROPIC_BASE_URL`). `MAGPIE_BASE_URL` env var overrides the
+  file. **Must use `https://`**: non-`https` schemes (such as `http://`)
+  are rejected with HTTP 400 at save time (and before any request) because
+  `http://` redirects turn `POST` into `GET` 404. Passing an empty string
+  (`""`) clears the stored `magpie_base_url`.
+* `default_provider` — persisted fallback provider when a request omits
+  `provider` and the model id has no `/`. Must be `'kie'` or `'magpie'`
+  (invalid values return HTTP 400 before any file write); unset defaults
+  to `'kie'`.
+
+Admin-only to update; omitting a field on `PUT /api/vision/config` leaves
+the stored value intact, and invalid inputs never modify `vision.json`.
+See `app/vision.py` and `app/vision_magpie.py`.
 
 ## Not configured → tool hidden, agent guides the user
 
@@ -143,8 +208,8 @@ Tests: `tests/unit/test_mcp_tool_visibility.py` (hide/show/fake) +
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/api/vision/config` | `{kie_api_key_set, kie_api_key_masked, models, default_model}` — never the raw key |
-| PUT | `/api/vision/config` | Set the key (admin only) |
+| GET | `/api/vision/config` | `{kie_api_key_set, kie_api_key_masked, magpie_api_key_set, magpie_api_key_masked, magpie_base_url, magpie_base_url_set, default_provider, models, magpie_models, default_model, fake}` — never raw API keys |
+| PUT | `/api/vision/config` | Update `{kie_api_key, magpie_api_key, magpie_base_url, default_provider}` (admin only; validates `default_provider` and `https://` for `magpie_base_url` before saving) |
 | POST | `/api/tasks/{id}/image/generate` | MCP-tool entry + confirm gate (see below) |
 | POST | `/api/tasks/{id}/image/confirm` | User's approve/edit/cancel |
 
@@ -289,4 +354,6 @@ deterministic placeholder PNG, so the whole confirm→save→display path is
 exercised offline and for free. Used by the workflow tests
 (`tests/workflow/test_wf_vision_image.py`) and the Playwright e2e
 (`tests/e2e/test_vision_image_ui.py`). Unit tests:
-`tests/unit/test_vision.py`.
+`tests/unit/test_vision.py`, `tests/unit/test_vision_aspect.py`,
+`tests/unit/test_vision_catalog.py`, and
+`tests/unit/test_vision_settings_contract.py`.

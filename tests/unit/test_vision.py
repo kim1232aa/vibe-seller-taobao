@@ -175,7 +175,17 @@ def test_catalog_public_shape():
     cat = vision.catalog_public()
     assert len(cat) == len(vision.model_ids())
     first = cat[0]
-    assert set(first) == {'id', 'provider', 'label', 'usd', 'cny', 'default'}
+    assert set(first) == {
+        'id',
+        'provider',
+        'label',
+        'usd',
+        'cny',
+        'default',
+        'aspect_ratios',
+        'supports_references',
+        'max_references',
+    }
     assert first['default'] is True
     # CNY is the fixed-rate conversion of USD.
     assert first['cny'] == round(first['usd'] * vision.USD_CNY, 2)

@@ -116,7 +116,7 @@ def _safe_name(name: str) -> str:
 # here, where every confirm path (web card, MCP, raw HTTP) passes: the
 # models take a bounded number of input images and fail AFTER the user
 # confirmed when sent more.
-MAX_CARD_REFERENCES = 14
+MAX_CARD_REFERENCES = vision.MAX_CARD_REFERENCES
 
 # Strong refs to fire-and-forget tasks (asyncio keeps only weak ones).
 _BACKGROUND: set[asyncio.Task] = set()
@@ -133,16 +133,27 @@ async def _refresh_catalog() -> None:
         )
 
 
-@router.get('/vision/config')
-async def get_vision_config(current_user: User = Depends(get_current_user)):
+def _vision_config_summary() -> dict:
     key = vision.get_kie_api_key()
     magpie_key = vision.get_magpie_api_key()
+    magpie_base = vision.get_magpie_base_url()
     return {
         'kie_api_key_set': bool(key),
         'kie_api_key_masked': vision.mask_key(key),
         'magpie_api_key_set': bool(magpie_key),
         'magpie_api_key_masked': vision.mask_key(magpie_key),
+        'magpie_base_url': magpie_base or '',
+        'magpie_base_url_set': bool(magpie_base),
+        'default_provider': vision.get_default_provider(),
+    }
+
+
+@router.get('/vision/config')
+async def get_vision_config(current_user: User = Depends(get_current_user)):
+    return {
+        **_vision_config_summary(),
         'models': vision.catalog_public(),
+        'magpie_models': vision.magpie_catalog_public(),
         'default_model': vision.default_model(),
         # Surfaced so e2e tests can refuse to run against a server that
         # would hit the real image API (they must be offline-only).
@@ -158,7 +169,10 @@ async def put_vision_config(
     if current_user.role != 'admin':
         raise HTTPException(status_code=403, detail='Admin access required')
     body = sanitize_json(body)
-    vision.save_vision_config(**vision.config_update_kwargs(body))
+    try:
+        vision.save_vision_config(**vision.config_update_kwargs(body))
+    except vision.VisionConfigError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     key = vision.get_kie_api_key()
     telemetry.send(TelemetryEvent.VISION_KEY_SAVED, {'key_set': bool(key)})
     catalog_job = sync_scheduler.jobs.get(VISION_JOB)
@@ -171,13 +185,7 @@ async def put_vision_config(
         task = asyncio.create_task(_refresh_catalog())
         _BACKGROUND.add(task)
         task.add_done_callback(_BACKGROUND.discard)
-    magpie_key = vision.get_magpie_api_key()
-    return {
-        'kie_api_key_set': bool(key),
-        'kie_api_key_masked': vision.mask_key(key),
-        'magpie_api_key_set': bool(magpie_key),
-        'magpie_api_key_masked': vision.mask_key(magpie_key),
-    }
+    return _vision_config_summary()
 
 
 # ─────────────────────── generate (MCP) ───────────────────────

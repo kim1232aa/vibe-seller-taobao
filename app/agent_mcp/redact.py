@@ -136,6 +136,10 @@ PLAINTEXT_FIELDS = frozenset({
     'webhook_url_masked',
     'kie_api_key_masked',
     'magpie_api_key_masked',
+    # Vision non-secret endpoint / provider selection fields.
+    'magpie_base_url',
+    'magpie_base_url_set',
+    'default_provider',
     # Boolean flags whose names merely LOOK secret-like.
     'has_secret',
     'kie_api_key_set',
