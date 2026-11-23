@@ -337,7 +337,17 @@ async def _resubmit(
 async def _scan_page_text(
     targets: Iterable[_FrameTarget],
 ) -> str:
-    """First candidate frame that reports text wins, as ``evaluateInFrames``."""
+    """collect the login-error text from every frame, error hints first.
+
+    A shell page has body text of its own (``shell``), so stopping at the
+    first frame with any text would hide the havana iframe's red error line --
+    the exact failure the reference ``evaluateInFrames`` avoids by preferring
+    the frame that carries the form. Collecting across frames (keeping hints
+    from every frame, bodies after) means an OOPIF error is found no matter
+    which frame is the shell.
+    """
+    hints: list[str] = []
+    bodies: list[str] = []
     for target in targets:
         try:
             value = await _evaluate(target.send, target.frame_id, _SCAN_JS)
@@ -345,16 +355,14 @@ async def _scan_page_text(
             continue
         if not isinstance(value, dict):
             continue
-        parts = [
+        hints.extend(
             str(h) for h in (value.get('hints') or []) if isinstance(h, str)
-        ]
+        )
         body = value.get('body')
-        if isinstance(body, str):
-            parts.append(body)
-        text = ' '.join(p for p in parts if p).strip()
-        if text:
-            return text[:4000]
-    return ''
+        if isinstance(body, str) and body.strip():
+            bodies.append(body.strip())
+    text = ' '.join([*hints, *bodies]).strip()
+    return text[:4000]
 
 
 async def _read_cookies(
@@ -398,17 +406,28 @@ async def _current_url(send: CdpSend, fallback: str) -> str:
 
 @dataclass(frozen=True)
 class _FrameTarget:
-    """A frame plus the CDP session that can actually address it.
+    """A Playwright frame plus the CDP session that owns it.
 
-    An out-of-process iframe (1688's login page embedding
-    ``havanalogin.taobao.com``) has its own renderer, so its ``frameId`` must
-    go to *its* session — sending it to the page's session addresses the
-    wrong process and CDP answers for a frame the session does not own.
+    ``frame_id`` comes from *that session's own* ``Page.getFrameTree``: the
+    root session's tree does not contain an out-of-process iframe, and the
+    Playwright client ``Frame`` has no ``id`` attribute at all (verified
+    against the real ``playwright.async_api.Frame``). Asking the root session
+    to run an isolated world for an OOPIF frame id fails with "No frame for
+    given id found", so the id must always be paired with its own send.
     """
 
+    frame: Any
     frame_id: str
     url: str
     send: CdpSend
+    kind: str  # 'main' | 'child' | 'oopif'
+
+
+async def _own_root_id(send: CdpSend) -> str:
+    """The frame id this CDP session's own frame tree starts from."""
+    tree = await _tree(send)
+    node = tree.get('frameTree') if isinstance(tree, dict) else None
+    return str((node or {}).get('frame', {}).get('id') or '')
 
 
 async def _targets(
@@ -419,64 +438,58 @@ async def _targets(
     frame_id: str,
     hints: Iterable[str],
 ) -> list[_FrameTarget]:
-    """Ordered candidate frames, each paired with a session that owns it.
+    """Every candidate frame in hint order, each with a session that owns it.
 
-    A frame that the page's own CDP session can address (the main frame and
-    same-process children) reuses it, so behaviour is unchanged for the
-    common case. Any other candidate — an out-of-process iframe like the
-    havana window on 1688's login page — lives in a renderer the page
-    session does not own, so it gets a session of its own, detached with
-    ``stack``. When no Playwright ``frame`` object exists for a candidate
-    (stale id between navigations) it keeps the root session and the CDP
-    call fails on its own instead of silently addressing the wrong process.
+    Frames are enumerated with ``page.frames`` — Playwright resolves OOPIFs
+    there and hands back a Frame whose session can address it. The main frame
+    reuses ``root_send``; every other frame gets ``new_cdp_session(frame)``
+    and its own ``Page.getFrameTree`` to learn the frame id that session
+    actually owns. Ordering puts hinted frames first, then same-process
+    children, then OOPIFs (so the cheap path stays cheap), with
+    ``frame_id`` (the frame the form lived in) first of all.
     """
-    tree = await _tree(root_send)
-    node = tree.get('frameTree') if isinstance(tree, dict) else None
-    root_id = str((node or {}).get('frame', {}).get('id') or '')
-    main_id = str(getattr(getattr(page, 'main_frame', None), 'id', '') or '')
-    by_url: dict[str, Any] = {}
-    for frame in getattr(page, 'frames', ()) or ():
-        url = str(getattr(frame, 'url', '') or '')
-        if url:
-            by_url.setdefault(url, frame)
+    hints_l = [str(h or '').lower() for h in hints if h]
+
+    def hinted(frame: Any) -> int:
+        url = str(getattr(frame, 'url', '') or '').lower()
+        return 0 if any(h in url for h in hints_l) else 1
+
+    frames = list(getattr(page, 'frames', ()) or ())
+    frames.sort(key=lambda f: (f is not page.main_frame, hinted(f)))
     targets: list[_FrameTarget] = []
-    for fid in _candidate_ids(tree, frame_id, hints):
-        url = _url_of(tree, fid)
-        frame = by_url.get(url) if url else None
-        if frame is None:
-            # The candidate's URL is unknown to the root tree (an OOPIF runs
-            # in another renderer and is absent there, or the id is stale):
-            # match the Playwright frame object directly.
-            for candidate in getattr(page, 'frames', ()) or ():
-                if str(getattr(candidate, 'id', '') or '') == fid:
-                    frame = candidate
-                    break
-        if fid in {root_id, main_id}:
-            targets.append(_FrameTarget(fid, url, root_send))
+    seen_ids: set[str] = set()
+    for frame in frames:
+        url = str(getattr(frame, 'url', '') or '')
+        if frame is page.main_frame:
+            fid = await _own_root_id(root_send)
+            kind = 'main'
+            send = root_send
+        else:
+            send = None
+            try:
+                session = await page.context.new_cdp_session(frame)
+            except (OSError, PlaywrightError):
+                session = None
+            if session is None:
+                continue
+            stack.push_async_callback(_detach, session)
+            fid = await _own_root_id(session.send)
+            send = session.send
+            kind = 'oopif' if _runs_elsewhere(frame) else 'child'
+        if not fid or fid in seen_ids:
             continue
-        if frame is None:
-            # Stale candidate: keep root so the call fails loudly, but only
-            # after the tree is reached (the pre-fix behaviour).
-            targets.append(_FrameTarget(fid, url, root_send))
-            continue
-        try:
-            session = await page.context.new_cdp_session(frame)
-        except (OSError, PlaywrightError):
-            session = None
-        if session is None:
-            targets.append(_FrameTarget(fid, url, root_send))
-            continue
-        stack.push_async_callback(_detach, session)
-        targets.append(_FrameTarget(fid, url, session.send))
+        seen_ids.add(fid)
+        targets.append(_FrameTarget(frame, fid, url, send, kind))
+    if frame_id:
+        targets.sort(key=lambda t: 0 if t.frame_id == frame_id else 1)
     return targets
 
 
-def _url_of(tree: Any, frame_id: str) -> str:
-    node = tree.get('frameTree') if isinstance(tree, dict) else None
-    for frame in flatten_frame_tree_with_parents(node):
-        if frame['id'] == frame_id:
-            return str(frame.get('url') or '')
-    return ''
+def _runs_elsewhere(frame: Any) -> bool:
+    """Best-effort OOPIF signal; only used to label a target, never to route."""
+    return str(getattr(frame, 'name', '') or '') == '' and bool(
+        getattr(frame, 'parent_frame', None)
+    )
 
 
 async def _resubmit_targets(targets: Iterable[_FrameTarget]) -> bool:
@@ -491,47 +504,64 @@ async def _resubmit_targets(targets: Iterable[_FrameTarget]) -> bool:
 
 
 async def _await_slider(
-    send: CdpSend,
+    targets: Iterable[_FrameTarget],
     *,
-    hints: Iterable[str],
     solve_drag: bool,
     sleep: Sleep,
 ) -> SliderReport:
-    """autologin.mjs:507-511 — up to 8 probes, 800 ms apart, stop when found."""
-    list_hints = list(hints)
+    """autologin.mjs:507-511 -- up to 8 probes, 800 ms apart, stop.
+
+    Probes every candidate frame through its *own* session: an OOPIF the
+    root session cannot address is only reachable this way (real Chromium
+    answers "No frame for given id found" otherwise). The drag then runs on
+    that same session, so coordinates live in the frame's viewport, which
+    ``slider.mjs``'s frame-chain math reduces to zero offset for the frame
+    itself.
+    """
+    list_targets = list(targets)
     pause = sleep or _sleep_ms
     report = SliderReport(enabled=solve_drag)
     for attempt in range(SLIDER_PROBES):
         if attempt:
             await pause(SLIDER_PROBE_MS)
-        if solve_drag:
-            raw: dict[str, Any] = await solve_slider(
-                send, list_hints, sleep=pause
+        for target in list_targets:
+            if solve_drag:
+                try:
+                    raw: dict[str, Any] = await solve_slider(
+                        target.send, [], sleep=pause
+                    )
+                except Exception:
+                    continue
+            else:
+                try:
+                    probed = await probe_captcha(target.send, [])
+                except Exception:
+                    continue
+                raw = {
+                    'found': probed.get('has_captcha'),
+                    'dragged': False,
+                    'cleared': False,
+                    'variant': None,
+                    'reason': probed.get('reason'),
+                    'attempts': [],
+                    'probe': probed.get('probe'),
+                }
+            if not raw.get('found'):
+                continue
+            probe = (
+                raw.get('probe') if isinstance(raw.get('probe'), dict) else {}
             )
-        else:
-            probed = await probe_captcha(send, list_hints)
-            raw = {
-                'found': probed.get('has_captcha'),
-                'dragged': False,
-                'cleared': False,
-                'variant': None,
-                'reason': probed.get('reason'),
-                'attempts': [],
-                'probe': probed.get('probe'),
-            }
-        probe = raw.get('probe') if isinstance(raw.get('probe'), dict) else {}
-        report = SliderReport(
-            found=bool(raw.get('found')),
-            dragged=bool(raw.get('dragged')),
-            cleared=bool(raw.get('cleared')),
-            variant=str(raw.get('variant') or ''),
-            reason=str(raw.get('reason') or ''),
-            selector=str(probe.get('knobSel') or ''),
-            enabled=solve_drag,
-            attempts=len(raw.get('attempts') or []),
-        )
-        if report.found:
-            break
+            report = SliderReport(
+                found=True,
+                dragged=bool(raw.get('dragged')),
+                cleared=bool(raw.get('cleared')),
+                variant=str(raw.get('variant') or ''),
+                reason=str(raw.get('reason') or ''),
+                selector=str(probe.get('knobSel') or ''),
+                enabled=solve_drag,
+                attempts=len(raw.get('attempts') or []),
+            )
+            return report
     return report
 
 
@@ -541,6 +571,7 @@ async def complete_login(
     url: str,
     judge: Callable[..., Any],
     classify: Callable[[str | None], str | None],
+    targets: Iterable[_FrameTarget],
     hints: Iterable[str] = (),
     frame_id: str = '',
     solve_drag: bool = True,
@@ -554,15 +585,14 @@ async def complete_login(
 
     ``judge(cookies, url, *, cookie_read_ok)`` and ``classify(text)`` are
     injected so this module never imports ``taobao_auth`` (no import cycle).
-    ``recheck`` is the read-only DOM inspection the caller already has: it
-    catches a challenge that only shows up as a selector (``#nc_1_n1z``,
-    ``iframe[src*=punish]``, ...) with no matching page text, which a text
-    scan alone would miss.
+    ``targets`` pairs every candidate frame with the CDP session that owns
+    it; the slider drag and the text scan run through those sessions so an
+    OOPIF is driven by its own renderer. ``recheck`` is the read-only DOM
+    inspection the caller already has: it catches a challenge that only
+    shows up as a selector with no matching page text.
     """
     pause = sleep or _sleep_ms
-    slider = await _await_slider(
-        send, hints=hints, solve_drag=solve_drag, sleep=pause
-    )
+    slider = await _await_slider(targets, solve_drag=solve_drag, sleep=pause)
     if not solve_drag and slider.found:
         return LoginOutcome(
             logged_in=False,
@@ -600,10 +630,7 @@ async def complete_login(
     page_text = (
         await scan_fn()
         if scan_fn is not None
-        else await _scan_page_text([
-            _FrameTarget(fid, '', send)
-            for fid in _candidate_ids(await _tree(send), frame_id, hints)
-        ])
+        else await _scan_page_text(targets)
     )
     failure = classify(page_text)
     selector = ''
@@ -696,6 +723,7 @@ async def complete_login_on_page(
                 url=page.main_frame.url,
                 judge=judge,
                 classify=classify,
+                targets=targets,
                 hints=LOGIN_FRAME_HINTS,
                 frame_id=frame_id,
                 solve_drag=solve_drag,

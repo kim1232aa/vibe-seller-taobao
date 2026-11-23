@@ -2,13 +2,15 @@
 
 import ast
 import asyncio
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import pathlib
+import threading
 from types import SimpleNamespace
 
 from playwright.async_api import Error as PlaywrightError
 import pytest
 
-from app.browser import taobao_auth as auth, taobao_login_flow
+from app.browser import taobao_auth as auth, taobao_login_flow, taobao_slider
 
 pytestmark = pytest.mark.unit
 
@@ -277,13 +279,12 @@ class LoginFixture:
     )
 
     def __init__(self, *, shell=None, iframe=None, oopif=False, aliased=False):
-        self.main_frame = SimpleNamespace(
-            url=shell or self.shell_url, id='root'
-        )
+        # Real playwright.async_api.Frame has NO ``id`` attribute (verified
+        # against the installed client), so the fixture must not invent one.
+        self.main_frame = SimpleNamespace(url=shell or self.shell_url)
         self.child = SimpleNamespace(
             url=iframe or self.login_url,
             parent_frame=self.main_frame,
-            id='havana',
         )
         self.frames = [self.main_frame, self.child]
         self.context = self
@@ -309,9 +310,13 @@ class LoginFixture:
         self.mouse_events = 0
 
     async def new_cdp_session(self, target):
+        # Playwright resolves an OOPIF through page.frames and hands back a
+        # session that owns it; a same-process child is not addressable this
+        # way in the fixture either, mirroring the real constraint measured
+        # with --site-per-process: the root session cannot address it.
         if target is self:
             return LoginFixtureSession(self, self.main_frame, 'root')
-        if target is self.child and self.oopif:
+        if target is self.child:
             return LoginFixtureSession(self, self.child, 'havana')
         raise PlaywrightError('This frame does not have a separate CDP session')
 
@@ -753,11 +758,17 @@ async def test_cookie_read_failure_yields_weak_url_evidence_not_quorum():
         return await orig(method, params)
 
     session.send = send
+    targets = [
+        taobao_login_flow._FrameTarget(
+            page.main_frame, 'root', page.main_frame.url, send, 'main'
+        )
+    ]
     outcome = await taobao_login_flow.complete_login(
         send=send,
         url=page.main_frame.url,
         judge=auth._judge(auth.platform_of('taobao')),
         classify=auth._failure_of,
+        targets=targets,
         hints=taobao_login_flow.LOGIN_FRAME_HINTS,
         sleep=_noop_sleep,
     )
@@ -835,3 +846,194 @@ async def test_oopif_captcha_scan_uses_the_frames_own_cdp_session():
     assert 'havana' in page.scan_frames
     # A session was opened for the OOPIF and detached with the stack.
     assert 'havana' in page.detached
+
+
+# -- OOPIF against a real Chromium (--site-per-process) -----------------------
+#
+# The fake CDP cannot prove the two constraints that broke this chain twice:
+# playwright.async_api.Frame has no ``id`` attribute, and the root session's
+# Page.getFrameTree does not list an out-of-process iframe. These tests use
+# a real headless Chromium with two origins (localhost shell + 127.0.0.1
+# child) so the iframe really is cross-process. Skipped without Chromium.
+
+_pwapi = pytest.importorskip('playwright.async_api')
+
+_OOPIF_SHELL = """<!doctype html><html><body>
+<div id="shell">shell</div>
+<iframe id="loginbox" src="http://127.0.0.1:{port}/child.html"
+        style="position:absolute;left:0;top:0;width:390px;height:300px">
+</iframe></body></html>"""
+
+_OOPIF_CHILD_SLIDER = """<!doctype html><html><body>
+<div id="nc_1_wrapper"><div id="nc_1_n1t" style="width:390px;height:34px">
+<div id="nc_1_n1z" style="width:42px;height:34px">x</div></div></div>
+<div class="login-error">账号或密码不正确</div>
+</body></html>"""
+
+_OOPIF_CHILD_ERROR = """<!doctype html><html><body>
+<div class="login-error">账号或密码不正确</div>
+</body></html>"""
+
+
+class _OopifHandler(BaseHTTPRequestHandler):
+    child_html = _OOPIF_CHILD_SLIDER
+
+    def do_GET(self):  # noqa: N802
+        port = self.server.server_address[1]
+        body = (
+            _OOPIF_SHELL.format(port=port)
+            if self.path == '/'
+            else self.child_html
+        )
+        raw = body.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture
+def oopif_server():
+    server = HTTPServer(('127.0.0.1', 0), _OopifHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server, server.server_address[1]
+    server.shutdown()
+
+
+async def _oopif_open(server_info, child_html):
+    _OopifHandler.child_html = child_html
+    _server, port = server_info
+    pw = await _pwapi.async_playwright().start()
+    browser = await pw.chromium.launch(
+        headless=True, args=['--site-per-process']
+    )
+    context = await browser.new_context()
+    page = await context.new_page()
+    await page.goto(f'http://localhost:{port}/')
+    await page.wait_for_timeout(900)
+    return pw, browser, context, page
+
+
+def _oopif_child(page):
+    return next(f for f in page.frames if f is not page.main_frame)
+
+
+def _oopif_logged_out(cookies, url, *, cookie_read_ok):
+    return auth.judge_login(
+        [], url, auth.platform_of('ali1688'), cookie_read_ok=False
+    )
+
+
+async def test_real_playwright_frame_has_no_id_attribute(oopif_server):
+    pw, browser, _ctx, page = await _oopif_open(
+        oopif_server, _OOPIF_CHILD_ERROR
+    )
+    try:
+        assert not hasattr(_pwapi.Frame, 'id')
+        for frame in page.frames:
+            assert not hasattr(frame, 'id')
+    finally:
+        await browser.close()
+        await pw.stop()
+
+
+async def test_root_frame_tree_omits_the_oopif(oopif_server):
+    pw, browser, context, page = await _oopif_open(
+        oopif_server, _OOPIF_CHILD_ERROR
+    )
+    try:
+        root = await context.new_cdp_session(page.main_frame)
+        tree = await root.send('Page.getFrameTree', {})
+        urls = ' '.join(_oopif_tree_urls(tree))
+        assert 'child.html' not in urls, urls
+        await root.detach()
+    finally:
+        await browser.close()
+        await pw.stop()
+
+
+async def test_oopif_slider_needs_the_frames_own_session(oopif_server):
+    """The reviewer's measurement: root session says no-knob, child finds it."""
+    pw, browser, context, page = await _oopif_open(
+        oopif_server, _OOPIF_CHILD_SLIDER
+    )
+    try:
+        child = _oopif_child(page)
+        root = await context.new_cdp_session(page.main_frame)
+        child_session = await context.new_cdp_session(child)
+        try:
+            via_root = await taobao_slider.probe_captcha(
+                root.send, ['child.html']
+            )
+            via_child = await taobao_slider.probe_captcha(
+                child_session.send, []
+            )
+        finally:
+            await root.detach()
+            await child_session.detach()
+        assert via_root['has_captcha'] is False
+        assert via_child['has_captcha'] is True
+        assert via_child['probe']['knobSel'] == '#nc_1_n1z'
+    finally:
+        await browser.close()
+        await pw.stop()
+
+
+async def test_login_chain_finds_the_oopif_slider(oopif_server):
+    pw, browser, _ctx, page = await _oopif_open(
+        oopif_server, _OOPIF_CHILD_SLIDER
+    )
+    try:
+        outcome = await taobao_login_flow.complete_login_on_page(
+            page,
+            judge=_oopif_logged_out,
+            classify=auth._failure_of,
+            solve_drag=False,
+            settle_ms=10.0,
+        )
+        assert outcome is not None
+        assert outcome.slider.found is True
+        assert outcome.failure == 'needs_human_verification'
+        assert outcome.hint == taobao_login_flow.HINT_SLIDER_OFF
+    finally:
+        await browser.close()
+        await pw.stop()
+
+
+async def test_login_chain_reads_oopif_bad_credentials(oopif_server):
+    pw, browser, _ctx, page = await _oopif_open(
+        oopif_server, _OOPIF_CHILD_ERROR
+    )
+    try:
+        outcome = await taobao_login_flow.complete_login_on_page(
+            page,
+            judge=_oopif_logged_out,
+            classify=auth._failure_of,
+            solve_drag=False,
+            settle_ms=10.0,
+        )
+        assert outcome is not None
+        assert outcome.failure == 'bad_credentials'
+        assert '账号或密码不正确' in outcome.page_text
+        assert outcome.hint == taobao_login_flow.HINT_BAD_CREDENTIALS
+    finally:
+        await browser.close()
+        await pw.stop()
+
+
+def _oopif_tree_urls(tree):
+    out = []
+
+    def walk(node):
+        if not node or not node.get('frame'):
+            return
+        out.append(str(node['frame'].get('url')))
+        for child in node.get('childFrames') or []:
+            walk(child)
+
+    walk(tree.get('frameTree'))
+    return out
