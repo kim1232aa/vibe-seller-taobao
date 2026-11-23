@@ -439,23 +439,144 @@ def test_magpie_confirm_card_lists_gateway_ids_not_kie_catalog():
     assert 'nano-banana-pro-2k' not in ids
 
 
-def test_confirm_kie_model_without_explicit_magpie_routes_to_kie():
+def test_explicit_magpie_request_stays_magpie_when_user_does_not_change_provider():
     assert (
         vision.resolve_confirm_provider(
             decision_provider=None,
             request_provider='magpie',
             model='nano-banana-pro-2k',
         )
-        == 'kie'
-    )
-    assert (
-        vision.resolve_confirm_provider(
-            decision_provider='magpie',
-            request_provider='magpie',
-            model='nano-banana-pro-2k',
-        )
         == 'magpie'
     )
+
+
+def test_magpie_plus_kie_catalog_model_is_rejected_before_the_card():
+    with pytest.raises(vision.VisionConfigError) as exc:
+        vision.resolve_request_model('magpie', 'nano-banana-pro-2k')
+    assert exc.value.status_code == 400
+    assert 'nano-banana-pro-2k' in str(exc.value)
+
+
+def test_similar_prefix_family_does_not_inherit_ratio_capability():
+    plus = {
+        'id': 'nano-banana-pro-plus',
+        'slug': 'nano-banana-pro-plus',
+        'provider': 'Google',
+        'label': 'Nano Banana Pro Plus',
+        'ref_field': 'image_input',
+        'ref_array': True,
+        'extra': {'aspect_ratio': '1:1', 'output_format': 'png'},
+        'price_key': 'nano-banana-pro-plus',
+        'tiers': [
+            {
+                'suffix': '2k',
+                'label': '2K',
+                'usd': 0.09,
+                'extra': {'resolution': '2K'},
+                'price_terms': ['2k'],
+            }
+        ],
+    }
+    validated = vision_catalog.validate_family(plus)
+    assert validated is not None
+    vision_catalog.commit(
+        raw_families=vision_catalog._bundled_families() + [validated],
+        raw_retired={},
+        catalog_sha='unit-plus',
+        fetched_under=vision_catalog.bundled_fingerprint(),
+    )
+    assert 'nano-banana-pro-plus-2k' in vision.model_ids()
+    assert vision.kie_family_id('nano-banana-pro-plus-2k') != 'nano-banana-pro'
+    assert vision.kie_family_id('nano-banana-pro-plus-2k') == (
+        'nano-banana-pro-plus'
+    )
+    with pytest.raises(vision.RatioUnsupported) as exc:
+        vision.apply_kie_ratio({}, 'nano-banana-pro-plus', '3:4')
+    assert 'unsupported-for-ratio' in str(exc.value)
+
+
+async def test_magpie_local_reference_becomes_data_url(monkeypatch, tmp_path):
+    png = _png(32, 32)
+    (tmp_path / 'ref.png').write_bytes(png)
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+
+    await vision.generate_image(
+        prompt='p',
+        model='auto/MiniMax-Image',
+        reference_images=['ref.png'],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+    )
+    body = _RecordingClient.last_json
+    assert body['image'].startswith('data:image/png;base64,')
+    assert 'images' not in body
+
+
+async def test_magpie_url_references_go_in_images_array(monkeypatch, tmp_path):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+    urls = [
+        'https://example.com/a.png',
+        'https://example.com/b.png',
+    ]
+    await vision.generate_image(
+        prompt='p',
+        model='auto/MiniMax-Image',
+        reference_images=urls,
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+    )
+    body = _RecordingClient.last_json
+    assert body['images'] == urls
+    assert 'image' not in body
+
+
+async def test_magpie_without_references_omits_image_fields(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+    await vision.generate_image(
+        prompt='p',
+        model='auto/MiniMax-Image',
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+    )
+    body = _RecordingClient.last_json
+    assert 'image' not in body
+    assert 'images' not in body
+
+
+async def test_magpie_missing_local_reference_fails_before_network(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+    with pytest.raises(vision.VisionConfigError) as exc:
+        await vision.generate_image(
+            prompt='p',
+            model='auto/MiniMax-Image',
+            reference_images=['missing.png'],
+            task_dir=tmp_path,
+            aspect_ratio='3:4',
+            provider='magpie',
+        )
+    assert 'missing.png' in str(exc.value)
+    assert _RecordingClient.posts == 0
+    assert _RecordingClient.created == 0
 
 
 async def test_kie_auto_ratio_skips_pixel_check_and_still_sends_auto(

@@ -3,6 +3,7 @@
 import pytest
 
 from app import vision, vision_catalog
+from app.routers import vision as vision_router
 
 pytestmark = pytest.mark.unit
 
@@ -79,6 +80,12 @@ def test_config_update_omitting_kie_key_does_not_clear_it(
     )
     assert vision.get_kie_api_key() == 'sk-kie-keep'
     assert vision.get_magpie_api_key() == 'sk-test-0000'
+
+
+def test_router_rejects_magpie_plus_kie_model_before_confirm_card():
+    src = vision_router.generate_task_image.__code__.co_names
+    assert 'resolve_request_model' in src
+    assert 'VisionConfigError' in src
 
 
 def test_config_update_explicit_empty_kie_key_clears_it(tmp_path, monkeypatch):

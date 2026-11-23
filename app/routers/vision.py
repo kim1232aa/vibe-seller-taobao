@@ -231,11 +231,14 @@ async def generate_task_image(
     # A fresh proposal may only name a selectable model; the model of a
     # job still in flight for this task (a 504 resume) is kept.
     inflight = _INFLIGHT.get(task_id)
-    model = vision.resolve_request_model(
-        provider,
-        requested_model,
-        keep=inflight[1] if inflight else None,
-    )
+    try:
+        model = vision.resolve_request_model(
+            provider,
+            requested_model,
+            keep=inflight[1] if inflight else None,
+        )
+    except vision.VisionConfigError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     reference_images = body.get('reference_images') or []
     output_name = _safe_name(body.get('output_name') or 'image.png')
     kind = body.get('kind') or ''  # optional label e.g. "main"/"infographic"

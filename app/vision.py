@@ -21,26 +21,29 @@ logger = logging.getLogger(__name__)
 
 VISION_CONFIG_PATH = VIBE_SELLER_DIR / 'vision.json'
 
-# kie.ai endpoints (verified live 2026-07).
 _KIE_BASE = 'https://api.kie.ai'
 _KIE_UPLOAD_BASE = 'https://kieai.redpandaai.co'
-
-# kie.ai bills in credits at a flat $0.005/credit ($50 = 10,000 credits).
-# The confirm card shows a per-image price *hint*, not a bill: kie.ai's
-# live per-image price for that tier when the vision_catalog sync could
-# match it, else the bundled price in app/vision_models.py.
 CREDIT_USD = 0.005
-# Fixed USD→CNY for the ¥ hint shown to Chinese users. Illustrative, not
-# a live FX rate — the price itself is already approximate.
 USD_CNY = 7.2
 
 
-# The catalog itself — which models, their kie params, prices, and
-# availability — lives in ``app/vision_catalog.py`` (served state) and
-# ``app/vision_models.py`` (the curated data). These accessors are the
-# only way the rest of the app reads it, so a sync is picked up on the
-# next call without any caller caching a stale list.
 ImageModel = vision_catalog.ImageModel
+
+
+class VisionConfigError(RuntimeError):
+    """Missing/invalid vision config. ``status_code`` is 400-style."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class RatioUnsupported(RuntimeError):
+    """This family does not accept the requested ratio as a parameter."""
+
+
+class AspectRatioMismatch(RuntimeError):
+    """Decoded pixels do not match the requested aspect ratio."""
 
 
 def image_models() -> list[ImageModel]:
@@ -93,13 +96,7 @@ def get_model(model_id: str | None) -> ImageModel:
 
 
 def catalog_public(include: str | None = None) -> list[dict]:
-    """The catalog as the frontend/agent see it: id, provider, label, and
-    a per-image price hint in both USD and (fixed-rate) CNY. Never the
-    kie.ai slug — that stays server-side.
-
-    ``include`` adds one hidden model (a resumed job's) so the card can
-    still show the model it proposes, with its price.
-    """
+    """Public catalog rows (id/provider/label/price). Never the kie slug."""
     models = image_models()
     if include and include not in {m.id for m in models}:
         models = models + [
@@ -148,10 +145,19 @@ def resolve_request_model(
     provider: str | None, model: str | None, keep: str | None = None
 ) -> str:
     """Model id for a new confirm card; magpie defaults to MAGPIE_MODEL_IDS[0]."""
-    if resolve_provider(provider, model) != 'magpie':
+    backend = resolve_provider(provider, model)
+    if backend != 'magpie':
         return resolve_proposal_id(model, keep=keep)
     wanted = (model or '').strip()
     if wanted:
+        if (
+            is_known_model(wanted)
+            and wanted not in vision_models.MAGPIE_MODEL_IDS
+        ):
+            raise VisionConfigError(
+                f'model {wanted!r} is a kie catalog id; '
+                'do not send it to magpie'
+            )
         return wanted
     ids = vision_models.MAGPIE_MODEL_IDS
     return keep if keep in ids else ids[0]
@@ -163,14 +169,12 @@ def resolve_confirm_provider(
     request_provider: str | None,
     model: str | None,
 ) -> str:
-    """Provider after confirm; a kie catalog id is not sent to magpie."""
+    """Provider after confirm. Explicit request magpie is kept unless changed."""
     explicit = (decision_provider or '').strip().lower()
     if explicit in ('kie', 'magpie'):
         return resolve_provider(explicit, model)
     if model and '/' in model:
         return 'magpie'
-    if is_known_model(model):
-        return 'kie'
     return resolve_provider(request_provider, model)
 
 
@@ -261,22 +265,21 @@ def save_vision_config(
         pass
 
 
-def get_kie_api_key() -> str | None:
-    """The configured kie.ai key, or None. Env var wins (for CI)."""
-    env = os.environ.get('KIE_API_KEY', '').strip()
+def _cfg_secret(env_name: str, file_key: str) -> str | None:
+    env = os.environ.get(env_name, '').strip()
     if env:
         return env
-    key = (load_vision_config().get('kie_api_key') or '').strip()
-    return key or None
+    return (load_vision_config().get(file_key) or '').strip() or None
+
+
+def get_kie_api_key() -> str | None:
+    """The configured kie.ai key, or None. Env var wins (for CI)."""
+    return _cfg_secret('KIE_API_KEY', 'kie_api_key')
 
 
 def get_magpie_api_key() -> str | None:
     """Magpie gateway key from MAGPIE_API_KEY or vision.json. Env wins."""
-    env = os.environ.get('MAGPIE_API_KEY', '').strip()
-    if env:
-        return env
-    key = (load_vision_config().get('magpie_api_key') or '').strip()
-    return key or None
+    return _cfg_secret('MAGPIE_API_KEY', 'magpie_api_key')
 
 
 def get_magpie_base_url() -> str | None:
@@ -297,22 +300,6 @@ def mask_key(key: str | None) -> str:
     return '••••' + key[-4:]
 
 
-class VisionConfigError(RuntimeError):
-    """Missing/invalid vision config. ``status_code`` is 400-style."""
-
-    def __init__(self, message: str, status_code: int = 400):
-        self.status_code = status_code
-        super().__init__(message)
-
-
-class RatioUnsupported(RuntimeError):
-    """This family does not accept the requested ratio as a parameter."""
-
-
-class AspectRatioMismatch(RuntimeError):
-    """Decoded pixels do not match the requested aspect ratio."""
-
-
 def is_fake() -> bool:
     """True when the network should be skipped (e2e/CI)."""
     return os.environ.get('VISION_FAKE', '').lower() in ('1', 'true', 'yes')
@@ -325,12 +312,7 @@ def backend_configured(provider: str | None) -> bool:
     return bool(get_kie_api_key())
 
 
-# ─────────────────────── confirm registry ─────────────────────
-#
-# Confirms NEVER time out — like AskUserQuestion, the tool call simply
-# waits for the user. The one invariant is single-pending-per-task: a
-# new request for the same task supersedes (resolves) the old one, so
-# the UI can never show two live cards for one task.
+# Confirm registry: never times out; one pending card per task.
 
 _pending_confirms: dict[str, asyncio.Future] = {}
 _pending_by_task: dict[str, str] = {}  # task_id -> request_id
@@ -403,9 +385,6 @@ async def interrupt_pending_confirm(task_id: str) -> bool:
     return True
 
 
-# ───────────────────────── kie.ai client ──────────────────────
-
-
 async def _upload_local_file(
     client: httpx.AsyncClient, path: Path, api_key: str
 ) -> str:
@@ -460,13 +439,20 @@ _RATIO_TOLERANCE = 0.02
 
 
 def kie_family_id(model_id: str) -> str:
-    """Catalog model id → IMAGE_FAMILIES id (tier suffix stripped)."""
-    resolved = resolve_model_id(model_id)
-    for fam in vision_models.IMAGE_FAMILIES:
+    """Served catalog model id → family id (exact id or ``{id}-{suffix}``)."""
+    wanted = (model_id or '').strip()
+    families = vision_catalog.served().families
+    ids = {f['id'] for f in families}
+    if wanted in ids:
+        return wanted
+    for fam in families:
         fid = fam['id']
-        if resolved == fid or resolved.startswith(fid + '-'):
+        prefix = fid + '-'
+        if wanted.startswith(prefix) and wanted[len(prefix) :] in {
+            t['suffix'] for t in fam['tiers'] if t['suffix']
+        }:
             return fid
-    return resolved
+    return wanted
 
 
 def apply_kie_ratio(image_input: dict, family_id: str, ratio: str) -> dict:
@@ -592,6 +578,8 @@ async def generate_image(
             prompt=prompt,
             model=model,
             aspect_ratio=ratio,
+            reference_images=reference_images,
+            task_dir=task_dir,
         )
     else:
         png = await _generate_kie(
@@ -607,8 +595,34 @@ async def generate_image(
     return png
 
 
+_MAGPIE_MIME = {
+    'png': 'image/png',
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'webp': 'image/webp',
+    'gif': 'image/gif',
+}
+
+
+def _magpie_reference_payload(ref: str, task_dir: Path) -> str:
+    if ref.startswith(('http://', 'https://', 'data:')):
+        return ref
+    local = (task_dir / ref).resolve()
+    if not local.is_file() or not local.is_relative_to(task_dir.resolve()):
+        raise VisionConfigError(f'reference image not found: {ref}')
+    ext = local.suffix.lstrip('.').lower() or 'png'
+    mime = _MAGPIE_MIME.get(ext, 'image/png')
+    b64 = base64.b64encode(local.read_bytes()).decode('ascii')
+    return f'data:{mime};base64,{b64}'
+
+
 async def _generate_magpie(
-    *, prompt: str, model: str, aspect_ratio: str | None
+    *,
+    prompt: str,
+    model: str,
+    aspect_ratio: str | None,
+    reference_images: list[str] | None = None,
+    task_dir: Path | None = None,
 ) -> bytes:
     api_key = get_magpie_api_key()
     if not api_key:
@@ -616,7 +630,17 @@ async def _generate_magpie(
     base = get_magpie_base_url()
     if not base:
         raise VisionConfigError('magpie base URL not configured')
+    refs = [r for r in (reference_images or []) if r]
+    payloads: list[str] = []
+    if refs:
+        if task_dir is None:
+            raise VisionConfigError('reference images require a task directory')
+        payloads = [_magpie_reference_payload(r, task_dir) for r in refs]
     body: dict = {'model': model, 'prompt': prompt}
+    if len(payloads) == 1:
+        body['image'] = payloads[0]
+    elif len(payloads) > 1:
+        body['images'] = payloads
     if aspect_ratio:
         if aspect_ratio.lower() == 'auto':
             raise RatioUnsupported(
