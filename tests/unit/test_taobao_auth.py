@@ -1,0 +1,554 @@
+"""Session evidence, bounded CDP observations, and login handoff."""
+
+import asyncio
+from types import SimpleNamespace
+
+from playwright.async_api import Error as PlaywrightError
+import pytest
+
+from app.browser import taobao_auth as auth
+
+pytestmark = pytest.mark.unit
+
+
+def cookie(name, value='example-value', domain='.taobao.com', **fields):
+    return {'name': name, 'value': value, 'domain': domain, **fields}
+
+
+@pytest.mark.parametrize(
+    ('platform', 'role', 'login_host', 'home'),
+    [
+        (
+            'taobao',
+            'seller',
+            'loginmyseller.taobao.com',
+            'qn.taobao.com/home.htm',
+        ),
+        (
+            'tmall',
+            'seller',
+            'loginmyseller.taobao.com',
+            'myseller.taobao.com/home.htm',
+        ),
+        (
+            'ali1688',
+            'seller',
+            'login.1688.com',
+            'work.1688.com/home/page/index.htm',
+        ),
+        ('taobao', 'buyer', 'login.taobao.com', 'www.taobao.com/'),
+        ('tmall', 'buyer', 'login.taobao.com', 'www.tmall.com/'),
+        ('ali1688', 'buyer', 'login.1688.com', 'www.1688.com/'),
+    ],
+)
+def test_platform_variants_have_separate_entry_points(
+    platform, role, login_host, home
+):
+    spec = auth.platform_of(platform, role)
+    assert spec.login_url.startswith(f'https://{login_host}/')
+    assert spec.home_url == f'https://{home}'
+    assert auth.looks_like_login_page(spec.login_url, spec)
+
+
+def test_unrecognized_platform_and_role_do_not_silently_select_seller():
+    assert auth.platform_of('example') is None
+    assert auth.platform_of('taobao', 'example') is None
+
+
+def test_site_redirect_to_login_vetoes_even_complete_cookie_evidence():
+    spec = auth.platform_of('taobao')
+    result = auth.judge_login(
+        [cookie('cookie2'), cookie('unb')],
+        'https://havanalogin.taobao.com/mini_login.htm',
+        spec,
+    )
+    assert not result.logged_in
+    assert result.evidence == 'login-page'
+
+
+@pytest.mark.parametrize(
+    ('cookies', 'expected'),
+    [
+        ([cookie('cookie2'), cookie('_tb_token_')], 'cookie-weak'),
+        ([cookie('cookie2'), cookie('unb', 'undefined')], 'cookie-weak'),
+        (
+            [cookie('cookie2'), cookie('unb', domain='nottmall.com')],
+            'cookie-weak',
+        ),
+        ([cookie('unb'), cookie('unb', domain='.tmall.com')], 'none'),
+        (
+            [cookie('unb'), cookie('cookie2', domain='.Login.TMALL.COM')],
+            'cookie',
+        ),
+        ([cookie('sgcookie'), cookie('_tb_token_')], 'cookie'),
+    ],
+)
+def test_cookie_evidence_requires_identity_and_distinct_cookie_names(
+    cookies, expected
+):
+    result = auth.judge_login(
+        cookies, 'https://qn.taobao.com/', auth.platform_of('taobao')
+    )
+    assert result.evidence == expected
+    assert result.logged_in == (expected == 'cookie')
+
+
+@pytest.mark.parametrize(
+    ('name', 'value', 'logged_in'),
+    [
+        ('__cn_logon__', 'false', False),
+        ('__cn_logon__', 'true', True),
+        ('__cn_logon__', '1', True),
+        ('__cn_logon__', '0', False),
+        ('_nk_', 'example-member', True),
+    ],
+)
+def test_1688_validates_identity_cookie_values(name, value, logged_in):
+    spec = auth.platform_of('ali1688', 'buyer')
+    cookies = [cookie('cookie2'), cookie(name, value, '.1688.com')]
+    result = auth.judge_login(cookies, spec.home_url, spec)
+    assert result.logged_in is logged_in
+    assert (name in result.matched) is logged_in
+
+
+@pytest.mark.parametrize(
+    ('url', 'cookie_read_ok', 'evidence'),
+    [
+        ('https://qn.taobao.com/?next=https://login.taobao.com/', False, 'url'),
+        ('https://qn.taobao.com/', True, 'cookie-weak'),
+        ('https://taobao.com.example.org/', False, 'none'),
+        ('https://nottmall.com/', False, 'none'),
+        ('ftp://qn.taobao.com/', False, 'none'),
+        ('https://login.taobao.com/', False, 'login-page'),
+    ],
+)
+def test_url_fallback_is_weak_and_only_after_cookie_read_failure(
+    url, cookie_read_ok, evidence
+):
+    result = auth.judge_login(
+        [], url, auth.platform_of('taobao'), cookie_read_ok=cookie_read_ok
+    )
+    assert result.evidence == evidence
+    assert result.logged_in == (evidence == 'url')
+
+
+def test_cookie_read_failure_never_upgrades_partial_data_to_strong_evidence():
+    result = auth.judge_login(
+        [cookie('unb'), cookie('cookie2')],
+        'about:blank',
+        auth.platform_of('taobao'),
+        cookie_read_ok=False,
+    )
+    assert result.evidence == 'none'
+    assert not result.logged_in
+
+
+def test_token_expiry_uses_latest_valid_persistent_session_cookie():
+    cookies = [
+        cookie('unb', expires=-1),
+        cookie('sgcookie', expires=1_800_000_000),
+        cookie('cookie2', expires=1_700_000_000),
+        cookie('cookie2', expires=float('inf')),
+        cookie('cookie2', expires=1e100),
+        cookie('cna', expires=1_900_000_000),
+        cookie('sgcookie', domain='example.org', expires=1_900_000_000),
+    ]
+    spec = auth.platform_of('taobao')
+    assert auth.token_expiry_of(cookies, spec) == '2027-01-15T08:00:00.000Z'
+    assert auth.token_expiry_of(cookies[:1], spec) is None
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'code'),
+    [
+        ('账号或密码不正确', 'bad_credentials'),
+        ('Your password is incorrect.', 'bad_credentials'),
+        ('拖动滑块完成验证', 'needs_human_verification'),
+        ('请完成短信验证', 'needs_human_verification'),
+        ('Verify you are human', 'needs_human_verification'),
+        ('Wrong password. Complete CAPTCHA.', 'needs_human_verification'),
+        ('稍后再试', None),
+        (None, None),
+    ],
+)
+def test_classify_login_failure_returns_control_flow_not_page_text(
+    prompt, code
+):
+    assert auth.classify_login_failure(prompt) == code
+
+
+def page_value(url, ready_state):
+    return {'result': {'value': {'href': url, 'readyState': ready_state}}}
+
+
+async def test_settle_page_waits_for_redirect_after_document_complete():
+    home_url = 'https://qn.taobao.com/home.htm'
+    login_url = 'https://loginmyseller.taobao.com/'
+    responses = iter([page_value(home_url, 'complete')])
+
+    async def send(method, params):
+        assert method == 'Runtime.evaluate'
+        return next(responses, page_value(login_url, 'complete'))
+
+    result = await auth.settle_page(
+        send, timeout=1, poll_interval=0.005, quiet_period=0.02
+    )
+    assert result.url == login_url
+    assert result.ready_state == 'complete'
+    assert not result.timed_out
+
+
+async def test_settle_page_accepts_interactive_after_a_grace_period():
+    async def send(method, params):
+        return page_value('https://qn.taobao.com/', 'interactive')
+
+    result = await auth.settle_page(
+        send, timeout=1, poll_interval=0.005, interactive_grace=0.01
+    )
+    assert result.ready_state == 'interactive'
+    assert not result.timed_out
+
+
+async def test_settle_page_deadline_bounds_a_stalled_cdp_call():
+    async def send(method, params):
+        await asyncio.Event().wait()
+
+    result = await asyncio.wait_for(auth.settle_page(send, timeout=0.01), 1)
+    assert result.timed_out
+    assert not result.url
+
+
+async def test_wait_for_identity_waits_for_late_second_identity_cookie():
+    spec = auth.platform_of('taobao')
+    partial = [cookie('sgcookie'), cookie('cookie2')]
+    sequence = iter([partial])
+
+    async def read():
+        observed = next(sequence, [*partial, cookie('unb')])
+        return auth.judge_login(observed, spec.home_url, spec)
+
+    result = await auth.wait_for_identity_cookies(
+        read, spec, timeout=1, poll_interval=0.005
+    )
+    assert result.ok
+    assert not result.missing
+    assert set(result.live.matched) == {'unb', 'sgcookie', 'cookie2'}
+
+
+async def test_wait_for_identity_does_not_save_a_login_page():
+    spec = auth.platform_of('taobao')
+    logged_out = auth.judge_login(
+        [cookie('sgcookie'), cookie('unb')], spec.login_url, spec
+    )
+
+    async def read():
+        return logged_out
+
+    result = await asyncio.wait_for(
+        auth.wait_for_identity_cookies(read, spec), 1
+    )
+    assert not result.ok
+    assert result.live.evidence == 'login-page'
+
+
+async def test_wait_for_identity_rejects_weak_url_when_deadline_expires():
+    spec = auth.platform_of('taobao')
+
+    async def read():
+        return auth.judge_login([], spec.home_url, spec, cookie_read_ok=False)
+
+    result = await auth.wait_for_identity_cookies(read, spec, timeout=0.02)
+    assert not result.ok
+    assert set(result.missing) == {'unb', 'sgcookie'}
+
+
+class LoginFixture:
+    shell_url = 'https://loginmyseller.taobao.com/'
+    login_url = 'https://havanalogin.taobao.com/mini_login.htm?example=1'
+
+    def __init__(self, *, shell=None, iframe=None, oopif=False, aliased=False):
+        self.main_frame = SimpleNamespace(url=shell or self.shell_url)
+        self.child = SimpleNamespace(
+            url=iframe or self.login_url,
+            parent_frame=self.main_frame,
+        )
+        self.frames = [self.main_frame, self.child]
+        self.context = self
+        self.oopif = oopif
+        self.aliased = aliased
+        self.probes = {}
+        self.frame_worlds = []
+        self.attempts = []
+        self.detached = []
+        self.submission = {'status': 'submitted'}
+        self.after = {}
+
+    async def new_cdp_session(self, target):
+        if target is self:
+            return LoginFixtureSession(self, self.main_frame, 'root')
+        if target is self.child and self.oopif:
+            return LoginFixtureSession(self, self.child, 'havana')
+        raise PlaywrightError('This frame does not have a separate CDP session')
+
+
+class LoginFixtureSession:
+    def __init__(self, fixture, frame, frame_id):
+        self.fixture = fixture
+        self.frame = frame
+        self.frame_id = frame_id
+
+    async def detach(self):
+        self.fixture.detached.append(self.frame_id)
+
+    async def send(self, method, params):
+        fx = self.fixture
+        if method == 'Page.getFrameTree':
+            root = {'frame': {'id': self.frame_id, 'url': self.frame.url}}
+            if self.frame_id == 'root' and not fx.oopif:
+                child_url = fx.login_url if fx.aliased else fx.child.url
+                root['childFrames'] = [
+                    {'frame': {'id': 'havana', 'url': child_url}}
+                ]
+            return {'frameTree': root}
+        if method == 'Page.createIsolatedWorld':
+            assert params.get('grantUniveralAccess') is False
+            if fx.oopif:
+                assert self.frame_id == params['frameId']
+            assert params['frameId'] in {'havana', 'root'}
+            fx.frame_worlds.append(params['frameId'])
+            return {
+                'executionContextId': 1 if params['frameId'] == 'root' else 2
+            }
+        assert method == 'Runtime.callFunctionOn'
+        frame_id = 'root' if params['executionContextId'] == 1 else 'havana'
+        (payload,) = params['arguments']
+        payload = payload['value']
+        if payload['operation'] == 'submit':
+            fx.attempts.append((frame_id, payload))
+            if isinstance(fx.submission, Exception):
+                raise fx.submission
+            return {'result': {'value': fx.submission}}
+        assert payload['operation'] == 'inspect'
+        key = (fx.after if fx.attempts else fx.probes).get(frame_id, {})
+        value = {'form': frame_id == 'havana', 'body': '', 'errors': [], **key}
+        return {'result': {'value': value}}
+
+
+async def autofill(fixture, **kwargs):
+    return await auth.autofill_login(
+        fixture,
+        auth.platform_of('taobao'),
+        'sample-account',
+        'sample-password "甲',
+        timeout=0.1,
+        observe_for=0.02,
+        poll_interval=0.001,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize('oopif', [False, True])
+async def test_autofill_targets_only_the_approved_frame_and_submits_once(oopif):
+    page = LoginFixture(oopif=oopif)
+    result = await autofill(page, accept_terms=True)
+    assert result.status == 'submitted'
+    assert result.submitted
+    assert result.frame_id == 'havana'
+    assert result.frame_origin == 'https://havanalogin.taobao.com'
+    ((frame_id, params),) = page.attempts
+    assert frame_id == 'havana'
+    assert params['origin'] == 'https://havanalogin.taobao.com'
+    assert params['path'] == '/mini_login.htm'
+    assert params['acceptTerms'] is True
+    assert params['password'] == 'sample-password "甲'
+    assert 'root' in page.detached
+    if oopif:
+        assert 'havana' in page.detached
+
+
+@pytest.mark.parametrize(
+    ('shell', 'iframe'),
+    [
+        ('https://loginmyseller.taobao.com.example.org/', None),
+        ('http://loginmyseller.taobao.com/', None),
+        (
+            None,
+            'https://example.org/?frame=havanalogin.taobao.com/mini_login.htm',
+        ),
+        (None, 'https://havanalogin.taobao.com:444/mini_login.htm'),
+        (None, 'https://havanalogin.taobao.com/settings'),
+    ],
+)
+async def test_autofill_never_sends_credentials_to_unapproved_document(
+    shell, iframe
+):
+    page = LoginFixture(shell=shell, iframe=iframe)
+    result = await autofill(page)
+    assert result.status in {'not_login_page', 'form_unavailable'}
+    assert not page.attempts
+
+
+async def test_preexisting_challenge_does_not_send_credentials():
+    page = LoginFixture()
+    page.probes['havana'] = {'selector': '#nc_1_n1z'}
+    result = await autofill(page)
+    assert result.status == 'needs_human_verification'
+    assert result.pause_auto_retry
+    assert result.frame_id == 'havana'
+    assert result.selector == '#nc_1_n1z'
+    assert not page.attempts
+
+
+@pytest.mark.parametrize(
+    ('diagnostic', 'expected'),
+    [
+        ({'errors': ['账号或密码错误']}, 'bad_credentials'),
+        ({'body': '请输入短信验证码'}, 'needs_human_verification'),
+        ({'selector': 'iframe[src*="punish" i]'}, 'needs_human_verification'),
+        ({'body': '扫码登录 密码登录 短信验证码登录'}, 'submitted'),
+    ],
+)
+async def test_autofill_classifies_visible_outcome_without_resubmission(
+    diagnostic, expected
+):
+    page = LoginFixture(oopif=True)
+    page.after['root'] = diagnostic
+    result = await autofill(page)
+    assert result.submitted
+    assert result.status == expected
+    assert result.pause_auto_retry == (expected != 'submitted')
+    assert len(page.attempts) == 1
+
+
+async def test_submit_transport_failure_is_reported_as_unconfirmed_not_retried():
+    page = LoginFixture()
+    page.submission = PlaywrightError('sample-password should not be returned')
+    result = await autofill(page)
+    assert result.status == 'unconfirmed'
+    assert result.pause_auto_retry
+    assert len(page.attempts) == 1
+    assert 'sample-password' not in repr(result)
+
+
+async def test_read_only_recheck_after_human_verification_does_not_refill():
+    page = LoginFixture()
+    page.probes['havana'] = {'selector': '#nc_1_n1z'}
+    spec = auth.platform_of('taobao')
+    assert (
+        await auth.inspect_login_failure(page, spec)
+    ).status == 'needs_human_verification'
+    page.probes.clear()
+    assert await auth.inspect_login_failure(page, spec) is None
+    assert not page.attempts
+
+
+async def test_settle_page_tolerates_null_cdp_result():
+    responses = iter([{'result': None}])
+
+    async def send(method, params):
+        return next(responses, page_value('https://qn.taobao.com/', 'complete'))
+
+    result = await auth.settle_page(
+        send, timeout=1, poll_interval=0.005, quiet_period=0.01
+    )
+    assert result.url == 'https://qn.taobao.com/'
+    assert not result.timed_out
+
+
+@pytest.mark.parametrize(
+    'selector',
+    [
+        '#nc_1_wrapper',
+        '[id^="nc_"][id$="_n1z"]',
+        'img[src*="captcha" i]',
+        'iframe[src*="verify" i]',
+    ],
+)
+async def test_autofill_detects_all_challenge_selector_variants(selector):
+    page = LoginFixture()
+    page.probes['havana'] = {'selector': selector}
+    result = await autofill(page)
+    assert result.status == 'needs_human_verification'
+    assert result.selector == selector
+    assert result.pause_auto_retry
+    assert not page.attempts
+
+
+async def test_autofill_supports_1688_and_buyer_login_pages():
+    ali = LoginFixture(
+        shell='https://login.1688.com/member/signin.htm',
+        iframe='https://havanalogin.taobao.com/mini_login.htm?Done=1688',
+    )
+    res_1688 = await auth.autofill_login(
+        ali,
+        auth.platform_of('ali1688'),
+        'sample-account',
+        'sample-password',
+        timeout=0.1,
+        observe_for=0.02,
+        poll_interval=0.001,
+    )
+    assert res_1688.status == 'submitted'
+    assert res_1688.frame_id == 'havana'
+
+    buyer = LoginFixture(
+        shell='https://login.taobao.com/havanaone/login/login.htm',
+        iframe='https://login.taobao.com/havanaone/login/login.htm',
+    )
+    buyer.frames = [buyer.main_frame]
+    buyer.oopif = True
+    buyer.probes['root'] = {'form': True}
+    res_buyer = await auth.autofill_login(
+        buyer,
+        auth.platform_of('taobao', 'buyer'),
+        'sample-account',
+        'sample-password',
+        timeout=0.1,
+        observe_for=0.02,
+        poll_interval=0.001,
+    )
+    assert res_buyer.status == 'submitted'
+
+
+async def test_autofill_switches_qr_tab_before_submitting_once():
+    page = LoginFixture()
+    page.probes['havana'] = {'form': False, 'switchable': True}
+    responses = iter([{'status': 'tab_switched'}, {'status': 'submitted'}])
+
+    async def send(self, method, params):
+        if method == 'Runtime.callFunctionOn':
+            (payload,) = params['arguments']
+            if payload['value']['operation'] == 'submit':
+                page.attempts.append(('havana', payload['value']))
+                reply = next(responses)
+                if reply['status'] == 'tab_switched':
+                    page.after['havana'] = {'form': True, 'switchable': False}
+                return {'result': {'value': reply}}
+        return await LoginFixtureSession.send(self, method, params)
+
+    orig_new = page.new_cdp_session
+
+    async def new_session(target):
+        sess = await orig_new(target)
+        sess.send = lambda m, p: send(sess, m, p)
+        return sess
+
+    page.new_cdp_session = new_session
+    result = await autofill(page, accept_terms=True)
+    assert result.status == 'submitted'
+    assert len(page.attempts) == 2
+
+
+async def test_autofill_pauses_when_terms_required_or_body_reports_bad_creds():
+    terms_page = LoginFixture()
+    terms_page.submission = {'status': 'terms_required'}
+    terms_res = await autofill(terms_page, accept_terms=False)
+    assert terms_res.status == 'terms_required'
+    assert terms_res.pause_auto_retry
+
+    body_page = LoginFixture(oopif=True)
+    body_page.after['root'] = {'body': '用户名或密码不正确，请重试'}
+    body_res = await autofill(body_page)
+    assert body_res.status == 'bad_credentials'
+    assert body_res.submitted
+    assert body_res.pause_auto_retry
