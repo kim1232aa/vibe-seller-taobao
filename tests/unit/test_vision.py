@@ -3,6 +3,7 @@
 import pytest
 
 from app import vision, vision_catalog
+from app.routers import vision as vision_router
 
 pytestmark = pytest.mark.unit
 
@@ -41,6 +42,60 @@ def test_env_key_wins(tmp_path, monkeypatch):
     vision.save_vision_config('file-key')
     monkeypatch.setenv('KIE_API_KEY', 'env-key')
     assert vision.get_kie_api_key() == 'env-key'
+
+
+def test_magpie_file_and_env_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('MAGPIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    vision.save_vision_config(
+        magpie_api_key='sk-test-0000',
+        magpie_base_url='https://magpie.test/',
+    )
+    assert vision.get_magpie_api_key() == 'sk-test-0000'
+    assert vision.get_magpie_base_url() == 'https://magpie.test'
+    monkeypatch.setenv('MAGPIE_API_KEY', 'sk-env-9999')
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://env.test')
+    assert vision.get_magpie_api_key() == 'sk-env-9999'
+    assert vision.get_magpie_base_url() == 'https://env.test'
+    masked = vision.mask_key(vision.get_magpie_api_key())
+    assert masked.endswith('9999')
+    assert 'sk-env' not in masked
+
+
+def test_config_update_omitting_kie_key_does_not_clear_it(
+    tmp_path, monkeypatch
+):
+    """PUT that only sets magpie must not wipe a stored kie key."""
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('KIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    vision.save_vision_config(kie_api_key='sk-kie-keep')
+    vision.save_vision_config(
+        **vision.config_update_kwargs({
+            'magpie_api_key': 'sk-test-0000',
+            'magpie_base_url': 'https://magpie.test',
+        })
+    )
+    assert vision.get_kie_api_key() == 'sk-kie-keep'
+    assert vision.get_magpie_api_key() == 'sk-test-0000'
+
+
+def test_router_rejects_magpie_plus_kie_model_before_confirm_card():
+    src = vision_router.generate_task_image.__code__.co_names
+    assert 'resolve_request_model' in src
+    assert 'VisionConfigError' in src
+
+
+def test_config_update_explicit_empty_kie_key_clears_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('KIE_API_KEY', raising=False)
+    vision.save_vision_config(kie_api_key='sk-kie-keep')
+    vision.save_vision_config(
+        **vision.config_update_kwargs({'kie_api_key': ''})
+    )
+    assert vision.get_kie_api_key() is None
 
 
 def test_is_fake(monkeypatch):

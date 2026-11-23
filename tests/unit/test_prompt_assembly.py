@@ -237,6 +237,8 @@ class TestVisionSetupBreadcrumb:
         self, _patch_async_session, task, store, monkeypatch
     ):
         monkeypatch.setattr('app.vision.get_kie_api_key', lambda: None)
+        monkeypatch.setattr('app.vision.get_magpie_api_key', lambda: None)
+        monkeypatch.setattr('app.vision.get_magpie_base_url', lambda: None)
         monkeypatch.setattr('app.vision.is_fake', lambda: False)
         bundle = await build_system_extra(
             task, store, header=TaskHeader.AUTO, store_emails=TEST_EMAILS
@@ -257,11 +259,30 @@ class TestVisionSetupBreadcrumb:
         assert '#vision-setup' not in bundle.system_extra
 
     @pytest.mark.asyncio
+    async def test_breadcrumb_absent_when_only_magpie_configured(
+        self, _patch_async_session, task, store, monkeypatch
+    ):
+        monkeypatch.setattr('app.vision.get_kie_api_key', lambda: None)
+        monkeypatch.setattr(
+            'app.vision.get_magpie_api_key', lambda: 'sk-test-0000'
+        )
+        monkeypatch.setattr(
+            'app.vision.get_magpie_base_url', lambda: 'https://magpie.test'
+        )
+        monkeypatch.setattr('app.vision.is_fake', lambda: False)
+        bundle = await build_system_extra(
+            task, store, header=TaskHeader.AUTO, store_emails=TEST_EMAILS
+        )
+        assert VISION_SETUP_BREADCRUMB not in bundle.system_extra
+
+    @pytest.mark.asyncio
     async def test_breadcrumb_absent_in_fake_mode(
         self, _patch_async_session, task, store, monkeypatch
     ):
         # Fake/CI mode keeps the tool available, so no breadcrumb.
         monkeypatch.setattr('app.vision.get_kie_api_key', lambda: None)
+        monkeypatch.setattr('app.vision.get_magpie_api_key', lambda: None)
+        monkeypatch.setattr('app.vision.get_magpie_base_url', lambda: None)
         monkeypatch.setattr('app.vision.is_fake', lambda: True)
         bundle = await build_system_extra(
             task, store, header=TaskHeader.AUTO, store_emails=TEST_EMAILS

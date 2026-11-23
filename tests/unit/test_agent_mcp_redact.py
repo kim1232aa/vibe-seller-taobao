@@ -179,6 +179,9 @@ class TestMasking:
         assert redact({'kie_api_key_masked': masked}) == {
             'kie_api_key_masked': masked
         }
+        assert redact({'magpie_api_key_masked': masked}) == {
+            'magpie_api_key_masked': masked
+        }
 
 
 class TestClassificationDrift:

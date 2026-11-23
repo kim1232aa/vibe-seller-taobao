@@ -5,22 +5,15 @@ Split out of ``app/mcp_server.py`` to keep each module under the
 the matching dispatch branches in ``handle_tool_call``.
 """
 
-from app import vision
+from app import vision, vision_models
 from app.mcp_ad_tool_schemas import _ALWAYS_LOADED, AD_TOOLS
 from app.mcp_email_tool_schemas import EMAIL_TOOLS
 from app.mcp_report_tool_schemas import REPORT_TOOLS
 from app.mcp_taobao_tool_schemas import TAOBAO_TOOLS
 from app.mcp_workspace_tool_schemas import WORKSPACE_EDIT_TOOLS
 
-# Agent-facing image-model enum + a CONCISE guidance line, both derived
-# from the single source of truth in ``app/vision.py`` so the tool schema
-# never drifts from the catalog the confirm card offers. The enum lists
-# every model+tier variant (the user picks the exact one on the confirm
-# card); the guidance only names the providers + the default so it costs
-# few tokens per task rather than one line per ~20 variants. Read at
-# import: the in-task MCP server is a fresh process per task, so each
-# task sees the catalog as the vision_catalog sync last left it.
-_IMAGE_MODEL_IDS = vision.model_ids()
+# Catalog + magpie gateway ids. Guidance is providers + default only.
+_IMAGE_MODEL_IDS = vision.model_ids() + list(vision_models.MAGPIE_MODEL_IDS)
 _IMAGE_MODEL_DEFAULT = vision.default_model()
 _IMAGE_MODEL_PROVIDERS = ', '.join(
     dict.fromkeys(m['provider'] for m in vision.catalog_public())
@@ -784,8 +777,20 @@ TOOLS = [
                 'kind': {
                     'type': 'string',
                     'description': (
-                        'Optional short label shown on the confirm card '
-                        '(e.g. "main", "infographic", "banner", "fun").'
+                        'Optional confirm-card label (e.g. "main", "banner").'
+                    ),
+                },
+                'aspect_ratio': {
+                    'type': 'string',
+                    'description': (
+                        'Request-body ratio (e.g. "3:4"); pixels are checked.'
+                    ),
+                },
+                'provider': {
+                    'type': 'string',
+                    'enum': ['kie', 'magpie'],
+                    'description': (
+                        'kie (default) or magpie (/v1/images/generations).'
                     ),
                 },
             },

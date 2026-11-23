@@ -135,9 +135,11 @@ PLAINTEXT_FIELDS = frozenset({
     # The route's own masks — public by design.
     'webhook_url_masked',
     'kie_api_key_masked',
+    'magpie_api_key_masked',
     # Boolean flags whose names merely LOOK secret-like.
     'has_secret',
     'kie_api_key_set',
+    'magpie_api_key_set',
     # Profile env keys that merely LOOK secret-like: a CONTEXT WINDOW
     # SIZE (a plain number, edited in the profile form's Advanced
     # section), not a credential. Without this entry the name pattern

@@ -350,3 +350,144 @@ RETIRED_MODEL_IDS = {
     'flux-2-flex-2k': 'flux-2-pro-2k',
     'qwen-image-edit': 'qwen3-pro-1k',
 }
+
+# Documented ratio input per family (docs.kie.ai, 2026-11). ``field`` is the
+# input key the model actually reads; ``values`` is the enum; ``map`` remaps
+# a colon ratio to a token the family uses instead. A requested ratio whose
+# mapped token is missing from ``values`` is unsupported-for-ratio — do not
+# silently send a field the model ignores. grok-imagine-2 and GPT Image 2.6
+# Economy do not list 3:4.
+RATIO_CAPABILITIES = {
+    'nano-banana-pro': {
+        'field': 'aspect_ratio',
+        'values': [
+            '1:1',
+            '2:3',
+            '3:2',
+            '3:4',
+            '4:3',
+            '4:5',
+            '5:4',
+            '9:16',
+            '16:9',
+            '21:9',
+            'auto',
+        ],
+    },
+    'nano-banana-2-1': {
+        'field': 'aspect_ratio',
+        'values': [
+            '1:1',
+            '2:3',
+            '3:2',
+            '1:4',
+            '4:1',
+            '3:4',
+            '4:3',
+            '4:5',
+            '5:4',
+            '1:8',
+            '8:1',
+            '9:16',
+            '16:9',
+            '21:9',
+            'auto',
+        ],
+    },
+    'gpt-image-2-5': {
+        'field': 'aspect_ratio',
+        'values': [
+            'auto',
+            '1:1',
+            '3:2',
+            '2:3',
+            '4:3',
+            '3:4',
+            '16:9',
+            '9:16',
+            '21:9',
+            '27:16',
+            '16:27',
+            '9:8',
+            '8:9',
+        ],
+    },
+    'gpt-image-2-6-economy': {
+        'field': 'aspect_ratio',
+        'values': [
+            'auto',
+            '1:1',
+            '16:9',
+            '9:16',
+            '3:2',
+            '2:3',
+            '21:9',
+            '4:3',
+        ],
+    },
+    'seedream-5-pro': {
+        'field': 'aspect_ratio',
+        'values': ['1:1', '4:3', '3:4', '16:9', '9:16', '2:3', '3:2', '21:9'],
+    },
+    'seedream-5-flash': {
+        'field': 'aspect_ratio',
+        'values': ['1:1', '4:3', '3:4', '16:9', '9:16', '2:3', '3:2', '21:9'],
+    },
+    'flux-2-pro': {
+        'field': 'aspect_ratio',
+        'values': ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', 'auto'],
+    },
+    'flux-3-klein': {
+        'field': 'aspect_ratio',
+        'values': [
+            '1:1',
+            '4:3',
+            '3:4',
+            '3:2',
+            '2:3',
+            '16:9',
+            '9:16',
+            '21:9',
+            '9:21',
+            'auto',
+        ],
+    },
+    'qwen3-pro': {
+        'field': 'image_size',
+        'values': ['1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '21:9'],
+    },
+    'grok-imagine-2': {
+        'field': 'aspect_ratio',
+        'values': ['1:1', '2:3', '3:2', '16:9', '9:16', 'auto'],
+    },
+    'ideogram-v3-remix': {
+        'field': 'image_size',
+        'values': [
+            'square',
+            'square_hd',
+            'portrait_4_3',
+            'portrait_16_9',
+            'landscape_4_3',
+            'landscape_16_9',
+        ],
+        'map': {
+            '1:1': 'square',
+            '3:4': 'portrait_4_3',
+            '9:16': 'portrait_16_9',
+            '4:3': 'landscape_4_3',
+            '16:9': 'landscape_16_9',
+        },
+    },
+}
+
+# Gateway model ids for the magpie OpenAI-compatible provider
+# (GET /v1/models image-output, verified 2026-11). Not kie.ai slugs.
+MAGPIE_MODEL_IDS = [
+    'auto/MiniMax-Image',
+    'minimax-code/MiniMax-Image',
+    'minimax-code-global/MiniMax-Image',
+    'gptfree-pool/gpt-image-2',
+    'gptfree-pool/gpt-image-2.6',
+    'gptfree-pool/gpt-image-2.6-flare',
+    'gptfree-pool/gpt-image-2.6-sunburst',
+]

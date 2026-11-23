@@ -136,9 +136,12 @@ async def _refresh_catalog() -> None:
 @router.get('/vision/config')
 async def get_vision_config(current_user: User = Depends(get_current_user)):
     key = vision.get_kie_api_key()
+    magpie_key = vision.get_magpie_api_key()
     return {
         'kie_api_key_set': bool(key),
         'kie_api_key_masked': vision.mask_key(key),
+        'magpie_api_key_set': bool(magpie_key),
+        'magpie_api_key_masked': vision.mask_key(magpie_key),
         'models': vision.catalog_public(),
         'default_model': vision.default_model(),
         # Surfaced so e2e tests can refuse to run against a server that
@@ -155,7 +158,7 @@ async def put_vision_config(
     if current_user.role != 'admin':
         raise HTTPException(status_code=403, detail='Admin access required')
     body = sanitize_json(body)
-    vision.save_vision_config(body.get('kie_api_key', ''))
+    vision.save_vision_config(**vision.config_update_kwargs(body))
     key = vision.get_kie_api_key()
     telemetry.send(TelemetryEvent.VISION_KEY_SAVED, {'key_set': bool(key)})
     catalog_job = sync_scheduler.jobs.get(VISION_JOB)
@@ -168,9 +171,12 @@ async def put_vision_config(
         task = asyncio.create_task(_refresh_catalog())
         _BACKGROUND.add(task)
         task.add_done_callback(_BACKGROUND.discard)
+    magpie_key = vision.get_magpie_api_key()
     return {
         'kie_api_key_set': bool(key),
         'kie_api_key_masked': vision.mask_key(key),
+        'magpie_api_key_set': bool(magpie_key),
+        'magpie_api_key_masked': vision.mask_key(magpie_key),
     }
 
 
@@ -195,7 +201,18 @@ async def generate_task_image(
     request is made. See app.text_utils.
     """
     body = sanitize_json(body)
-    if not vision.get_kie_api_key() and not vision.is_fake():
+    requested_model = body.get('model')
+    provider = vision.resolve_provider(body.get('provider'), requested_model)
+    if not vision.is_fake() and not vision.backend_configured(provider):
+        if provider == 'magpie':
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    'magpie API key not configured. Ask the user to set '
+                    'MAGPIE_API_KEY and MAGPIE_BASE_URL (or vision.json) '
+                    'before generating images.'
+                ),
+            )
         raise HTTPException(
             status_code=400,
             detail=(
@@ -214,12 +231,18 @@ async def generate_task_image(
     # A fresh proposal may only name a selectable model; the model of a
     # job still in flight for this task (a 504 resume) is kept.
     inflight = _INFLIGHT.get(task_id)
-    model = vision.resolve_proposal_id(
-        body.get('model'), keep=inflight[1] if inflight else None
-    )
+    try:
+        model = vision.resolve_request_model(
+            provider,
+            requested_model,
+            keep=inflight[1] if inflight else None,
+        )
+    except vision.VisionConfigError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     reference_images = body.get('reference_images') or []
     output_name = _safe_name(body.get('output_name') or 'image.png')
     kind = body.get('kind') or ''  # optional label e.g. "main"/"infographic"
+    aspect_ratio = (body.get('aspect_ratio') or '').strip() or None
 
     # Single-pending-per-task: a new request kills any older live card
     # for this task (agent retry, task retry) so the UI never shows two
@@ -232,14 +255,15 @@ async def generate_task_image(
         )
 
     request_id = uuid.uuid4().hex
-    card = {
-        'prompt': prompt,
-        'model': model,
-        'models': vision.catalog_public(include=model),
-        'reference_images': reference_images,
-        'output_name': output_name,
-        'kind': kind,
-    }
+    card = vision.build_confirm_card(
+        prompt=prompt,
+        model=model,
+        reference_images=reference_images,
+        output_name=output_name,
+        kind=kind,
+        aspect_ratio=aspect_ratio,
+        provider=provider,
+    )
     # Keep the card payload so a client that opens the task AFTER this
     # event fires can recover the confirm via GET …/image/pending — the
     # recovered card carries the same catalog as the live SSE event.
@@ -288,8 +312,17 @@ async def generate_task_image(
     # The user picks from the card's list, so an id outside the catalog
     # means a stale or forged card: keep the agent's (resolved) choice.
     final_model = decision.get('model') or model
-    if not vision.is_known_model(final_model):
+    offered = {m.get('id') for m in card.get('models') or []}
+    if final_model not in offered:
         final_model = model
+    final_ratio = (
+        decision.get('aspect_ratio') or aspect_ratio or ''
+    ).strip() or None
+    final_provider = vision.resolve_confirm_provider(
+        decision_provider=decision.get('provider'),
+        request_provider=provider,
+        model=final_model,
+    )
     # References the user added in the confirm card (uploaded files →
     # workspace-relative paths, or pasted URLs) are appended.
     added = [r for r in (decision.get('added_references') or []) if r]
@@ -322,7 +355,15 @@ async def generate_task_image(
             reference_images=final_refs,
             task_dir=task_dir,
             resume_task_id=resume_id,
+            aspect_ratio=final_ratio,
+            provider=final_provider,
         )
+    except vision.VisionConfigError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except vision.RatioUnsupported as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except vision.AspectRatioMismatch as e:
+        raise HTTPException(status_code=502, detail=str(e))
     except vision.GenerationTimeout as e:
         # Keep the handle so the agent's retry collects this same job.
         _INFLIGHT[task_id] = (e.kie_task_id, final_model)
@@ -448,6 +489,8 @@ async def confirm_task_image(
         'prompt': body.get('prompt'),
         'model': body.get('model'),
         'added_references': body.get('added_references') or [],
+        'aspect_ratio': body.get('aspect_ratio'),
+        'provider': body.get('provider'),
     }
     card = vision.get_pending_request(task_id) or {}
     if action == 'confirm':

@@ -221,7 +221,7 @@ async def build_system_extra(
 
     # Image-gen breadcrumb — same gate the MCP server uses to hide the
     # tool, so a configured task pays zero extra tokens.
-    if not vision.get_kie_api_key() and not vision.is_fake():
+    if not vision.vision_ready():
         parts.append(VISION_SETUP_BREADCRUMB)
 
     # Scheduled-task block: tell the agent it's scheduled and
