@@ -1,47 +1,57 @@
 """Transport-free 3:4 main-image generation orchestrator.
 
-Bridges ``Main34Item.source_images`` -> injected fetcher -> deterministic
-``generate_main_3_4_image`` -> ordered ``Main34Candidate`` persistence ->
-``AI_REVIEWING`` state, enforcing max 5 slots, 1:1-to-3:4 index parity,
-honest partial-failure reporting, and idempotent/conflict guards.
+Bridges ``Main34Item.source_images`` + per-slot Qianniu occupancy -> injected
+fetcher -> deterministic zero-edit 3:4 generation -> ordered ``Main34Candidate``
+persistence (per-slot durable commits) -> ``AI_REVIEWING`` state.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from enum import StrEnum
 import inspect
 import json
 from pathlib import Path
-import tempfile
 from typing import Any, NamedTuple, Protocol
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.browser.wrapper import (
-    store_slug as derive_store_slug,
-    validate_store_slug,
-)
 from app.config import VIBE_SELLER_DIR
 from app.main_3_4.generator import (
     MAX_MAIN_3_4_SLOTS,
-    TARGET_HEIGHT,
-    TARGET_WIDTH,
     ExtensionMethod,
-    GeneratedImageResult,
     GenerationError,
     GenerationFailureReason,
     candidate_filename,
-    generate_main_3_4_image,
+    generate_main_3_4_image as generate_main_3_4_image,
 )
 from app.main_3_4.repository import (
     is_supported_store,
     parse_json_list,
     snapshot_from_records,
+)
+from app.main_3_4.slot_state import (
+    build_reusable_candidates_by_slot,
+    parse_slot_occupancy,
+    plan_generation_slots,
+    select_active_candidates_by_slot,
+    select_primary_candidate,
+)
+from app.main_3_4.slot_utils import (
+    clean_optional_task_id,
+    effective_slot_index,
+    ensure_dir_outside_repo,
+    extract_extension_method_from_note,
+    extract_source_url,
+    format_extend_generation_note,
+    generate_slot_from_bytes,
+    probe_existing_candidate,
+    resolve_now_iso,
+    resolve_orchestrator_output_dir,
 )
 from app.main_3_4.state import (
     ItemStateSnapshot,
@@ -54,8 +64,6 @@ from app.main_3_4.state import (
 from app.models.main_3_4 import Main34Candidate, Main34Item
 from app.models.store import Store
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SKIP_TASK_NAMES = frozenset({'.claude', '.mcp.json', 'CLAUDE.md'})
 _PRE_GENERATION_STATUSES = frozenset({
     WorkbenchItemStatus.UNSCANNED,
     WorkbenchItemStatus.MISSING_3_4,
@@ -64,6 +72,10 @@ _RETRYABLE_STATUSES = frozenset({
     WorkbenchItemStatus.AI_REJECTED,
     WorkbenchItemStatus.HUMAN_REJECTED,
     WorkbenchItemStatus.SKIPPED,
+})
+_RESUME_MISSING_STATUSES = frozenset({
+    WorkbenchItemStatus.AI_REVIEWING,
+    WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
 })
 _FATAL_GEN_REASONS = frozenset({
     GenerationFailureReason.OUTPUT_DIR_INSIDE_REPO,
@@ -126,6 +138,8 @@ class ProducedCandidate(BaseModel):
     height: int
     size_bytes: int
     method: ExtensionMethod | None = None
+    switched_from: ExtensionMethod | None = None
+    retry_count: int = 0
     model_used: None = None
     reused_existing: bool = False
 
@@ -216,87 +230,6 @@ def _slot_failure(
     )
 
 
-def _resolve_now_iso(clock: Clock | None) -> str:
-    if clock is None:
-        return datetime.now(UTC).isoformat()
-    value = clock()
-    if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return dt.isoformat()
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    raise OrchestrationError(
-        _R.INVALID_REQUEST,
-        f'clock() must return datetime or ISO str; got {type(value).__name__}',
-    )
-
-
-def _ensure_outside_repo(target_dir: Path) -> Path:
-    resolved, repo_resolved = target_dir.resolve(), _REPO_ROOT.resolve()
-    if resolved == repo_resolved or resolved.is_relative_to(repo_resolved):
-        raise OrchestrationError(
-            _R.OUTPUT_DIR_INSIDE_REPO,
-            f'Output dir must be outside repo ({resolved})',
-        )
-    return target_dir
-
-
-def _validate_task_id(task_id: str | None) -> str | None:
-    if task_id is None or not task_id.strip():
-        return None
-    tid = task_id.strip()
-    if (
-        any(tok in tid for tok in ('/', '\\', '..'))
-        or tid.startswith('.')
-        or tid in _SKIP_TASK_NAMES
-    ):
-        raise OrchestrationError(
-            _R.INVALID_REQUEST, f'Invalid task_id: {task_id!r}'
-        )
-    return tid
-
-
-def _resolve_output_dir(
-    output_dir: str | Path | None,
-    downloads_root: str | Path | None,
-    store_slug: str | None,
-    store: Store | None,
-    store_id: str,
-    task_id: str | None,
-) -> Path:
-    if output_dir is not None:
-        return _ensure_outside_repo(Path(output_dir))
-    if store_slug is not None:
-        try:
-            slug = validate_store_slug(store_slug)
-        except ValueError as exc:
-            raise OrchestrationError(_R.INVALID_REQUEST, str(exc)) from exc
-    else:
-        slug = (
-            derive_store_slug(store.name, store.id)
-            if store is not None
-            else derive_store_slug(store_id, store_id)
-        )
-    if downloads_root is not None:
-        return _ensure_outside_repo(Path(downloads_root) / slug)
-    if task_id is not None:
-        return _ensure_outside_repo(
-            VIBE_SELLER_DIR / 'tasks' / task_id / 'main_3_4'
-        )
-    return _ensure_outside_repo(VIBE_SELLER_DIR / 'main_3_4' / slug)
-
-
-def _extract_source_url(entry: Any) -> str | None:
-    if isinstance(entry, str):
-        return entry.strip() or None
-    if isinstance(entry, dict):
-        for key in ('url', 'src', 'picture_path', 'image_url'):
-            raw = entry.get(key)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-    return None
-
-
 def _format_failures_error(
     prefix: str,
     *,
@@ -331,56 +264,38 @@ async def _invoke_fetcher(fetcher: FetcherLike, url: str) -> bytes:
     return result
 
 
-def _probe_existing_candidate(image_path: Path) -> tuple[int, int, int] | None:
-    """Return ``(width, height, size_bytes)`` when a valid 3:4 JPEG exists."""
-    if not image_path.is_file() or image_path.stat().st_size <= 0:
-        return None
-    size_bytes = image_path.stat().st_size
-    try:
-        from PIL import Image  # noqa: PLC0415 -- lazy: Pillow is optional
-    except ImportError:
-        return (TARGET_WIDTH, TARGET_HEIGHT, size_bytes)
-    try:
-        with Image.open(image_path) as im:
-            im.load()
-            if (im.format or '').upper() != 'JPEG' or im.size != (
-                TARGET_WIDTH,
-                TARGET_HEIGHT,
-            ):
-                return None
-            return (TARGET_WIDTH, TARGET_HEIGHT, size_bytes)
-    except Exception:
-        return None
-
-
-def _generate_slot_from_bytes(
-    raw_bytes: bytes,
-    item_id: str,
-    slot_index: int,
-    output_dir: Path,
-    staging_dir: Path | None,
-) -> GeneratedImageResult:
-    if staging_dir is not None:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix='main34_src_', dir=staging_dir
-    ) as tmp_dir:
-        src_path = Path(tmp_dir) / f'slot_{slot_index}.img'
-        src_path.write_bytes(raw_bytes)
-        return generate_main_3_4_image(
-            src_path, item_id, slot_index, output_dir=output_dir
-        )
-
-
 def _enter_generation_snapshot(
-    snap: ItemStateSnapshot, item_id: str, allow_retry: bool, automatic: bool
+    snap: ItemStateSnapshot,
+    item_id: str,
+    allow_retry: bool,
+    automatic: bool,
+    *,
+    target_slots: Sequence[int] | None = None,
+    resume_missing_slots: bool = False,
 ) -> ItemStateSnapshot:
     if snap.status == WorkbenchItemStatus.GENERATING:
         return snap
-    if snap.status in _PRE_GENERATION_STATUSES or (
-        allow_retry and snap.status in _RETRYABLE_STATUSES
-    ):
+    if snap.status in _PRE_GENERATION_STATUSES:
         return start_generation(snap, automatic=automatic)
+    if allow_retry and snap.status in _RETRYABLE_STATUSES:
+        return start_generation(snap, automatic=automatic)
+    if (
+        allow_retry
+        and not automatic
+        and target_slots is not None
+        and snap.status == WorkbenchItemStatus.PENDING_HUMAN_REVIEW
+    ):
+        return start_generation(snap, automatic=False)
+    if (
+        resume_missing_slots
+        and not automatic
+        and snap.status in _RESUME_MISSING_STATUSES
+    ):
+        return ItemStateSnapshot(
+            status=WorkbenchItemStatus.GENERATING,
+            auto_retry_count=snap.auto_retry_count,
+            max_auto_retries=snap.max_auto_retries,
+        )
     raise OrchestrationConflictError(
         _R.CONFLICT_STATE,
         f'Cannot generate candidates for item {item_id!r} in status '
@@ -405,9 +320,13 @@ async def _persist_zero_usable_failure(
             prefix, produced=0, attempted=attempted_count, failures=failures
         )
         if failures
-        else f'{prefix}: item {item.item_id!r} has 0 source_images'
+        else f'{prefix}: item {item.item_id!r} has 0 eligible slots to generate'
     )
-    if snap.status == WorkbenchItemStatus.MISSING_3_4:
+    if snap.status in (
+        WorkbenchItemStatus.MISSING_3_4,
+        *_RETRYABLE_STATUSES,
+        *_RESUME_MISSING_STATUSES,
+    ):
         target_status = snap.status
     else:
         base = (
@@ -430,48 +349,19 @@ async def _persist_zero_usable_failure(
     )
 
 
-async def _load_active_unreviewed(
-    db: AsyncSession, workbench_item_id: str, selected_filenames: set[str]
-) -> tuple[dict[str, Main34Candidate], int, int]:
-    stmt = (
-        select(Main34Candidate)
-        .where(Main34Candidate.workbench_item_id == workbench_item_id)
-        .order_by(Main34Candidate.created_at.asc())
-    )
-    rows = list((await db.execute(stmt)).scalars())
-    reviewed_times = [
-        r.created_at
-        for r in rows
-        if r.ai_review is not None or r.human_review is not None
-    ]
-    latest_reviewed = max(reviewed_times) if reviewed_times else None
-    unreviewed = [
-        r
-        for r in rows
-        if r.ai_review is None
-        and r.human_review is None
-        and (latest_reviewed is None or r.created_at > latest_reviewed)
-    ]
-    by_filename: dict[str, Main34Candidate] = {}
-    for row in unreviewed:
-        by_filename.setdefault(Path(row.image_path).name, row)
-    unmatched = sum(
-        1
-        for r in unreviewed
-        if Path(r.image_path).name not in selected_filenames
-    )
-    return by_filename, len(unreviewed), unmatched
-
-
 async def _process_source_slot(
     slot_index: int,
     raw_entry: Any,
     item_id: str,
     cfg: _RunConfig,
     fetcher: FetcherLike,
-    existing_by_name: dict[str, Main34Candidate],
+    reusable_by_slot: Mapping[int, Main34Candidate],
+    *,
+    forced_method: ExtensionMethod | None,
+    prev_method: ExtensionMethod | None,
+    slot_retry_count: int,
 ) -> ProducedCandidate | SlotFailure:
-    source_url = _extract_source_url(raw_entry)
+    source_url = extract_source_url(raw_entry)
     if source_url is None:
         return _slot_failure(
             slot_index,
@@ -482,14 +372,14 @@ async def _process_source_slot(
     expected_name = candidate_filename(item_id, slot_index)
     expected_path = cfg.target_dir / expected_name
     expected_ref = json.dumps([source_url], ensure_ascii=False)
-    existing = existing_by_name.get(expected_name)
+    existing = reusable_by_slot.get(slot_index)
     if (
         existing is not None
         and existing.reference_images == expected_ref
         and Path(existing.image_path) == expected_path
     ):
         probed = await asyncio.to_thread(
-            _probe_existing_candidate, expected_path
+            probe_existing_candidate, expected_path
         )
         if probed is not None:
             w, h, size_bytes = probed
@@ -503,6 +393,10 @@ async def _process_source_slot(
                 width=w,
                 height=h,
                 size_bytes=size_bytes,
+                method=extract_extension_method_from_note(
+                    existing.generation_note
+                ),
+                retry_count=int(existing.retry_count or 0),
                 reused_existing=True,
             )
 
@@ -521,12 +415,13 @@ async def _process_source_slot(
 
     try:
         gen_res = await asyncio.to_thread(
-            _generate_slot_from_bytes,
+            generate_slot_from_bytes,
             raw_bytes,
             item_id,
             slot_index,
             cfg.target_dir,
             cfg.staging_dir,
+            forced_method,
         )
     except GenerationError as exc:
         mapped = _map_gen_reason(exc.reason)
@@ -534,6 +429,11 @@ async def _process_source_slot(
             raise OrchestrationError(mapped, exc.detail, item_id=item_id)
         return _slot_failure(slot_index, source_url, mapped, exc.detail)
 
+    switched = (
+        prev_method
+        if prev_method is not None and prev_method is not gen_res.method
+        else None
+    )
     return ProducedCandidate(
         slot_index=slot_index,
         source_index=slot_index - 1,
@@ -544,6 +444,8 @@ async def _process_source_slot(
         height=gen_res.height,
         size_bytes=gen_res.size_bytes,
         method=gen_res.method,
+        switched_from=switched,
+        retry_count=slot_retry_count,
     )
 
 
@@ -553,7 +455,16 @@ async def _load_context(
     item_id: str,
     allow_retry: bool,
     automatic: bool,
-) -> tuple[Store | None, Main34Item, ItemStateSnapshot, ItemStateSnapshot]:
+    *,
+    target_slots: Sequence[int] | None,
+    resume_missing_slots: bool,
+) -> tuple[
+    Store | None,
+    Main34Item,
+    ItemStateSnapshot,
+    ItemStateSnapshot,
+    list[Main34Candidate],
+]:
     store = await db.get(Store, store_id)
     if store is not None and not is_supported_store(store):
         raise OrchestrationError(
@@ -581,100 +492,69 @@ async def _load_context(
         raise OrchestrationError(
             _map_gen_reason(exc.reason), exc.detail, item_id=item.item_id
         )
-    latest = (
-        await db.execute(
-            select(Main34Candidate)
-            .where(Main34Candidate.workbench_item_id == item.id)
-            .order_by(Main34Candidate.created_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    snap = snapshot_from_records(item, latest)
-    gen_snap = _enter_generation_snapshot(
-        snap, item.item_id, allow_retry, automatic
+    all_rows = list(
+        (
+            await db.execute(
+                select(Main34Candidate)
+                .where(Main34Candidate.workbench_item_id == item.id)
+                .order_by(Main34Candidate.created_at.asc())
+            )
+        ).scalars()
     )
-    return store, item, snap, gen_snap
+    primary = select_primary_candidate(
+        select_active_candidates_by_slot(all_rows)
+    )
+    snap = snapshot_from_records(item, primary)
+    gen_snap = _enter_generation_snapshot(
+        snap,
+        item.item_id,
+        allow_retry,
+        automatic,
+        target_slots=target_slots,
+        resume_missing_slots=resume_missing_slots,
+    )
+    return store, item, snap, gen_snap, all_rows
 
 
-async def _persist_batch_and_advance(
+async def _persist_one_slot_candidate(
     db: AsyncSession,
     item: Main34Item,
-    gen_snap: ItemStateSnapshot,
-    productions: Sequence[ProducedCandidate],
-    existing_by_name: dict[str, Main34Candidate],
-    failures: Sequence[SlotFailure],
+    prod: ProducedCandidate,
+    reusable_by_slot: Mapping[int, Main34Candidate],
     cfg: _RunConfig,
-    source_count: int,
-    attempted_count: int,
-) -> OrchestrationResult:
-    persisted: list[Main34Candidate] = []
-    for prod in productions:
-        ref_json = json.dumps([prod.source_url], ensure_ascii=False)
-        existing = existing_by_name.get(prod.filename)
-        if existing is not None:
-            if not prod.reused_existing:
-                existing.image_path = str(prod.image_path)
-                existing.reference_images = ref_json
-                existing.task_id = cfg.task_id
-                existing.prompt_version = cfg.prompt_version
-                existing.model = cfg.model
-            persisted.append(existing)
-            continue
-        cand = Main34Candidate(
-            workbench_item_id=item.id,
-            store_id=item.store_id,
-            item_id=item.item_id,
-            task_id=cfg.task_id,
-            image_path=str(prod.image_path),
-            prompt_version=cfg.prompt_version,
-            model=cfg.model,
-            reference_images=ref_json,
-            created_at=cfg.now_iso,
-        )
-        db.add(cand)
-        persisted.append(cand)
+) -> ProducedCandidate:
+    existing = reusable_by_slot.get(prod.slot_index)
+    if existing is not None and prod.reused_existing:
+        if existing.slot_index is None:
+            existing.slot_index = prod.slot_index
+            await db.commit()
+            await db.refresh(existing)
+        return prod.model_copy(update={'candidate_id': existing.candidate_id})
 
-    review_snap = submit_for_ai_review(gen_snap)
-    last_error = (
-        _format_failures_error(
-            'partial_generation',
-            produced=len(productions),
-            attempted=attempted_count,
-            failures=failures,
-        )
-        if failures
-        else None
+    method = prod.method or ExtensionMethod.FLAT_GRADIENT
+    note = format_extend_generation_note(
+        method, switched_from=prod.switched_from, retry_count=prod.retry_count
     )
-    item.status = review_snap.status.value
-    item.auto_retry_count = review_snap.auto_retry_count
-    item.last_error = last_error
-    item.updated_at = cfg.now_iso
-    await db.commit()
-    await db.refresh(item)
-    for cand in persisted:
-        await db.refresh(cand)
-
-    candidates_out = tuple(
-        prod.model_copy(update={'candidate_id': cand.candidate_id})
-        for prod, cand in zip(productions, persisted, strict=True)
-    )
-    return OrchestrationResult(
+    cand = Main34Candidate(
         workbench_item_id=item.id,
         store_id=item.store_id,
         item_id=item.item_id,
-        status=review_snap.status,
-        output_dir=cfg.target_dir,
-        source_count=source_count,
-        attempted_count=attempted_count,
-        produced_count=len(candidates_out),
-        partial_success=bool(failures),
-        is_complete=not failures,
-        candidates=candidates_out,
-        failures=tuple(failures),
-        failed_indices=tuple(f.source_index for f in failures),
-        failed_slots=tuple(f.slot_index for f in failures),
-        last_error=last_error,
+        slot_index=prod.slot_index,
+        task_id=cfg.task_id,
+        image_path=str(prod.image_path),
+        prompt_version=cfg.prompt_version,
+        model=cfg.model,
+        generation_method='extend',
+        generation_note=note,
+        risk='none',
+        retry_count=prod.retry_count,
+        reference_images=json.dumps([prod.source_url], ensure_ascii=False),
+        created_at=cfg.now_iso,
     )
+    db.add(cand)
+    await db.commit()
+    await db.refresh(cand)
+    return prod.model_copy(update={'candidate_id': cand.candidate_id})
 
 
 async def generate_candidates_for_item(
@@ -694,8 +574,12 @@ async def generate_candidates_for_item(
     task_id: str | None = None,
     prompt_version: str = 'v1',
     model: str = '',
+    target_slots: Sequence[int] | None = None,
+    slot_method_overrides: Mapping[int, ExtensionMethod] | None = None,
+    slot_retry_counts: Mapping[int, int] | None = None,
+    resume_missing_slots: bool = False,
 ) -> OrchestrationResult:
-    """Orchestrate 1:1 fetch -> deterministic 3:4 generation -> DB candidates."""
+    """Orchestrate per-slot 1:1 fetch -> zero-edit 3:4 generation -> DB."""
     if fetcher is None:
         raise OrchestrationError(
             _R.FETCHER_NOT_CONFIGURED,
@@ -714,83 +598,184 @@ async def generate_candidates_for_item(
             item_id=item_id,
         )
 
-    clean_task_id = _validate_task_id(task_id)
-    now_iso = _resolve_now_iso(clock)
-    store, item, snap, gen_snap = await _load_context(
-        db, store_id, item_id, allow_retry, automatic
+    try:
+        clean_task_id = clean_optional_task_id(task_id)
+        now_iso = resolve_now_iso(clock)
+    except ValueError as exc:
+        raise OrchestrationError(_R.INVALID_REQUEST, str(exc), item_id=item_id)
+
+    store, item, snap, gen_snap, all_rows = await _load_context(
+        db,
+        store_id,
+        item_id,
+        allow_retry,
+        automatic,
+        target_slots=target_slots,
+        resume_missing_slots=resume_missing_slots,
     )
-    cfg = _RunConfig(
-        target_dir=_resolve_output_dir(
+    try:
+        target_dir = resolve_orchestrator_output_dir(
             output_dir,
             downloads_root,
             store_slug,
             store,
             store_id,
             clean_task_id,
-        ),
-        staging_dir=_ensure_outside_repo(Path(staging_dir))
-        if staging_dir
-        else None,
-        now_iso=now_iso,
-        task_id=clean_task_id,
-        prompt_version=prompt_version,
-        model=model,
-    )
-
-    raw_sources = parse_json_list(item.source_images)
-    selected = raw_sources[:max_candidates]
-    by_name: dict[str, Main34Candidate] = {}
-    existing_unreviewed = 0
-    if selected:
-        selected_names = {
-            candidate_filename(item.item_id, i)
-            for i in range(1, len(selected) + 1)
-        }
-        by_name, existing_unreviewed, unmatched = await _load_active_unreviewed(
-            db, item.id, selected_names
+            vibe_seller_dir=VIBE_SELLER_DIR,
         )
-        if unmatched >= MAX_MAIN_3_4_SLOTS:
-            raise OrchestrationConflictError(
-                _R.CONFLICT_STATE,
-                f'Item {item.item_id!r} already has {existing_unreviewed} '
-                'unreviewed candidates',
-                item_id=item.item_id,
-                status=snap.status,
-            )
+        safe_staging = (
+            ensure_dir_outside_repo(Path(staging_dir)) if staging_dir else None
+        )
+    except PermissionError as exc:
+        raise OrchestrationError(
+            _R.OUTPUT_DIR_INSIDE_REPO, str(exc), item_id=item_id
+        )
+    except ValueError as exc:
+        raise OrchestrationError(_R.INVALID_REQUEST, str(exc), item_id=item_id)
 
+    cfg = _RunConfig(
+        target_dir, safe_staging, now_iso, clean_task_id, prompt_version, model
+    )
+    raw_sources = parse_json_list(item.source_images)
+    occupancy = parse_slot_occupancy(item.slot_occupancy)
+    try:
+        planned_slots = plan_generation_slots(
+            raw_sources,
+            occupancy,
+            max_candidates=max_candidates,
+            target_slots=target_slots,
+        )
+    except ValueError as exc:
+        raise OrchestrationError(
+            _R.INVALID_REQUEST, str(exc), item_id=item.item_id
+        )
+    reusable_by_slot, existing_unreviewed, unmatched = (
+        build_reusable_candidates_by_slot(
+            all_rows,
+            set(planned_slots),
+            allow_retry=allow_retry,
+            target_slots=target_slots,
+        )
+    )
+    if (
+        planned_slots
+        and not allow_retry
+        and target_slots is None
+        and unmatched >= MAX_MAIN_3_4_SLOTS
+    ):
+        raise OrchestrationConflictError(
+            _R.CONFLICT_STATE,
+            f'Item {item.item_id!r} already has {existing_unreviewed} '
+            'unreviewed candidates',
+            item_id=item.item_id,
+            status=snap.status,
+        )
+
+    prev_active = {
+        effective_slot_index(c): c
+        for c in select_active_candidates_by_slot(all_rows)
+        if effective_slot_index(c) is not None
+    }
     productions: list[ProducedCandidate] = []
     failures: list[SlotFailure] = []
-    new_budget = max(0, MAX_MAIN_3_4_SLOTS - existing_unreviewed)
+    new_budget = (
+        MAX_MAIN_3_4_SLOTS
+        if allow_retry or target_slots is not None
+        else max(0, MAX_MAIN_3_4_SLOTS - existing_unreviewed)
+    )
 
-    for slot_index, raw_entry in enumerate(selected, start=1):
-        expected_name = candidate_filename(item.item_id, slot_index)
-        if expected_name not in by_name and new_budget <= 0:
+    for slot_index in planned_slots:
+        if slot_index not in reusable_by_slot and new_budget <= 0:
             break
+        raw_entry = raw_sources[slot_index - 1]
+        prev_cand = prev_active.get(slot_index)
+        prev_method = (
+            extract_extension_method_from_note(prev_cand.generation_note)
+            if prev_cand is not None
+            else None
+        )
+        forced = (
+            slot_method_overrides.get(slot_index)
+            if slot_method_overrides
+            else None
+        )
+        retry_num = (
+            int(slot_retry_counts.get(slot_index, 0))
+            if slot_retry_counts
+            else (
+                int(prev_cand.retry_count or 0) + (1 if automatic else 0)
+                if allow_retry and prev_cand is not None
+                else 0
+            )
+        )
         outcome = await _process_source_slot(
-            slot_index, raw_entry, item.item_id, cfg, fetcher, by_name
+            slot_index,
+            raw_entry,
+            item.item_id,
+            cfg,
+            fetcher,
+            reusable_by_slot,
+            forced_method=forced,
+            prev_method=prev_method,
+            slot_retry_count=retry_num,
         )
         if isinstance(outcome, SlotFailure):
             failures.append(outcome)
         else:
-            if expected_name not in by_name:
+            if slot_index not in reusable_by_slot:
                 new_budget -= 1
-            productions.append(outcome)
+            productions.append(
+                await _persist_one_slot_candidate(
+                    db, item, outcome, reusable_by_slot, cfg
+                )
+            )
 
     if not productions:
         reason = _R.NO_SOURCE_IMAGES if not raw_sources else _R.NO_USABLE_IMAGES
         prefix = 'no_source_images' if not raw_sources else 'no_usable_images'
         await _persist_zero_usable_failure(
-            db, item, snap, len(selected), failures, reason, prefix, now_iso
+            db,
+            item,
+            snap,
+            len(planned_slots),
+            failures,
+            reason,
+            prefix,
+            now_iso,
         )
 
-    return await _persist_batch_and_advance(
-        db,
-        item,
-        gen_snap,
-        productions,
-        by_name,
-        failures,
-        cfg,
-        len(raw_sources),
-        len(selected),
+    review_snap = submit_for_ai_review(gen_snap)
+    last_error = (
+        _format_failures_error(
+            'partial_generation',
+            produced=len(productions),
+            attempted=len(planned_slots),
+            failures=failures,
+        )
+        if failures
+        else None
+    )
+    item.status = review_snap.status.value
+    item.auto_retry_count = review_snap.auto_retry_count
+    item.last_error = last_error
+    item.updated_at = cfg.now_iso
+    await db.commit()
+    await db.refresh(item)
+
+    return OrchestrationResult(
+        workbench_item_id=item.id,
+        store_id=item.store_id,
+        item_id=item.item_id,
+        status=review_snap.status,
+        output_dir=cfg.target_dir,
+        source_count=len(raw_sources),
+        attempted_count=len(planned_slots),
+        produced_count=len(productions),
+        partial_success=bool(failures),
+        is_complete=not failures,
+        candidates=tuple(productions),
+        failures=tuple(failures),
+        failed_indices=tuple(f.source_index for f in failures),
+        failed_slots=tuple(f.slot_index for f in failures),
+        last_error=last_error,
     )

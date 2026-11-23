@@ -85,6 +85,9 @@ class VisionReviewInput(BaseModel):
     title: str
     candidate_image_path: str
     reference_images: tuple[str, ...] = ()
+    slot_index: int | None = None
+    generation_method: str | None = None
+    strict_text_check: bool = False
 
 
 class VisionReviewOutcome(BaseModel):
@@ -95,6 +98,8 @@ class VisionReviewOutcome(BaseModel):
     verdict: AIReviewVerdict
     reasons: tuple[str, ...] = ()
     checks: tuple[VisionCheckItem, ...] = ()
+    added_elements: tuple[str, ...] = ()
+    corrupted_original_text: tuple[str, ...] = ()
     model: str | None = None
     raw_output: str | None = None
 
@@ -273,6 +278,15 @@ def _parse_checks(raw_checks: Any) -> tuple[VisionCheckItem, ...]:
     return tuple(items)
 
 
+def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return (stripped,) if stripped else ()
+    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes):
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    return ()
+
+
 def parse_vision_response(
     raw: Any,
     *,
@@ -287,6 +301,8 @@ def parse_vision_response(
                 verdict=AIReviewVerdict.NEEDS_HUMAN,
                 reasons=('vision_verdict_contradicts_failed_checks',),
                 checks=raw.checks,
+                added_elements=raw.added_elements,
+                corrupted_original_text=raw.corrupted_original_text,
                 model=raw.model or model,
                 raw_output=raw.raw_output,
             )
@@ -344,6 +360,16 @@ def parse_vision_response(
 
     verdict = AIReviewVerdict(normalized)
     checks = _parse_checks(parsed.get('checks'))
+    added_elements = _parse_str_tuple(
+        parsed.get('added_elements')
+        if parsed.get('added_elements') is not None
+        else parsed.get('new_text_or_elements')
+    )
+    corrupted_original_text = _parse_str_tuple(
+        parsed.get('corrupted_original_text')
+        if parsed.get('corrupted_original_text') is not None
+        else parsed.get('original_text_damaged')
+    )
     raw_reasons = parsed.get('reasons')
     reasons: list[str] = []
     if isinstance(raw_reasons, Sequence) and not isinstance(
@@ -361,20 +387,33 @@ def parse_vision_response(
             verdict=AIReviewVerdict.NEEDS_HUMAN,
             reasons=('vision_verdict_contradicts_failed_checks',),
             checks=checks,
+            added_elements=added_elements,
+            corrupted_original_text=corrupted_original_text,
             model=str(parsed.get('model') or model or '') or None,
             raw_output=raw_text,
         )
 
     if verdict == AIReviewVerdict.REJECT and not reasons:
-        failed_reasons = [
-            c.reason or f'failed:{c.key}' for c in checks if c.passed is False
-        ]
-        reasons.extend(failed_reasons or ['vision_rejected'])
+        if added_elements:
+            reasons.append(f'added_elements: {", ".join(added_elements)}')
+        if corrupted_original_text:
+            reasons.append(
+                'corrupted_original_text: ' + ', '.join(corrupted_original_text)
+            )
+        if not reasons:
+            failed_reasons = [
+                c.reason or f'failed:{c.key}'
+                for c in checks
+                if c.passed is False
+            ]
+            reasons.extend(failed_reasons or ['vision_rejected'])
 
     return VisionReviewOutcome(
         verdict=verdict,
         reasons=tuple(reasons),
         checks=checks,
+        added_elements=added_elements,
+        corrupted_original_text=corrupted_original_text,
         model=str(parsed.get('model') or model or '') or None,
         raw_output=raw_text,
     )
@@ -415,6 +454,9 @@ async def run_ai_review(
     title: str,
     reference_images: Sequence[str] = (),
     reviewer: VisionReviewer | None = None,
+    slot_index: int | None = None,
+    generation_method: str | None = None,
+    strict_text_check: bool = False,
     max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
@@ -440,6 +482,9 @@ async def run_ai_review(
             title=title,
             candidate_image_path=str(image_path),
             reference_images=tuple(reference_images),
+            slot_index=slot_index,
+            generation_method=generation_method,
+            strict_text_check=strict_text_check,
         ),
         reviewer=reviewer,
     )

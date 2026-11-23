@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import inspect
+import json
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.main_3_4 import repository as repo
 from app.main_3_4.scanner import (
     DEFAULT_ALL_SUCAI_URL,
     PageShapeUnexpectedError,
@@ -16,8 +22,16 @@ from app.main_3_4.scanner import (
     ScannedWorkbenchItem,
     scan_all_sucai_page,
 )
+from app.main_3_4.slot_state import normalize_scan_entry
+from app.main_3_4.state import WorkbenchItemStatus
+from app.models.main_3_4 import Main34Item
 
 DEFAULT_MAX_SCAN_PAGES = 50
+_RESCANNABLE_STATUSES = (
+    WorkbenchItemStatus.UNSCANNED.value,
+    WorkbenchItemStatus.MISSING_3_4.value,
+    WorkbenchItemStatus.DONE.value,
+)
 
 
 @runtime_checkable
@@ -143,3 +157,65 @@ async def scan_store_inventory(
         anomalies=all_anomalies,
         error=None,
     )
+
+
+async def upsert_scan_entries(
+    db: AsyncSession,
+    store_id: str,
+    entries: Sequence[Any],
+    now: str,
+) -> list[Main34Item]:
+    """Persist scanned items & slot_occupancy without resetting in-progress work."""
+    records = [
+        normalize_scan_entry(e, has_valid_3_4_fn=repo.has_valid_3_4_image)
+        for e in entries
+    ]
+    touched: list[Main34Item] = []
+    by_item_id: dict[str, Main34Item] = {}
+    for item_id, title, srcs, cur_imgs, occ_json, scanned_status in records:
+        existing = (
+            by_item_id.get(item_id)
+            or (
+                await db.execute(
+                    select(Main34Item).where(
+                        Main34Item.store_id == store_id,
+                        Main34Item.item_id == item_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        )
+        src_json = json.dumps(srcs, ensure_ascii=False)
+        cur_json = json.dumps(cur_imgs, ensure_ascii=False)
+        if existing is None:
+            row = Main34Item(
+                store_id=store_id,
+                item_id=item_id,
+                title=title,
+                source_images=src_json,
+                current_3_4_images=cur_json,
+                slot_occupancy=occ_json,
+                status=scanned_status,
+                last_scanned_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(row)
+            existing = row
+        else:
+            existing.title = title or existing.title
+            existing.source_images = src_json
+            existing.current_3_4_images = cur_json
+            if occ_json is not None:
+                existing.slot_occupancy = occ_json
+            existing.last_scanned_at = now
+            existing.updated_at = now
+            if existing.status in _RESCANNABLE_STATUSES:
+                existing.status = scanned_status
+        by_item_id[item_id] = existing
+        if existing not in touched:
+            touched.append(existing)
+
+    await db.commit()
+    for row in touched:
+        await db.refresh(row)
+    return touched

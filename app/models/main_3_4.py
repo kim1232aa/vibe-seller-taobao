@@ -51,6 +51,8 @@ class Main34Item(Base):
     current_3_4_images: Mapped[str] = mapped_column(
         SafeText, nullable=False, default='[]'
     )
+    # JSON list of 5 per-slot occupancy records from all_sucai DOM scan.
+    slot_occupancy: Mapped[str | None] = mapped_column(SafeText, nullable=True)
     status: Mapped[str] = mapped_column(
         String, nullable=False, default='unscanned', index=True
     )
@@ -88,12 +90,19 @@ class Main34Candidate(Base):
         index=True,
     )
     item_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    slot_index: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True
+    )
     task_id: Mapped[str | None] = mapped_column(String, nullable=True)
     image_path: Mapped[str] = mapped_column(SafeText, nullable=False)
     prompt_version: Mapped[str] = mapped_column(
         String, nullable=False, default='v1'
     )
     model: Mapped[str] = mapped_column(String, nullable=False, default='')
+    generation_method: Mapped[str | None] = mapped_column(String, nullable=True)
+    generation_note: Mapped[str | None] = mapped_column(SafeText, nullable=True)
+    risk: Mapped[str | None] = mapped_column(String, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # JSON list of reference image URLs or workspace paths.
     reference_images: Mapped[str] = mapped_column(
         SafeText, nullable=False, default='[]'
