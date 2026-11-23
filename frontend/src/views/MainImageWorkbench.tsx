@@ -67,6 +67,7 @@ export function MainImageWorkbench({
   const [scanning, setScanning] = useState(false)
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const [debouncedQuery, setDebouncedQuery] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
 
   // User visible alert / message banner
@@ -91,6 +92,14 @@ export function MainImageWorkbench({
   const abortCtrlRef = useRef<AbortController | null>(null)
   const requestIdRef = useRef(0)
 
+  // P2-3: 300ms debounce on search query to avoid firing on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [searchQuery])
+
   // Reset filter/selection when switching stores
   useEffect(() => {
     if (abortCtrlRef.current) {
@@ -101,6 +110,7 @@ export function MainImageWorkbench({
     setSelectedIds(new Set())
     setStatusFilter('all')
     setSearchQuery('')
+    setDebouncedQuery('')
     setBannerNotice(null)
     setReviewItem(null)
     setEvidenceItem(null)
@@ -118,7 +128,7 @@ export function MainImageWorkbench({
     try {
       setLoading(true)
       const targetFilter = filter !== undefined ? filter : statusFilter
-      const targetQuery = query !== undefined ? query : searchQuery
+      const targetQuery = query !== undefined ? query : debouncedQuery
       const res = await main34Api.getItems(store.id, {
         status: targetFilter !== 'all' ? targetFilter : undefined,
         q: targetQuery || undefined,
@@ -146,16 +156,16 @@ export function MainImageWorkbench({
         setLoading(false)
       }
     }
-  }, [store.id, statusFilter, searchQuery])
+  }, [store.id, statusFilter, debouncedQuery])
 
   useEffect(() => {
-    loadData(statusFilter, searchQuery)
+    loadData(statusFilter, debouncedQuery)
     return () => {
       if (abortCtrlRef.current) {
         abortCtrlRef.current.abort()
       }
     }
-  }, [loadData, statusFilter, searchQuery])
+  }, [loadData, statusFilter, debouncedQuery])
 
   const handleScan = async () => {
     try {
@@ -206,22 +216,67 @@ export function MainImageWorkbench({
       setBannerNotice(null)
       const selectedItems = items.filter(i => selectedIds.has(i.id))
       const errors: string[] = []
+      let submittedCount = 0
+      let skippedCount = 0
+
       await Promise.all(
         selectedItems.map(async item => {
           try {
             if (item.status === 'missing_3_4' || item.status === 'unscanned') {
               await main34Api.generate(store.id, item.item_id)
+              submittedCount++
             } else if (item.status === 'ai_rejected' || item.status === 'human_rejected' || item.status === 'skipped') {
               await main34Api.retry(store.id, item.item_id)
+              submittedCount++
+            } else {
+              skippedCount++
             }
           } catch (e: unknown) {
             errors.push(`${item.item_id}: ${e instanceof Error ? e.message : String(e)}`)
           }
         }),
       )
+
       if (errors.length > 0) {
-        setBannerNotice({ type: 'error', text: errors.slice(0, 3).join('; ') })
+        setBannerNotice({
+          type: 'error',
+          text:
+            errors.slice(0, 3).join('; ') +
+            (skippedCount > 0
+              ? ` · ${t('mainImageWorkbench.batchNotice.partial', {
+                  submitted: submittedCount,
+                  skipped: skippedCount,
+                  defaultValue: `已提交 ${submittedCount} 件，跳过 ${skippedCount} 件（状态不允许）`,
+                })}`
+              : ''),
+        })
+      } else if (submittedCount > 0 && skippedCount > 0) {
+        setBannerNotice({
+          type: 'info',
+          text: t('mainImageWorkbench.batchNotice.partial', {
+            submitted: submittedCount,
+            skipped: skippedCount,
+            defaultValue: `已提交 ${submittedCount} 件，跳过 ${skippedCount} 件（状态不允许）`,
+          }),
+        })
+      } else if (submittedCount === 0 && skippedCount > 0) {
+        setBannerNotice({
+          type: 'info',
+          text: t('mainImageWorkbench.batchNotice.allSkipped', {
+            count: skippedCount,
+            defaultValue: `所选 ${skippedCount} 件商品当前状态均不支持生成操作`,
+          }),
+        })
+      } else if (submittedCount > 0) {
+        setBannerNotice({
+          type: 'success',
+          text: t('mainImageWorkbench.batchNotice.success', {
+            submitted: submittedCount,
+            defaultValue: `已成功提交 ${submittedCount} 件商品处理`,
+          }),
+        })
       }
+
       setSelectedIds(new Set())
       await loadData()
     } catch (err: unknown) {
@@ -552,7 +607,7 @@ export function MainImageWorkbench({
                 disabled={isBusy}
                 className="px-2.5 py-1 text-xs font-medium bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50"
               >
-                {isBusy ? t('mainImageWorkbench.actions.publishing', '正在回读…') : t('mainImageWorkbench.actions.confirmPublishedAndReadback', '已发布，验证回读')}
+                {isBusy ? t('mainImageWorkbench.actions.verifying', '正在回读…') : t('mainImageWorkbench.actions.confirmPublishedAndReadback', '已发布，验证回读')}
               </button>
             </div>
             {/* 4. pendingPublishNotice rendered inline in table row instead of dead modal */}
@@ -723,6 +778,11 @@ export function MainImageWorkbench({
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') {
+                setDebouncedQuery(searchQuery)
+              }
+            }}
             placeholder={t('mainImageWorkbench.searchPlaceholder', '搜索：商品名 / 商品ID')}
             className="w-full sm:w-72 px-3 py-1.5 text-xs bg-gray-50 border border-gray-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:bg-white"
           />

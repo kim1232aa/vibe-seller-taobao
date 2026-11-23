@@ -11,7 +11,7 @@ import { MainImageWorkbench } from '../views/MainImageWorkbench'
 import { makeStore } from '../test/factories'
 import { createDraftStore } from '../lib/draftStore'
 import { main34Api } from '../api'
-import type { Main34Item, WorkbenchListResponse } from '../types'
+import type { Main34Item, WorkbenchListResponse, WritebackActionResponse } from '../types'
 
 // Setup i18n instance for testing
 const testI18n = i18n.createInstance()
@@ -799,6 +799,193 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     await waitFor(() => {
       // Must call /retry on ai_rejected
       expect(retrySpy).toHaveBeenCalledWith('tb-5', 'item-rej-1')
+    })
+  })
+
+  it('P2-2 negative control: handleBatchGenerate includes skipped count in banner when selecting ineligible rows', async () => {
+    const store = makeStore({ id: 'tb-batch', name: 'TB Batch Store', platforms: ['taobao'] })
+
+    const itemMissing: Main34Item = {
+      id: 'item-m',
+      store_id: 'tb-batch',
+      item_id: 'id-m',
+      title: '商品1-缺图',
+      source_images: [],
+      current_3_4_images: [],
+      status: 'missing_3_4',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    const itemHumanReview: Main34Item = {
+      id: 'item-h',
+      store_id: 'tb-batch',
+      item_id: 'id-h',
+      title: '商品2-待人工',
+      source_images: [],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    const itemDone: Main34Item = {
+      id: 'item-d',
+      store_id: 'tb-batch',
+      item_id: 'id-d',
+      title: '商品3-已完成',
+      source_images: [],
+      current_3_4_images: [],
+      status: 'done',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-batch',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: {
+        missing_3_4: 1,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 1,
+        pending_writeback: 0,
+        readback_failed: 0,
+        done: 1,
+      },
+      items: [itemMissing, itemHumanReview, itemDone],
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
+    const generateSpy = vi.spyOn(main34Api, 'generate').mockResolvedValue({
+      ...itemMissing,
+      status: 'generating',
+    })
+    const retrySpy = vi.spyOn(main34Api, 'retry')
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    await waitFor(() => {
+      expect(screen.getByText('商品1-缺图')).toBeInTheDocument()
+      expect(screen.getByText('商品2-待人工')).toBeInTheDocument()
+      expect(screen.getByText('商品3-已完成')).toBeInTheDocument()
+    })
+
+    // Click "select all" checkbox
+    const selectAllCheckbox = screen.getAllByRole('checkbox')[0]
+    fireEvent.click(selectAllCheckbox)
+
+    // Click "批量生成"
+    const batchBtn = screen.getByRole('button', { name: '批量生成' })
+    fireEvent.click(batchBtn)
+
+    await waitFor(() => {
+      // Must submit the missing_3_4 item
+      expect(generateSpy).toHaveBeenCalledWith('tb-batch', 'id-m')
+      // Must NOT submit or retry items 2 and 3
+      expect(retrySpy).not.toHaveBeenCalled()
+      // Crucial: Banner shows submitted count and skipped count (negative control)
+      expect(screen.getByText(/已提交 1 件，跳过 2 件（状态不允许）/)).toBeInTheDocument()
+    })
+  })
+
+  it('P2-1 verification: action-publish-btn busy state uses verifying text and does not contain 发布', async () => {
+    const store = makeStore({ id: 'tb-p2', name: 'TB P2 Store', platforms: ['taobao'] })
+
+    const mockItemPendingPublish: Main34Item = {
+      id: 'm-p2',
+      store_id: 'tb-p2',
+      item_id: 'id-p2',
+      title: '高弹透气运动裤',
+      source_images: [],
+      current_3_4_images: [],
+      status: 'pending_publish',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-p2',
+        item_id: 'id-p2',
+        task_id: null,
+        image_path: '/tasks/p2/out.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: null,
+        human_review: null,
+        download_url: '/download',
+        created_at: new Date().toISOString(),
+      },
+      latest_writeback: null,
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-p2',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: {},
+      items: [mockItemPendingPublish],
+    })
+
+    // Create a delayed promise to inspect the button during busy state
+    let resolveReadback!: (val: WritebackActionResponse) => void
+    const readbackPromise = new Promise<WritebackActionResponse>(resolve => {
+      resolveReadback = resolve
+    })
+    vi.spyOn(main34Api, 'readback').mockImplementation(() => readbackPromise)
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    await waitFor(() => {
+      expect(screen.getByText('高弹透气运动裤')).toBeInTheDocument()
+    })
+
+    const readbackBtn = screen.getByTestId('action-publish-btn')
+    expect(readbackBtn).toHaveTextContent('已发布，验证回读')
+
+    // Click to enter busy state
+    fireEvent.click(readbackBtn)
+
+    // While busy:
+    expect(readbackBtn).toHaveTextContent('正在回读…')
+    // P2-1 check: Must NOT contain "发布" in busy state!
+    expect(readbackBtn.textContent).not.toContain('发布')
+
+    // Resolve readback to clean up
+    resolveReadback({
+      gate_resolution: 'resolved',
+      readback_status: 'matched',
+      auto_reupload_allowed: true,
+      manual_upload_url: 'https://myseller.taobao.com',
+      item: { ...mockItemPendingPublish, status: 'done' },
+    })
+
+    await waitFor(() => {
+      expect(readbackBtn).not.toBeDisabled()
     })
   })
 })

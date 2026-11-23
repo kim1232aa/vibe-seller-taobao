@@ -1398,7 +1398,8 @@
       "writingBack": "正在落位…",
       "publish": "发布生效",
       "publishAndReadback": "发布生效并回读",
-      "publishing": "正在发布…",
+      "publishing": "正在回读…",
+      "verifying": "正在回读…",
       "goToQianniuPublish": "前往千牛发布",
       "confirmPublishedAndReadback": "已发布，验证回读",
       "viewEvidence": "查看证据",
@@ -1407,6 +1408,11 @@
       "viewResult": "查看结果",
       "downloadImage": "下载图片",
       "openStorePage": "打开千牛页面"
+    },
+    "batchNotice": {
+      "partial": "已提交 {{submitted}} 件，跳过 {{skipped}} 件（状态不允许）",
+      "allSkipped": "所选 {{count}} 件商品当前状态均不支持生成操作",
+      "success": "已成功提交 {{submitted}} 件商品处理"
     },
     "humanReview": {
       "title": "人工看图审核",

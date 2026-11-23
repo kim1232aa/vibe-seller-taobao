@@ -1397,6 +1397,7 @@
       "publish": "Publish",
       "publishAndReadback": "Publish & Readback",
       "publishing": "Verifying…",
+      "verifying": "Verifying…",
       "goToQianniuPublish": "Open Qianniu & Publish",
       "confirmPublishedAndReadback": "Published, Verify Readback",
       "viewEvidence": "View Evidence",
@@ -1405,6 +1406,11 @@
       "viewResult": "View Result",
       "downloadImage": "Download Image",
       "openStorePage": "Open Qianniu Page"
+    },
+    "batchNotice": {
+      "partial": "Submitted {{submitted}} item(s), skipped {{skipped}} item(s) (status not eligible)",
+      "allSkipped": "None of the selected {{count}} item(s) are eligible for generation in their current status",
+      "success": "Successfully submitted {{submitted}} item(s) for processing"
     },
     "humanReview": {
       "title": "Human Image Review",
