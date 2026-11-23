@@ -20,14 +20,23 @@ Design (ported from the reference project's scheduler semantics):
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, time as dt_time, timedelta
+from datetime import (
+    UTC,
+    date,
+    datetime,
+    time as dt_time,
+    timedelta,
+    tzinfo,
+)
 import json
 import logging
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.browser import cookie_vault, taobao_auth
 from app.browser.chrome import PROFILES_DIR
 from app.browser.wrapper import store_slug
+from app.utils.timezone import get_server_timezone
 from app.workspace.manager import VIBE_SELLER_DIR
 
 logger = logging.getLogger(__name__)
@@ -66,10 +75,31 @@ class CheckState:
     last_check_error: str | None = None
     last_slot_day: str | None = None
     last_slot_hhmm: str | None = None
+    last_slot_at: str | None = None
 
 
 def state_path(store_id: str, platform: str) -> Path:
     return _KEEPALIVE_DIR / f'{store_id}-{platform}.json'
+
+
+def _legacy_utc_slot_at(raw: dict) -> str | None:
+    """Reconstruct an aware UTC timestamp for pre-timezone state files."""
+    day = raw.get('last_slot_day')
+    if not isinstance(day, str) or not day:
+        return None
+    hhmm = raw.get('last_slot_hhmm')
+    try:
+        parsed_day = date.fromisoformat(day)
+        parsed_time = (
+            dt_time.fromisoformat(hhmm)
+            if isinstance(hhmm, str) and hhmm
+            else dt_time(0, 0)
+        )
+    except ValueError:
+        return None
+    return datetime.combine(parsed_day, parsed_time, tzinfo=UTC).isoformat(
+        timespec='seconds'
+    )
 
 
 def load_state(store_id: str, platform: str) -> CheckState:
@@ -80,6 +110,11 @@ def load_state(store_id: str, platform: str) -> CheckState:
         return CheckState(store_id, platform)
     if not isinstance(raw, dict):
         return CheckState(store_id, platform)
+    last_slot_at = (
+        raw.get('last_slot_at')
+        if 'last_slot_at' in raw
+        else _legacy_utc_slot_at(raw)
+    )
     return CheckState(
         store_id=store_id,
         platform=platform,
@@ -88,6 +123,7 @@ def load_state(store_id: str, platform: str) -> CheckState:
         last_check_error=raw.get('last_check_error'),
         last_slot_day=raw.get('last_slot_day'),
         last_slot_hhmm=raw.get('last_slot_hhmm'),
+        last_slot_at=last_slot_at,
     )
 
 
@@ -102,11 +138,26 @@ def save_state(state: CheckState) -> None:
                 'last_check_error': state.last_check_error,
                 'last_slot_day': state.last_slot_day,
                 'last_slot_hhmm': state.last_slot_hhmm,
+                'last_slot_at': state.last_slot_at,
             },
             ensure_ascii=False,
         ),
         encoding='utf-8',
     )
+
+
+def _resolve_timezone(timezone: str | tzinfo | None = None) -> tzinfo:
+    if isinstance(timezone, tzinfo):
+        return timezone
+    return ZoneInfo(timezone or get_server_timezone())
+
+
+def _in_zone(now: datetime | None, tz: tzinfo) -> datetime:
+    if now is None:
+        return datetime.now(tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
 
 
 def slot_time(index: int) -> dt_time:
@@ -115,12 +166,26 @@ def slot_time(index: int) -> dt_time:
     return (base + timedelta(minutes=_SLOT_STAGGER_MINUTES * index)).time()
 
 
+def _last_slot_local_day(state: CheckState, tz: tzinfo) -> str | None:
+    if state.last_slot_at:
+        try:
+            recorded = datetime.fromisoformat(state.last_slot_at)
+        except ValueError:
+            recorded = None
+        if recorded is not None:
+            if recorded.tzinfo is None:
+                recorded = recorded.replace(tzinfo=UTC)
+            return recorded.astimezone(tz).date().isoformat()
+    return state.last_slot_day
+
+
 def slot_due(
     index: int,
     now: datetime,
     state: CheckState,
     *,
     grace_seconds: int = _GRACE_SECONDS,
+    timezone: str | tzinfo | None = None,
 ) -> bool:
     """True when the store's slot is firing NOW (within the grace window).
 
@@ -129,22 +194,31 @@ def slot_due(
     dropped: ``now`` past the window simply returns False — never a
     catch-up storm on wake.
     """
+    tz = _resolve_timezone(timezone)
+    local_now = _in_zone(now, tz)
     slot = slot_time(index)
-    slot_dt = now.replace(
-        hour=slot.hour, minute=slot.minute, second=0, microsecond=0
-    )
-    delta = (now - slot_dt).total_seconds()
+    slot_dt = datetime.combine(local_now.date(), slot, tzinfo=tz)
+    delta = (
+        local_now.astimezone(UTC) - slot_dt.astimezone(UTC)
+    ).total_seconds()
     if delta < 0 or delta > grace_seconds:
         return False
-    return state.last_slot_day != now.date().isoformat()
+    return _last_slot_local_day(state, tz) != local_now.date().isoformat()
 
 
-def mark_ran(state: CheckState, now: datetime) -> CheckState:
+def mark_ran(
+    state: CheckState,
+    now: datetime,
+    *,
+    timezone: str | tzinfo | None = None,
+) -> CheckState:
     """Record the slot BEFORE executing it (crash-safe, once per day)."""
+    local_now = _in_zone(now, _resolve_timezone(timezone))
     return replace(
         state,
-        last_slot_day=now.date().isoformat(),
-        last_slot_hhmm=now.strftime('%H:%M'),
+        last_slot_day=local_now.date().isoformat(),
+        last_slot_hhmm=local_now.strftime('%H:%M'),
+        last_slot_at=local_now.isoformat(timespec='seconds'),
     )
 
 
@@ -227,6 +301,7 @@ async def run_keepalive_once(
     vault: cookie_vault.CookieVault | None = None,
     profile_dir: Path | None = None,
     now: datetime | None = None,
+    timezone: str | tzinfo | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> CheckState:
     """One keepalive run for one store+platform.
@@ -238,7 +313,7 @@ async def run_keepalive_once(
     vault failures are logged and swallowed (the browser keeps
     working; backup is best-effort).
     """
-    now = now or datetime.now(UTC)
+    now = _in_zone(now, _resolve_timezone(timezone))
     state = await asyncio.to_thread(load_state, store.id, spec.id)
     lock = busy if busy is not None else store_lock(store.id)
     if lock.locked():
@@ -281,6 +356,7 @@ async def sweep_due_stores(
     open_tab_for,
     *,
     now: datetime | None = None,
+    timezone: str | tzinfo | None = None,
     vault: cookie_vault.CookieVault | None = None,
     is_busy=None,
 ) -> list[CheckState]:
@@ -292,7 +368,8 @@ async def sweep_due_stores(
     window the next 20s tick still catches it); once execution begins,
     the slot is mark-ran BEFORE probing so a crash cannot loop.
     """
-    now = now or datetime.now(UTC)
+    tz = _resolve_timezone(timezone)
+    now = _in_zone(now, tz)
     results: list[CheckState] = []
     managed = [
         (store, platform)
@@ -305,7 +382,7 @@ async def sweep_due_stores(
             continue
         state = await asyncio.to_thread(load_state, store.id, platform)
         index = store_slot_index(store, stores)
-        if not slot_due(index, now, state):
+        if not slot_due(index, now, state, timezone=tz):
             continue
         if store_lock(store.id).locked() or (
             is_busy is not None and is_busy(store)
@@ -318,7 +395,7 @@ async def sweep_due_stores(
             continue
         open_tab = await open_tab_for(store, platform)
         if open_tab is None:
-            state = mark_ran(state, now)
+            state = mark_ran(state, now, timezone=tz)
             await asyncio.to_thread(save_state, state)
             logger.info(
                 'Keepalive slot spent for %s (%s): browser not running',
@@ -327,7 +404,7 @@ async def sweep_due_stores(
             )
             results.append(state)
             continue
-        state = mark_ran(state, now)
+        state = mark_ran(state, now, timezone=tz)
         await asyncio.to_thread(save_state, state)
         profile_dir = None
         if vault is not None:
@@ -343,12 +420,13 @@ async def sweep_due_stores(
                 vault=vault,
                 profile_dir=profile_dir,
                 now=now,
+                timezone=tz,
             )
         )
     return results
 
 
-async def keepalive_tick() -> int:
+async def keepalive_tick(*, timezone: str | tzinfo | None = None) -> int:
     """Scheduler entry: check due slots for running Taobao stores.
 
     Bounded and best-effort — any failure is logged and the tick ends;
@@ -390,6 +468,7 @@ async def keepalive_tick() -> int:
         results = await sweep_due_stores(
             stores,
             open_tab_for,
+            timezone=timezone,
             vault=cookie_vault.CookieVault(PROFILES_DIR),
             is_busy=lambda s: browser_manager.is_store_busy(s.id),
         )
