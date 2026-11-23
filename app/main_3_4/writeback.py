@@ -8,20 +8,9 @@ Verified live route (路线已于 2026-11 实测):
   - ``td[2]``: 1:1 main images (``img.image-item``)
   - ``td[3]``: 3:4 main images (empty slot ``.image-empty``, filled ``img.image-item``)
   - ``td[4]``: row actions (``发布`` / ``商品装修``)
-- Picker modal: clicking ``td[3] .image-empty`` opens a cross-origin iframe at
-  ``https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index?type=pic&...``
-  (correcting upstream docs that named ``sucai.wangpu.taobao.com``).
-- Upload & publish flow inside the verified route:
-  1. Click ``本地上传`` in iframe to open file chooser (``multiple=true``)
-     -> wait for ``N 个文件上传成功`` -> click ``完成``;
-  2. Click the image card body itself (clicking filename has no effect)
-     -> selection check appears and button changes to ``确定（1）`` -> click ``确定``;
-  3. Modal hard rule displayed: ``比例为3:4，图片大小不超过20MB``;
-  4. Image lands in ``td[3]`` as ``img.image-item`` (thumbnail observed at
-     240x320, exact 3:4) and ``.image-empty`` count decrements (e.g. 5 -> 4);
-  5. Click inline ``发布`` -> confirm ``提交主图修改 / 提交后，前台商详页及商品发布页
-     主图信息将同步修改`` -> click ``确定`` -> **full page reload** and
-     re-read ``td[3] img.image-item`` ``src`` and count before marking done.
+- Hard rule ``落位 ≠ 生效``: confirming inside the picker only mutates form
+  state; inline ``发布`` -> ``提交主图修改 -> 确定`` -> **full page reload**
+  and per-slot readback must pass before marking an item ``done``.
 
 This module stays transport-agnostic: no browser code runs here, and when no
 verified route + logged-in session + transport are injected, ``execute_writeback``
@@ -30,12 +19,9 @@ still fails closed with ``GateResolution.HUMAN_REQUIRED``.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import Protocol
-
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from typing import Any, Protocol
 
 from app.main_3_4.qianniu_spec import (
     ALL_SUCAI_ROUTE_SPEC as ALL_SUCAI_ROUTE_SPEC,
@@ -45,6 +31,11 @@ from app.main_3_4.qianniu_spec import (
     VERIFIED_SELECTOR_IFRAME_ORIGIN as VERIFIED_SELECTOR_IFRAME_ORIGIN,
     VERIFIED_SELECTOR_IFRAME_PATH as VERIFIED_SELECTOR_IFRAME_PATH,
     AllSucaiRouteSpec as AllSucaiRouteSpec,
+)
+from app.main_3_4.readback_slots import (
+    MultiSlotReadbackEvaluation as MultiSlotReadbackEvaluation,
+    check_prewrite_slots,
+    verify_readback_slots as verify_readback_slots,
 )
 from app.main_3_4.state import (
     HumanDecision,
@@ -58,92 +49,28 @@ from app.main_3_4.state import (
     enter_readback,
     mark_pending_publish,
 )
-from app.taobao_publish.models import (
-    DEFAULT_ASPECT_TOLERANCE,
-    ImageAspect,
-    image_aspect,
+from app.main_3_4.writeback_slots import (
+    AutomaticReuploadForbiddenError as AutomaticReuploadForbiddenError,
+    ExpectedSlotImage as ExpectedSlotImage,
+    MeasuredSlotImage as MeasuredSlotImage,
+    QianniuItemSnapshot as QianniuItemSnapshot,
+    ReadbackStatus as ReadbackStatus,
+    SlotOccupancyEntry as SlotOccupancyEntry,
+    SlotReadbackResult as SlotReadbackResult,
+    VerifiedSession as VerifiedSession,
+    WritebackGate as WritebackGate,
+    WritebackGateCode as WritebackGateCode,
+    WritebackSlotTarget as WritebackSlotTarget,
+    WriteExecutionResult as WriteExecutionResult,
+    WriteMode as WriteMode,
+    append_manual_fallback,
+    build_error_per_slot,
+    dispatch_many_transport,
+    dispatch_sequential_fallback,
+    resolve_ordered_targets,
 )
+from app.taobao_publish.models import DEFAULT_ASPECT_TOLERANCE
 from app.taobao_publish.submit_contract import GateResolution
-
-
-class WritebackGateCode(StrEnum):
-    """Recoverable gate reasons surfaced instead of faking a writeback."""
-
-    UNVERIFIED_WRITEBACK_ROUTE = 'unverified_writeback_route'
-    SESSION_UNAVAILABLE = 'session_unavailable'
-    STORE_MISMATCH = 'store_mismatch'
-    ITEM_MISMATCH = 'item_mismatch'
-    ALREADY_HAS_3_4 = 'already_has_3_4'
-    HUMAN_APPROVAL_REQUIRED = 'human_approval_required'
-    PUBLISH_CONFIRMATION_REQUIRED = 'publish_confirmation_required'
-    SECURITY_CHECK_REQUIRED = 'security_check_required'
-    READBACK_MISMATCH_LOCKED = 'readback_mismatch_locked'
-
-
-class ReadbackStatus(StrEnum):
-    """Explicit readback comparison outcome reported by the gate."""
-
-    NOT_RUN = 'not_run'
-    MATCHED = 'matched'
-    MISMATCH = 'mismatch'
-
-
-class AutomaticReuploadForbiddenError(StateTransitionError):
-    """Raised when an automatic re-upload is attempted after mismatch."""
-
-
-@dataclass(frozen=True)
-class WritebackGate:
-    """Data-only recoverable gate mirroring submit_contract.RecoverableGate."""
-
-    code: WritebackGateCode
-    resolution: GateResolution = GateResolution.HUMAN_REQUIRED
-    detail: str = ''
-    download_path: str | None = None
-    manual_upload_url: str | None = DEFAULT_MANUAL_UPLOAD_URL
-
-
-class MeasuredSlotImage(BaseModel):
-    """One ``img.image-item`` inside ``td[3]`` observed on scan or readback."""
-
-    model_config = ConfigDict(frozen=True, populate_by_name=True)
-
-    url: str = Field(validation_alias=AliasChoices('url', 'src'))
-    width: int | None = None
-    height: int | None = None
-    image_id: str | None = None
-
-
-class QianniuItemSnapshot(BaseModel):
-    """DOM snapshot of an item's ``td[3]`` 3:4 slot on ``all_sucai``."""
-
-    model_config = ConfigDict(frozen=True)
-
-    store_name: str
-    item_id: str
-    title: str = ''
-    images_3_4: tuple[MeasuredSlotImage, ...] = ()
-    empty_slot_count: int | None = None
-    reloaded: bool = False
-
-
-@dataclass(frozen=True)
-class VerifiedSession:
-    """Caller-owned seller session confirmed on a verified route."""
-
-    store_id: str
-    store_name: str
-    is_logged_in: bool = False
-    verified_route: str | None = None
-
-
-@dataclass(frozen=True)
-class WriteExecutionResult:
-    """Result returned once by an injected verified writeback transport."""
-
-    uploaded_url: str | None = None
-    uploaded_image_id: str | None = None
-    published: bool = True
 
 
 class WritebackTransport(Protocol):
@@ -186,7 +113,7 @@ class WritebackContract:
 
 @dataclass(frozen=True)
 class WritebackRequest:
-    """Inputs for executing or gating a single item's 3:4 writeback."""
+    """Inputs for executing or gating an item's 1..5 slot 3:4 writeback."""
 
     store_id: str
     store_name: str
@@ -196,6 +123,28 @@ class WritebackRequest:
     state: ItemStateSnapshot
     automatic: bool = False
     auto_reupload_allowed: bool = True
+    candidate_image_paths: tuple[str, ...] = ()
+    slot_targets: tuple[WritebackSlotTarget, ...] = ()
+    recorded_slot_occupancy: tuple[SlotOccupancyEntry, ...] | None = None
+    recorded_occupancy_missing: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.candidate_image_paths, tuple):
+            object.__setattr__(
+                self,
+                'candidate_image_paths',
+                tuple(self.candidate_image_paths),
+            )
+        if not isinstance(self.slot_targets, tuple):
+            object.__setattr__(self, 'slot_targets', tuple(self.slot_targets))
+        if self.recorded_slot_occupancy is not None and not isinstance(
+            self.recorded_slot_occupancy, tuple
+        ):
+            object.__setattr__(
+                self,
+                'recorded_slot_occupancy',
+                tuple(self.recorded_slot_occupancy),
+            )
 
 
 @dataclass(frozen=True)
@@ -211,6 +160,11 @@ class WritebackOutcome:
     after_snapshot: QianniuItemSnapshot | None = None
     expected_url: str | None = None
     expected_image_id: str | None = None
+    expected_slots: tuple[ExpectedSlotImage, ...] = ()
+    per_slot: tuple[SlotReadbackResult, ...] = ()
+    write_mode: str | None = None
+    write_mode_detail: str | None = None
+    occupancy_note: str | None = None
     gate: WritebackGate | None = None
     error: str | None = None
     state: ItemStateSnapshot | None = field(default=None, repr=False)
@@ -221,137 +175,63 @@ def _human_gate(
     detail: str,
     request: WritebackRequest,
     contract: WritebackContract,
+    targets: Sequence[WritebackSlotTarget] = (),
 ) -> WritebackGate:
+    enriched = append_manual_fallback(detail, request.item_id, targets)
+    download_path = (
+        targets[0].image_path if targets else request.candidate_image_path
+    )
     return WritebackGate(
         code=code,
         resolution=GateResolution.HUMAN_REQUIRED,
-        detail=detail,
-        download_path=request.candidate_image_path,
+        detail=enriched,
+        download_path=download_path,
         manual_upload_url=contract.manual_upload_url,
     )
 
 
-def _is_valid_3_4_slot_image(
-    image: MeasuredSlotImage,
-    *,
-    tolerance: float,
-) -> bool:
-    """Validate ``td[3] img.image-item`` src and optional thumbnail ratio.
-
-    Live ``all_sucai`` list thumbnails measure 240x320 (exact 3:4), so
-    positive 3:4 dimensions are accepted here while non-3:4 images (e.g.
-    1:1) are rejected. Minimum 750x1000 is enforced on the source file in
-    ``app.main_3_4.review``.
-    """
-    if not image.url or not image.url.strip():
-        return False
-    if image.width is not None or image.height is not None:
-        if (
-            image.width is None
-            or image.height is None
-            or image.width <= 0
-            or image.height <= 0
-        ):
-            return False
-        return image_aspect(image.width, image.height, tolerance) == (
-            ImageAspect.PORTRAIT
-        )
-    return True
+def _enrich_transport_gate(
+    gate: WritebackGate,
+    request: WritebackRequest,
+    targets: Sequence[WritebackSlotTarget],
+) -> WritebackGate:
+    enriched = append_manual_fallback(gate.detail, request.item_id, targets)
+    if enriched == gate.detail:
+        return gate
+    return WritebackGate(
+        code=gate.code,
+        resolution=gate.resolution,
+        detail=enriched,
+        download_path=gate.download_path or request.candidate_image_path,
+        manual_upload_url=gate.manual_upload_url,
+    )
 
 
 def verify_readback_snapshot(
-    snapshot: QianniuItemSnapshot,
+    snapshot: QianniuItemSnapshot | None,
     *,
     expected_item_id: str,
     expected_store_name: str | None = None,
     before_snapshot: QianniuItemSnapshot | None = None,
     expected_url: str | None = None,
     expected_image_id: str | None = None,
+    expected_slots: Sequence[ExpectedSlotImage | dict[str, Any]] | None = None,
     require_reload: bool = True,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
 ) -> tuple[ReadbackStatus, str | None]:
-    """Verify ``td[3] img.image-item`` src/count after a full page reload."""
-    if (
-        before_snapshot is None
-        and not (expected_url and expected_url.strip())
-        and not (expected_image_id and expected_image_id.strip())
-    ):
-        return (
-            ReadbackStatus.MISMATCH,
-            'Readback requires a baseline before_snapshot or expected '
-            'uploaded image identity',
-        )
-    if require_reload and not snapshot.reloaded:
-        return (
-            ReadbackStatus.MISMATCH,
-            'Readback requires a full page reload after publish',
-        )
-    if snapshot.item_id != expected_item_id:
-        return (
-            ReadbackStatus.MISMATCH,
-            (
-                f'Readback item_id mismatch: expected {expected_item_id}, '
-                f'got {snapshot.item_id}'
-            ),
-        )
-    if (
-        expected_store_name
-        and snapshot.store_name
-        and snapshot.store_name != expected_store_name
-    ):
-        return (
-            ReadbackStatus.MISMATCH,
-            (
-                f'Readback store mismatch: expected {expected_store_name}, '
-                f'got {snapshot.store_name}'
-            ),
-        )
-    valid_images = [
-        img
-        for img in snapshot.images_3_4
-        if _is_valid_3_4_slot_image(img, tolerance=tolerance)
-    ]
-    if not valid_images:
-        return (
-            ReadbackStatus.MISMATCH,
-            'Readback found no valid td[3] img.image-item 3:4 image',
-        )
-    if before_snapshot is not None:
-        before_urls = {img.url for img in before_snapshot.images_3_4}
-        if len(valid_images) <= len(before_snapshot.images_3_4):
-            return (
-                ReadbackStatus.MISMATCH,
-                'Readback td[3] img.image-item count did not increase',
-            )
-        if not ({img.url for img in valid_images} - before_urls):
-            return (
-                ReadbackStatus.MISMATCH,
-                'Readback td[3] img.image-item src did not change',
-            )
-        if (
-            before_snapshot.empty_slot_count is not None
-            and snapshot.empty_slot_count is not None
-            and snapshot.empty_slot_count >= before_snapshot.empty_slot_count
-        ):
-            return (
-                ReadbackStatus.MISMATCH,
-                'Readback td[3] .image-empty slot count did not decrease',
-            )
-    if expected_url and not any(
-        img.url == expected_url for img in valid_images
-    ):
-        return (
-            ReadbackStatus.MISMATCH,
-            f'Readback td[3] img.image-item src did not include {expected_url}',
-        )
-    if expected_image_id and not any(
-        img.image_id == expected_image_id for img in valid_images
-    ):
-        return (
-            ReadbackStatus.MISMATCH,
-            f'Readback 3:4 image IDs did not include {expected_image_id}',
-        )
-    return ReadbackStatus.MATCHED, None
+    """Verify ``td[3] img.image-item`` slot-by-slot after a full page reload."""
+    evaluation = verify_readback_slots(
+        snapshot,
+        expected_item_id=expected_item_id,
+        expected_store_name=expected_store_name,
+        before_snapshot=before_snapshot,
+        expected_url=expected_url,
+        expected_image_id=expected_image_id,
+        expected_slots=expected_slots,
+        require_reload=require_reload,
+        tolerance=tolerance,
+    )
+    return evaluation.status, evaluation.error
 
 
 async def _read_after_reload(
@@ -368,33 +248,53 @@ async def _read_after_reload(
     return await transport.read_item_snapshot(store_id, item_id)
 
 
+def _pending_gate_outcome(
+    request: WritebackRequest,
+    gate: WritebackGate,
+    *,
+    before: QianniuItemSnapshot | None = None,
+    write_mode: str | None = None,
+    write_mode_detail: str | None = None,
+    occupancy_note: str | None = None,
+    keep_item_status: bool = False,
+) -> WritebackOutcome:
+    return WritebackOutcome(
+        resolution=gate.resolution,
+        item_status=(
+            request.state.status
+            if keep_item_status
+            else WorkbenchItemStatus.PENDING_WRITEBACK
+        ),
+        writeback_status=WritebackStatus.PENDING_WRITEBACK,
+        readback_status=ReadbackStatus.NOT_RUN,
+        auto_reupload_allowed=request.auto_reupload_allowed,
+        before_snapshot=before,
+        write_mode=write_mode,
+        write_mode_detail=write_mode_detail,
+        occupancy_note=occupancy_note,
+        gate=gate,
+        error=gate.detail or None,
+        state=request.state,
+    )
+
+
 async def _resolve_verified_session(
     request: WritebackRequest,
     contract: WritebackContract,
+    targets: Sequence[WritebackSlotTarget],
 ) -> tuple[VerifiedSession | None, WritebackOutcome | None]:
     if contract.transport is None or not (
         contract.verified_route and contract.verified_route.strip()
     ):
-        detail = (
-            'Qianniu writeback route is unverified; download candidate image '
-            'and upload manually'
-        )
         gate = _human_gate(
             WritebackGateCode.UNVERIFIED_WRITEBACK_ROUTE,
-            detail,
+            'Qianniu writeback route is unverified; download candidate image '
+            'and upload manually',
             request,
             contract,
+            targets,
         )
-        return None, WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=request.state.status,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            auto_reupload_allowed=request.auto_reupload_allowed,
-            gate=gate,
-            error=detail,
-            state=request.state,
-        )
+        return None, _pending_gate_outcome(request, gate, keep_item_status=True)
 
     session = (
         await contract.session_provider(request.store_id)
@@ -406,62 +306,83 @@ async def _resolve_verified_session(
         or not session.is_logged_in
         or not session.verified_route
     ):
-        detail = 'Active verified seller session is required for writeback'
         gate = _human_gate(
             WritebackGateCode.SESSION_UNAVAILABLE,
-            detail,
+            'Active verified seller session is required for writeback',
             request,
             contract,
+            targets,
         )
-        return None, WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=request.state.status,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            auto_reupload_allowed=request.auto_reupload_allowed,
-            gate=gate,
-            error=detail,
-            state=request.state,
-        )
+        return None, _pending_gate_outcome(request, gate, keep_item_status=True)
 
     if (
         request.store_name
         and session.store_name
         and session.store_name != request.store_name
     ):
-        detail = (
-            f'Bound store mismatch: expected {request.store_name}, '
-            f'session has {session.store_name}'
-        )
         gate = _human_gate(
             WritebackGateCode.STORE_MISMATCH,
-            detail,
+            f'Bound store mismatch: expected {request.store_name}, '
+            f'session has {session.store_name}',
             request,
             contract,
+            targets,
         )
-        return None, WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=request.state.status,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            auto_reupload_allowed=request.auto_reupload_allowed,
-            gate=gate,
-            error=detail,
-            state=request.state,
-        )
+        return None, _pending_gate_outcome(request, gate, keep_item_status=True)
     return session, None
+
+
+def _readback_failed_outcome(
+    request: WritebackRequest,
+    contract: WritebackContract,
+    targets: Sequence[WritebackSlotTarget],
+    *,
+    readback_state: ItemStateSnapshot,
+    detail: str,
+    before: QianniuItemSnapshot | None,
+    after: QianniuItemSnapshot | None,
+    expected_url: str | None,
+    expected_image_id: str | None,
+    expected_slots: tuple[ExpectedSlotImage, ...],
+    per_slot: tuple[SlotReadbackResult, ...],
+    write_mode: str | None = None,
+    write_mode_detail: str | None = None,
+    occupancy_note: str | None = None,
+) -> WritebackOutcome:
+    failed_state = apply_readback(readback_state, ReadbackOutcome.MISMATCH)
+    gate = _human_gate(
+        WritebackGateCode.READBACK_MISMATCH_LOCKED,
+        detail,
+        request,
+        contract,
+        targets,
+    )
+    return WritebackOutcome(
+        resolution=GateResolution.HUMAN_REQUIRED,
+        item_status=failed_state.status,
+        writeback_status=WritebackStatus.READBACK_FAILED,
+        readback_status=ReadbackStatus.MISMATCH,
+        auto_reupload_allowed=False,
+        before_snapshot=before,
+        after_snapshot=after,
+        expected_url=expected_url,
+        expected_image_id=expected_image_id,
+        expected_slots=expected_slots,
+        per_slot=per_slot,
+        write_mode=write_mode,
+        write_mode_detail=write_mode_detail,
+        occupancy_note=occupancy_note,
+        gate=gate,
+        error=detail,
+        state=failed_state,
+    )
 
 
 async def execute_writeback(
     request: WritebackRequest,
     contract: WritebackContract | None = None,
 ) -> WritebackOutcome:
-    """Execute writeback through a verified gate, then reload and re-read.
-
-    Without a verified route + logged-in session + transport, returns
-    ``GateResolution.HUMAN_REQUIRED`` and keeps the item at
-    ``PENDING_WRITEBACK`` with download/manual fallback metadata.
-    """
+    """Execute 1..5 slot writeback through a verified gate, then reload and verify."""
     contract = contract or WritebackContract()
 
     if request.state.status == WorkbenchItemStatus.READBACK_FAILED:
@@ -480,7 +401,17 @@ async def execute_writeback(
             f'got {request.state.status.value}'
         )
 
-    session, gate_outcome = await _resolve_verified_session(request, contract)
+    targets = resolve_ordered_targets(
+        item_id=request.item_id,
+        candidate_id=request.candidate_id,
+        candidate_image_path=request.candidate_image_path,
+        candidate_image_paths=request.candidate_image_paths,
+        slot_targets=request.slot_targets,
+    )
+
+    session, gate_outcome = await _resolve_verified_session(
+        request, contract, targets
+    )
     if gate_outcome is not None:
         return gate_outcome
     assert session is not None
@@ -494,144 +425,169 @@ async def execute_writeback(
         and before.store_name
         and before.store_name != request.store_name
     ):
-        detail = (
+        gate = _human_gate(
+            WritebackGateCode.ITEM_MISMATCH,
             f'Pre-write item check mismatch for {request.item_id} '
-            f'(observed {before.item_id} on {before.store_name})'
+            f'(observed {before.item_id} on {before.store_name})',
+            request,
+            contract,
+            targets,
         )
-        return WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=WorkbenchItemStatus.PENDING_WRITEBACK,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            before_snapshot=before,
-            gate=_human_gate(
-                WritebackGateCode.ITEM_MISMATCH,
-                detail,
-                request,
-                contract,
-            ),
-            error=detail,
-            state=request.state,
-        )
+        return _pending_gate_outcome(request, gate, before=before)
 
-    if before.images_3_4:
-        detail = (
-            'Item already has 3:4 main image(s) on Qianniu; stopping writeback'
+    slot_check = check_prewrite_slots(
+        before,
+        targets,
+        recorded_slot_occupancy=request.recorded_slot_occupancy,
+        recorded_occupancy_missing=request.recorded_occupancy_missing,
+    )
+    if not slot_check.ok:
+        assert slot_check.gate_code is not None
+        gate = _human_gate(
+            slot_check.gate_code,
+            slot_check.detail or 'Pre-write slot check failed',
+            request,
+            contract,
+            targets,
         )
-        return WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=WorkbenchItemStatus.PENDING_WRITEBACK,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            before_snapshot=before,
-            gate=_human_gate(
-                WritebackGateCode.ALREADY_HAS_3_4,
-                detail,
-                request,
-                contract,
-            ),
-            error=detail,
-            state=request.state,
+        return _pending_gate_outcome(
+            request,
+            gate,
+            before=before,
+            occupancy_note=slot_check.occupancy_note,
         )
 
     writing_state = begin_writeback(request.state)
-    write_error: str | None = None
-    write_result: WriteExecutionResult | None = None
-    try:
-        outcome = await contract.transport.write_main_3_4(
-            request.store_id,
-            request.item_id,
-            request.candidate_image_path,
-            session,
+    many_fn = getattr(contract.transport, 'write_main_3_4_many', None)
+    if callable(many_fn):
+        dispatch = await dispatch_many_transport(
+            many_fn,
+            store_id=request.store_id,
+            item_id=request.item_id,
+            session=session,
+            targets=targets,
         )
-    except Exception as exc:
-        write_error = f'Writeback transport error: {exc}'
-        outcome = None
+    else:
+        dispatch = await dispatch_sequential_fallback(
+            contract.transport,
+            store_id=request.store_id,
+            item_id=request.item_id,
+            session=session,
+            targets=targets,
+        )
 
-    if isinstance(outcome, WritebackGate):
-        return WritebackOutcome(
-            resolution=outcome.resolution,
-            item_status=WorkbenchItemStatus.PENDING_WRITEBACK,
-            writeback_status=WritebackStatus.PENDING_WRITEBACK,
-            readback_status=ReadbackStatus.NOT_RUN,
-            before_snapshot=before,
-            gate=outcome,
-            error=outcome.detail or None,
-            state=request.state,
+    if dispatch.pre_stage_gate is not None:
+        gate = _enrich_transport_gate(dispatch.pre_stage_gate, request, targets)
+        return _pending_gate_outcome(
+            request,
+            gate,
+            before=before,
+            write_mode=dispatch.write_mode,
+            write_mode_detail=dispatch.write_mode_detail,
+            occupancy_note=slot_check.occupancy_note,
         )
-    if isinstance(outcome, WriteExecutionResult):
-        write_result = outcome
-        if not outcome.published:
-            # Slotted in td[3] form state only; refreshing without inline
-            # 发布 -> 提交主图修改 -> 确定 discards the change.
-            pending_pub = mark_pending_publish(writing_state)
-            detail = (
+
+    expected_slots = dispatch.expected_slots
+    expected_url = expected_slots[0].expected_url if expected_slots else None
+    expected_image_id = (
+        expected_slots[0].expected_image_id if expected_slots else None
+    )
+
+    if not dispatch.published and dispatch.write_error is None:
+        # Slotted in td[3] form state only; refreshing without inline
+        # 发布 -> 提交主图修改 -> 确定 discards the change. Never mark done,
+        # and never treat form state as reload readback (per_slot stays empty).
+        pending_pub = mark_pending_publish(writing_state)
+        base_detail = (
+            dispatch.pending_publish_gate.detail
+            if dispatch.pending_publish_gate is not None
+            and dispatch.pending_publish_gate.detail
+            else (
                 'Image slotted in td[3] form state only; click inline 发布 '
                 'and confirm 提交主图修改 to persist'
             )
-            return WritebackOutcome(
-                resolution=GateResolution.HUMAN_REQUIRED,
-                item_status=pending_pub.status,
-                writeback_status=WritebackStatus.PENDING_PUBLISH,
-                readback_status=ReadbackStatus.NOT_RUN,
-                auto_reupload_allowed=False,
-                before_snapshot=before,
-                expected_url=outcome.uploaded_url,
-                expected_image_id=outcome.uploaded_image_id,
-                gate=_human_gate(
-                    WritebackGateCode.PUBLISH_CONFIRMATION_REQUIRED,
-                    detail,
-                    request,
-                    contract,
-                ),
-                error=detail,
-                state=pending_pub,
+        )
+        gate = (
+            _enrich_transport_gate(
+                dispatch.pending_publish_gate, request, targets
             )
-    elif write_error is None:
-        write_error = 'Writeback transport returned no execution result'
+            if dispatch.pending_publish_gate is not None
+            else _human_gate(
+                WritebackGateCode.PUBLISH_CONFIRMATION_REQUIRED,
+                base_detail,
+                request,
+                contract,
+                targets,
+            )
+        )
+        return WritebackOutcome(
+            resolution=GateResolution.HUMAN_REQUIRED,
+            item_status=pending_pub.status,
+            writeback_status=WritebackStatus.PENDING_PUBLISH,
+            readback_status=ReadbackStatus.NOT_RUN,
+            auto_reupload_allowed=False,
+            before_snapshot=before,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
+            expected_slots=expected_slots,
+            per_slot=(),
+            write_mode=dispatch.write_mode,
+            write_mode_detail=dispatch.write_mode_detail,
+            occupancy_note=slot_check.occupancy_note,
+            gate=gate,
+            error=gate.detail,
+            state=pending_pub,
+        )
 
     readback_state = enter_readback(writing_state)
     after: QianniuItemSnapshot | None = None
-    expected_url = write_result.uploaded_url if write_result else None
-    expected_image_id = write_result.uploaded_image_id if write_result else None
-    try:
-        after = await _read_after_reload(
-            contract.transport, request.store_id, request.item_id
-        )
-    except Exception as exc:
-        err = write_error or f'Readback failed after write attempt: {exc}'
-        failed_state = apply_readback(readback_state, ReadbackOutcome.MISMATCH)
-        return WritebackOutcome(
-            resolution=GateResolution.HUMAN_REQUIRED,
-            item_status=failed_state.status,
-            writeback_status=WritebackStatus.READBACK_FAILED,
-            readback_status=ReadbackStatus.MISMATCH,
-            auto_reupload_allowed=False,
-            before_snapshot=before,
-            after_snapshot=None,
-            expected_url=expected_url,
-            expected_image_id=expected_image_id,
-            gate=_human_gate(
-                WritebackGateCode.READBACK_MISMATCH_LOCKED,
-                err,
+    if (
+        dispatch.preloaded_after is not None
+        and dispatch.preloaded_after.reloaded
+    ):
+        after = dispatch.preloaded_after
+    else:
+        try:
+            after = await _read_after_reload(
+                contract.transport, request.store_id, request.item_id
+            )
+        except Exception as exc:
+            err = (
+                dispatch.write_error
+                or f'Readback failed after write attempt: {exc}'
+            )
+            return _readback_failed_outcome(
                 request,
                 contract,
-            ),
-            error=err,
-            state=failed_state,
-        )
+                targets,
+                readback_state=readback_state,
+                detail=err,
+                before=before,
+                after=None,
+                expected_url=expected_url,
+                expected_image_id=expected_image_id,
+                expected_slots=expected_slots,
+                per_slot=build_error_per_slot(
+                    expected_slots, reason='readback_error', detail_prefix=err
+                ),
+                write_mode=dispatch.write_mode,
+                write_mode_detail=dispatch.write_mode_detail,
+                occupancy_note=slot_check.occupancy_note,
+            )
 
-    rb_status, rb_error = verify_readback_snapshot(
+    evaluation = verify_readback_slots(
         after,
         expected_item_id=request.item_id,
         expected_store_name=request.store_name,
         before_snapshot=before,
-        expected_url=expected_url,
-        expected_image_id=expected_image_id,
+        expected_slots=expected_slots,
         require_reload=True,
         tolerance=contract.aspect_tolerance,
     )
-    if rb_status == ReadbackStatus.MATCHED and write_error is None:
+    if (
+        evaluation.status == ReadbackStatus.MATCHED
+        and dispatch.write_error is None
+    ):
         done_state = apply_readback(readback_state, ReadbackOutcome.MATCHED)
         return WritebackOutcome(
             resolution=GateResolution.RESOLVED,
@@ -643,29 +599,29 @@ async def execute_writeback(
             after_snapshot=after,
             expected_url=expected_url,
             expected_image_id=expected_image_id,
+            expected_slots=expected_slots,
+            per_slot=evaluation.per_slot,
+            write_mode=dispatch.write_mode,
+            write_mode_detail=dispatch.write_mode_detail,
+            occupancy_note=slot_check.occupancy_note,
             state=done_state,
         )
 
-    mismatch_detail = write_error or rb_error or 'Readback mismatch'
-    failed_state = apply_readback(readback_state, ReadbackOutcome.MISMATCH)
-    return WritebackOutcome(
-        resolution=GateResolution.HUMAN_REQUIRED,
-        item_status=failed_state.status,
-        writeback_status=WritebackStatus.READBACK_FAILED,
-        readback_status=ReadbackStatus.MISMATCH,
-        auto_reupload_allowed=False,
-        before_snapshot=before,
-        after_snapshot=after,
+    return _readback_failed_outcome(
+        request,
+        contract,
+        targets,
+        readback_state=readback_state,
+        detail=evaluation.error or dispatch.write_error or 'Readback mismatch',
+        before=before,
+        after=after,
         expected_url=expected_url,
         expected_image_id=expected_image_id,
-        gate=_human_gate(
-            WritebackGateCode.READBACK_MISMATCH_LOCKED,
-            mismatch_detail,
-            request,
-            contract,
-        ),
-        error=mismatch_detail,
-        state=failed_state,
+        expected_slots=expected_slots,
+        per_slot=evaluation.per_slot,
+        write_mode=dispatch.write_mode,
+        write_mode_detail=dispatch.write_mode_detail,
+        occupancy_note=slot_check.occupancy_note,
     )
 
 
@@ -676,8 +632,9 @@ async def execute_readback(
     before_snapshot: QianniuItemSnapshot | None = None,
     expected_url: str | None = None,
     expected_image_id: str | None = None,
+    expected_slots: Sequence[ExpectedSlotImage | dict[str, Any]] | None = None,
 ) -> WritebackOutcome:
-    """Reload and re-read Qianniu ``td[3]`` without re-uploading."""
+    """Reload and re-read Qianniu ``td[3]`` slot-by-slot without re-uploading."""
     contract = contract or WritebackContract()
     if request.state.human_decision != HumanDecision.APPROVE:
         raise StateTransitionError(
@@ -693,7 +650,27 @@ async def execute_readback(
             f'Readback not valid from status {request.state.status.value}'
         )
 
-    session, gate_outcome = await _resolve_verified_session(request, contract)
+    targets = resolve_ordered_targets(
+        item_id=request.item_id,
+        candidate_id=request.candidate_id,
+        candidate_image_path=request.candidate_image_path,
+        candidate_image_paths=request.candidate_image_paths,
+        slot_targets=request.slot_targets,
+    )
+    normalized_expected: tuple[ExpectedSlotImage, ...] = (
+        tuple(
+            e
+            if isinstance(e, ExpectedSlotImage)
+            else ExpectedSlotImage.model_validate(e)
+            for e in expected_slots
+        )
+        if expected_slots
+        else ()
+    )
+
+    session, gate_outcome = await _resolve_verified_session(
+        request, contract, targets
+    )
     if gate_outcome is not None:
         wb_status = (
             WritebackStatus.READBACK_FAILED
@@ -711,6 +688,9 @@ async def execute_readback(
             before_snapshot=before_snapshot,
             expected_url=expected_url,
             expected_image_id=expected_image_id,
+            expected_slots=normalized_expected,
+            per_slot=(),
+            write_mode=WriteMode.READBACK_ONLY.value,
             gate=gate_outcome.gate,
             error=gate_outcome.error,
             state=request.state,
@@ -723,20 +703,51 @@ async def execute_readback(
         if request.state.status == WorkbenchItemStatus.READBACK_CHECKING
         else enter_readback(request.state)
     )
-    after = await _read_after_reload(
-        contract.transport, request.store_id, request.item_id
-    )
-    rb_status, rb_error = verify_readback_snapshot(
+    try:
+        after = await _read_after_reload(
+            contract.transport, request.store_id, request.item_id
+        )
+    except Exception as exc:
+        err = f'Readback failed: {exc}'
+        fallback_slots = normalized_expected or tuple(
+            ExpectedSlotImage(
+                slot_index=t.slot_index,
+                expected_url=expected_url if idx == 0 else None,
+                expected_image_id=expected_image_id if idx == 0 else None,
+                candidate_id=t.candidate_id,
+                local_path=t.image_path,
+            )
+            for idx, t in enumerate(targets)
+        )
+        return _readback_failed_outcome(
+            request,
+            contract,
+            targets,
+            readback_state=checking_state,
+            detail=err,
+            before=before_snapshot,
+            after=None,
+            expected_url=expected_url,
+            expected_image_id=expected_image_id,
+            expected_slots=fallback_slots,
+            per_slot=build_error_per_slot(
+                fallback_slots, reason='readback_error', detail_prefix=err
+            ),
+            write_mode=WriteMode.READBACK_ONLY.value,
+        )
+
+    evaluation = verify_readback_slots(
         after,
         expected_item_id=request.item_id,
         expected_store_name=request.store_name,
         before_snapshot=before_snapshot,
         expected_url=expected_url,
         expected_image_id=expected_image_id,
+        expected_slots=normalized_expected or None,
         require_reload=True,
         tolerance=contract.aspect_tolerance,
     )
-    if rb_status == ReadbackStatus.MATCHED:
+    if evaluation.status == ReadbackStatus.MATCHED:
         done_state = apply_readback(checking_state, ReadbackOutcome.MATCHED)
         return WritebackOutcome(
             resolution=GateResolution.RESOLVED,
@@ -748,26 +759,23 @@ async def execute_readback(
             after_snapshot=after,
             expected_url=expected_url,
             expected_image_id=expected_image_id,
+            expected_slots=normalized_expected,
+            per_slot=evaluation.per_slot,
+            write_mode=WriteMode.READBACK_ONLY.value,
             state=done_state,
         )
 
-    failed_state = apply_readback(checking_state, ReadbackOutcome.MISMATCH)
-    return WritebackOutcome(
-        resolution=GateResolution.HUMAN_REQUIRED,
-        item_status=failed_state.status,
-        writeback_status=WritebackStatus.READBACK_FAILED,
-        readback_status=ReadbackStatus.MISMATCH,
-        auto_reupload_allowed=False,
-        before_snapshot=before_snapshot,
-        after_snapshot=after,
+    return _readback_failed_outcome(
+        request,
+        contract,
+        targets,
+        readback_state=checking_state,
+        detail=evaluation.error or 'Readback mismatch',
+        before=before_snapshot,
+        after=after,
         expected_url=expected_url,
         expected_image_id=expected_image_id,
-        gate=_human_gate(
-            WritebackGateCode.READBACK_MISMATCH_LOCKED,
-            rb_error or 'Readback mismatch',
-            request,
-            contract,
-        ),
-        error=rb_error or 'Readback mismatch',
-        state=failed_state,
+        expected_slots=normalized_expected,
+        per_slot=evaluation.per_slot,
+        write_mode=WriteMode.READBACK_ONLY.value,
     )

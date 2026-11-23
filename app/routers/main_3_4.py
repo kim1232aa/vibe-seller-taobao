@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,7 @@ from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.schemas import (
     AttachCandidateRequest,
+    GateOut,
     ReadbackRequestBody,
     WorkbenchItemOut,
     WorkbenchListResponse,
@@ -28,16 +30,31 @@ from app.main_3_4.state import (
     submit_for_ai_review,
 )
 from app.main_3_4.wiring import (
+    ApprovedCandidatesResolutionError,
+    ApprovedCandidatesResolverFn,
+    archive_url,
+    build_action_response,
+    build_slot_targets,
+    candidate_slot_index,
+    extract_expected_slots_from_wb,
+    get_approved_candidates_resolver as get_approved_candidates_resolver,
     get_candidate_generator as get_candidate_generator,
     get_scan_driver as get_scan_driver,
     get_source_fetcher as get_source_fetcher,
     get_vision_reviewer as get_vision_reviewer,
     get_writeback_contract as get_writeback_contract,
+    multi_candidate_snapshot,
+    parse_item_slot_occupancy,
+    resolve_and_pack_archive,
+    resolve_target_candidates,
+    serialize_after_snapshot,
+    snapshot_to_slot_occupancy_json,
 )
 from app.main_3_4.writeback import (
     AutomaticReuploadForbiddenError,
     ReadbackStatus,
     WritebackContract,
+    WritebackGateCode,
     WritebackRequest,
     execute_readback,
     execute_writeback,
@@ -49,6 +66,7 @@ from app.models.main_3_4 import (
 )
 from app.models.user import User
 from app.routers.main_3_4_actions import actions_router
+from app.taobao_publish.submit_contract import GateResolution
 from app.uploads import serve_file
 
 router = APIRouter(
@@ -185,6 +203,51 @@ async def attach_candidate(
     )
 
 
+@router.get('/items/{item_id}/candidates/archive')
+async def download_approved_candidates_archive(
+    store_id: str,
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+    _user: User = Depends(get_current_user),
+    resolve_approved: ApprovedCandidatesResolverFn = Depends(
+        get_approved_candidates_resolver
+    ),
+):
+    """Download a ZIP of human-approved 3:4 candidates named 1_<itemId>_<n>.jpg."""
+    await repo.require_taobao_store(db, store_id)
+    item = await repo.find_item(db, store_id, item_id)
+    try:
+        approved = await resolve_approved(db, item)
+    except ApprovedCandidatesResolutionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not approved:
+        raise HTTPException(
+            status_code=404,
+            detail='No human-approved candidate images available for archive',
+        )
+
+    ordered = sorted(
+        (
+            (cand, candidate_slot_index(cand, fallback=idx))
+            for idx, cand in enumerate(approved, start=1)
+        ),
+        key=lambda pair: pair[1],
+    )
+    zip_bytes = await asyncio.to_thread(
+        resolve_and_pack_archive, ordered, item.item_id
+    )
+    safe_item = re.sub(r'[^A-Za-z0-9_-]', '_', item.item_id.strip()) or 'item'
+    zip_name = f'main_3_4_{safe_item}_candidates.zip'
+    return Response(
+        content=zip_bytes,
+        media_type='application/zip',
+        headers={
+            'Content-Disposition': f'attachment; filename="{zip_name}"',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
 @router.post(
     '/items/{item_id}/writeback', response_model=WritebackActionResponse
 )
@@ -195,26 +258,80 @@ async def request_writeback(
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     contract: WritebackContract = Depends(get_writeback_contract),
+    resolve_approved: ApprovedCandidatesResolverFn = Depends(
+        get_approved_candidates_resolver
+    ),
 ):
-    """Request writeback through the verified gate; defaults to HUMAN_REQUIRED."""
+    """Request multi-slot writeback through the verified gate; defaults to HUMAN_REQUIRED."""
     store = await repo.require_taobao_store(db, store_id)
     item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.target_candidate(db, item, body.candidate_id)
-    prev_wb = await repo.latest_writeback(db, item.id, candidate.candidate_id)
+    try:
+        candidates = await resolve_target_candidates(
+            db,
+            item,
+            candidate_id=body.candidate_id,
+            candidate_ids=body.candidate_ids,
+            resolve_approved=resolve_approved,
+        )
+    except ApprovedCandidatesResolutionError as exc:
+        latest_cand = await repo.latest_candidate(db, item.id)
+        latest_wb = await repo.latest_writeback(db, item.id)
+        item_out = repo.item_to_out(
+            item, latest_candidate=latest_cand, latest_writeback=latest_wb
+        )
+        archive_link = archive_url(store_id, item.item_id)
+        return WritebackActionResponse(
+            gate_resolution=GateResolution.HUMAN_REQUIRED.value,
+            readback_status=ReadbackStatus.NOT_RUN.value,
+            auto_reupload_allowed=False,
+            gate=GateOut(
+                code=WritebackGateCode.ITEM_MISMATCH.value,
+                resolution=GateResolution.HUMAN_REQUIRED.value,
+                detail=str(exc),
+                archive_url=archive_link,
+                manual_upload_url=contract.manual_upload_url,
+            ),
+            archive_url=archive_link,
+            manual_upload_url=contract.manual_upload_url,
+            writeback=(
+                repo.writeback_to_out(latest_wb)
+                if latest_wb is not None
+                else None
+            ),
+            item=item_out,
+        )
 
-    snap = repo.snapshot_from_records(item, candidate)
+    slot_targets, manual_slots = build_slot_targets(store_id, item, candidates)
+    primary = next(
+        (
+            c
+            for c in candidates
+            if c.candidate_id == slot_targets[0].candidate_id
+        ),
+        candidates[0],
+    )
+    prev_wb = await repo.latest_writeback(
+        db, item.id, primary.candidate_id
+    ) or await repo.latest_writeback(db, item.id)
+
+    snap = multi_candidate_snapshot(item, candidates)
     auto_allowed = (
         prev_wb.auto_reupload_allowed if prev_wb is not None else True
     )
+    recorded_occ, occ_missing = parse_item_slot_occupancy(item)
     req = WritebackRequest(
         store_id=store_id,
         store_name=store.name,
         item_id=item.item_id,
-        candidate_id=candidate.candidate_id,
-        candidate_image_path=candidate.image_path,
+        candidate_id=primary.candidate_id,
+        candidate_image_path=primary.image_path,
         state=snap,
         automatic=body.automatic,
         auto_reupload_allowed=auto_allowed,
+        candidate_image_paths=tuple(t.image_path for t in slot_targets),
+        slot_targets=slot_targets,
+        recorded_slot_occupancy=recorded_occ,
+        recorded_occupancy_missing=occ_missing,
     )
     try:
         outcome = await execute_writeback(req, contract)
@@ -224,22 +341,23 @@ async def request_writeback(
         raise HTTPException(status_code=409, detail=str(exc))
 
     now = repo.now_iso()
+    archive_link = archive_url(store_id, item.item_id)
     wb = Main34Writeback(
         workbench_item_id=item.id,
         store_id=store_id,
         item_id=item.item_id,
-        candidate_id=candidate.candidate_id,
+        candidate_id=primary.candidate_id,
         before_snapshot=json.dumps(
             outcome.before_snapshot.model_dump(mode='json')
             if outcome.before_snapshot is not None
             else {},
             ensure_ascii=False,
         ),
-        after_snapshot=json.dumps(
-            outcome.after_snapshot.model_dump(mode='json')
-            if outcome.after_snapshot is not None
-            else {},
-            ensure_ascii=False,
+        after_snapshot=serialize_after_snapshot(
+            outcome,
+            manual_slots=manual_slots,
+            archive_link=archive_link,
+            candidate_ids=[t.candidate_id for t in slot_targets],
         ),
         status=outcome.writeback_status.value,
         gate_resolution=outcome.resolution.value,
@@ -271,21 +389,27 @@ async def request_writeback(
             ],
             ensure_ascii=False,
         )
+        if hasattr(item, 'slot_occupancy'):
+            item.slot_occupancy = snapshot_to_slot_occupancy_json(
+                outcome.after_snapshot
+            )
 
     await db.commit()
     await db.refresh(item)
     await db.refresh(wb)
 
     item_out = repo.item_to_out(
-        item, latest_candidate=candidate, latest_writeback=wb
+        item, latest_candidate=primary, latest_writeback=wb
     )
-    return repo.writeback_action_response(
+    return build_action_response(
         outcome,
         store_id=store_id,
-        candidate=candidate,
+        item_id=item.item_id,
+        primary_candidate=primary,
         writeback=wb,
         item_out=item_out,
         manual_upload_url=contract.manual_upload_url,
+        manual_slots=manual_slots,
     )
 
 
@@ -299,27 +423,59 @@ async def request_readback(
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     contract: WritebackContract = Depends(get_writeback_contract),
+    resolve_approved: ApprovedCandidatesResolverFn = Depends(
+        get_approved_candidates_resolver
+    ),
 ):
-    """Re-read the Qianniu 3:4 slot without re-uploading."""
+    """Re-read the Qianniu 3:4 slots without re-uploading."""
     store = await repo.require_taobao_store(db, store_id)
     item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.target_candidate(db, item, body.candidate_id)
-    wb = await repo.latest_writeback(db, item.id, candidate.candidate_id)
+    try:
+        candidates = await resolve_target_candidates(
+            db,
+            item,
+            candidate_id=body.candidate_id,
+            candidate_ids=body.candidate_ids,
+            resolve_approved=resolve_approved,
+        )
+    except ApprovedCandidatesResolutionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
-    snap = repo.snapshot_from_records(item, candidate)
+    slot_targets, manual_slots = build_slot_targets(store_id, item, candidates)
+    primary = next(
+        (
+            c
+            for c in candidates
+            if c.candidate_id == slot_targets[0].candidate_id
+        ),
+        candidates[0],
+    )
+    wb = await repo.latest_writeback(db, item.id, primary.candidate_id)
+    if wb is None and body.candidate_id is None:
+        wb = await repo.latest_writeback(db, item.id)
+
+    snap = multi_candidate_snapshot(item, candidates)
     before_snap = repo.baseline_before_snapshot(store, item, wb)
     expected_url = wb.expected_url if wb is not None else None
     expected_image_id = wb.expected_image_id if wb is not None else None
+    expected_slots = extract_expected_slots_from_wb(
+        wb,
+        candidate_id=body.candidate_id,
+        targets=slot_targets,
+    )
+
     req = WritebackRequest(
         store_id=store_id,
         store_name=store.name,
         item_id=item.item_id,
-        candidate_id=candidate.candidate_id,
-        candidate_image_path=candidate.image_path,
+        candidate_id=primary.candidate_id,
+        candidate_image_path=primary.image_path,
         state=snap,
         auto_reupload_allowed=(
             wb.auto_reupload_allowed if wb is not None else False
         ),
+        candidate_image_paths=tuple(t.image_path for t in slot_targets),
+        slot_targets=slot_targets,
     )
     try:
         outcome = await execute_readback(
@@ -328,18 +484,20 @@ async def request_readback(
             before_snapshot=before_snap,
             expected_url=expected_url,
             expected_image_id=expected_image_id,
+            expected_slots=expected_slots or None,
         )
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
     now = repo.now_iso()
+    archive_link = archive_url(store_id, item.item_id)
     if outcome.readback_status != ReadbackStatus.NOT_RUN:
         if wb is None:
             wb = Main34Writeback(
                 workbench_item_id=item.id,
                 store_id=store_id,
                 item_id=item.item_id,
-                candidate_id=candidate.candidate_id,
+                candidate_id=primary.candidate_id,
                 before_snapshot=json.dumps(
                     before_snap.model_dump(mode='json'), ensure_ascii=False
                 ),
@@ -356,11 +514,11 @@ async def request_readback(
                 updated_at=now,
             )
             db.add(wb)
-        wb.after_snapshot = json.dumps(
-            outcome.after_snapshot.model_dump(mode='json')
-            if outcome.after_snapshot is not None
-            else {},
-            ensure_ascii=False,
+        wb.after_snapshot = serialize_after_snapshot(
+            outcome,
+            manual_slots=manual_slots,
+            archive_link=archive_link,
+            candidate_ids=[t.candidate_id for t in slot_targets],
         )
         wb.status = outcome.writeback_status.value
         wb.gate_resolution = outcome.resolution.value
@@ -387,20 +545,26 @@ async def request_readback(
                 ],
                 ensure_ascii=False,
             )
+            if hasattr(item, 'slot_occupancy'):
+                item.slot_occupancy = snapshot_to_slot_occupancy_json(
+                    outcome.after_snapshot
+                )
         await db.commit()
         await db.refresh(item)
         await db.refresh(wb)
 
     item_out = repo.item_to_out(
-        item, latest_candidate=candidate, latest_writeback=wb
+        item, latest_candidate=primary, latest_writeback=wb
     )
-    return repo.writeback_action_response(
+    return build_action_response(
         outcome,
         store_id=store_id,
-        candidate=candidate,
+        item_id=item.item_id,
+        primary_candidate=primary,
         writeback=wb,
         item_out=item_out,
         manual_upload_url=contract.manual_upload_url,
+        manual_slots=manual_slots,
     )
 
 
