@@ -107,39 +107,40 @@ describe('Main 3:4 Workbench UI Polish & Consistency (M29)', () => {
       expect(screen.getByText('acme 儿童舞蹈袜 连裤袜')).toBeInTheDocument()
     })
 
-    const slotBadges = screen.getAllByTestId('slot-status-badge')
-    expect(slotBadges).toHaveLength(3)
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows).toHaveLength(3)
 
-    // Row 1: empty -> gray "空"
-    expect(slotBadges[0]).toHaveAttribute('data-slot-state', 'empty')
-    expect(slotBadges[0]).toHaveTextContent(/^空$/)
-    expect(slotBadges[0].className).toContain('bg-gray-100')
-    expect(slotBadges[0].className).not.toContain('green')
+    // Row 1: empty -> gray dashed empty slots, NOT green
+    const row1Slot1 = within(rows[0]).getByTestId('slot-34-1')
+    expect(row1Slot1).toHaveAttribute('data-slot-state', 'empty')
+    expect(row1Slot1.className).toContain('border-dashed')
+    expect(row1Slot1.className).not.toContain('green')
 
-    // Row 2: non-empty array + status=missing_3_4 -> amber "已填 · 规格待确认", NEVER pure green "已填"
-    expect(slotBadges[1]).toHaveAttribute('data-slot-state', 'unverified')
-    expect(slotBadges[1]).toHaveTextContent('已填 · 规格待确认')
-    expect(slotBadges[1]).not.toHaveTextContent(/^已填$/)
-    expect(slotBadges[1].className).toContain('amber')
-    expect(slotBadges[1].className).not.toContain('green')
+    // Row 2: non-empty current_3_4_images + status=missing_3_4 -> amber unverified slots, NEVER pure green "千牛已有" / "已填"
+    const row2Slot1 = within(rows[1]).getByTestId('slot-34-1')
+    const row2Slot2 = within(rows[1]).getByTestId('slot-34-2')
+    expect(row2Slot1).toHaveAttribute('data-slot-state', 'unverified')
+    expect(row2Slot2).toHaveAttribute('data-slot-state', 'unverified')
+    expect(row2Slot1).toHaveTextContent('规格待确认')
+    expect(row2Slot1.className).toContain('amber')
+    expect(row2Slot1.className).not.toContain('green')
 
     // Hovering unverified badge shows tooltip explaining count & unconfirmed 3:4 ratio
-    fireEvent.mouseEnter(slotBadges[1])
+    fireEvent.mouseEnter(row2Slot1)
     const tooltip = await screen.findByRole('tooltip')
     expect(tooltip).toHaveTextContent('已上传 2 张，但未确认是 3:4 比例')
 
-    // Row 3: status=done + non-empty -> green "已填"
-    expect(slotBadges[2]).toHaveAttribute('data-slot-state', 'filled')
-    expect(slotBadges[2]).toHaveTextContent(/^已填$/)
-    expect(slotBadges[2].className).toContain('green')
+    // Row 3: status=done + non-empty -> green filled slot
+    const row3Slot1 = within(rows[2]).getByTestId('slot-34-1')
+    expect(row3Slot1).toHaveAttribute('data-slot-state', 'filled_on_qianniu')
+    expect(row3Slot1.className).toContain('green')
 
     // Row 2 row-level check: still shows missing_3_4 status and Generate button, no green 已填 in that row
-    const unverifiedRow = slotBadges[1].closest('tr')!
-    expect(within(unverifiedRow).getByTestId('item-status-badge')).toHaveTextContent('缺 3:4')
-    expect(within(unverifiedRow).getByTestId('action-generate-btn')).toHaveTextContent('生成')
+    expect(within(rows[1]).getByTestId('item-status-badge')).toHaveTextContent('缺 3:4')
+    expect(within(rows[1]).getByTestId('action-generate-btn')).toHaveTextContent('生成')
   })
 
-  it('prevents vertical wrapping on headers/empty slots, enforces fixed+flex columns, and aligns all 6 stat cards equally', async () => {
+  it('prevents vertical wrapping on headers/empty slots, enforces fixed columns for 5 horizontal slots, and aligns all 6 stat cards equally', async () => {
     const store = makeStore({ id: 'tb-layout', name: 'acme 演示店', platforms: ['taobao'] })
     const item = makeItem({ id: 'r1', current_3_4_images: [], status: 'missing_3_4' })
 
@@ -158,27 +159,37 @@ describe('Main 3:4 Workbench UI Polish & Consistency (M29)', () => {
       expect(screen.getByText('acme 纯棉女童平角内裤 3条装')).toBeInTheDocument()
     })
 
-    // 1. All column headers carry whitespace-nowrap
+    // 1. All column headers match Qianniu labels and carry whitespace-nowrap
     const headers = screen.getAllByRole('columnheader')
     expect(headers).toHaveLength(6)
+    expect(headers[1]).toHaveTextContent('商品名称')
+    expect(headers[2]).toHaveTextContent('1:1主图')
+    expect(headers[3]).toHaveTextContent('3:4主图')
+    expect(headers[4]).toHaveTextContent('状态')
+    expect(headers[5]).toHaveTextContent('操作')
     for (const th of headers) {
       expect(th.className).toContain('whitespace-nowrap')
     }
 
-    // 2. Table uses table-fixed + w-full and colgroup tracks
+    // 2. Table uses table-fixed + w-full + horizontal min-w and 6 fixed colgroup tracks
     const table = screen.getByRole('table')
     expect(table.className).toContain('w-full')
     expect(table.className).toContain('table-fixed')
+    expect(table.className).toContain('min-w-[')
     const cols = table.querySelectorAll('colgroup col')
     expect(cols).toHaveLength(6)
-    expect(cols[1].className).toContain('w-auto')
-    expect(cols[2].className).toContain('w-[96px]')
-    expect(cols[3].className).toContain('w-[172px]')
-    expect(cols[4].className).toContain('w-[132px]')
-    expect(cols[5].className).toContain('w-[128px]')
+    for (const col of cols) {
+      expect(col.className).toMatch(/w-\[?\d+/)
+    }
 
-    // 3. Empty slot uses concise 2-line phrase without vertical squeeze
-    expect(screen.getByText('3:4 空位')).toBeInTheDocument()
+    // 3. Both 1:1 and 3:4 strips render 5 slots horizontally with flex-nowrap (never wrap)
+    const strip11 = screen.getByTestId('slot-strip-1-1-r1')
+    const strip34 = screen.getByTestId('slot-strip-3-4-r1')
+    expect(strip11.className).toContain('flex-nowrap')
+    expect(strip34.className).toContain('flex-nowrap')
+    expect(within(strip34).getAllByTestId(/^slot-34-\d+$/)).toHaveLength(5)
+    expect(within(strip34).getByText('上传图片')).toBeInTheDocument()
+    expect(within(strip34).getAllByText('无原图')).toHaveLength(4)
 
     // 4. All 6 stat cards share equal-height stretch grid & flex-col justify-between
     const statsGrid = screen.getByTestId('workbench-stats-grid')
@@ -287,15 +298,15 @@ describe('Main 3:4 Workbench UI Polish & Consistency (M29)', () => {
     fireEvent.click(batchBtn)
 
     await waitFor(() => {
-      expect(screen.getByTestId('batch-progress-banner')).toHaveTextContent('已提交 0 / 共 2')
+      expect(screen.getByTestId('batch-progress-banner')).toHaveTextContent('已提交 0 / 共 2 格')
       expect(batchBtn).toBeDisabled()
-      expect(batchBtn).toHaveTextContent('已提交 0 / 共 2')
+      expect(batchBtn).toHaveTextContent('已提交 0 / 共 2 格')
     })
 
-    // Resolve first of two batch calls -> updates to 1 / 2
+    // Resolve first of two batch calls -> updates to 1 / 2 格
     resolvers.shift()!({ ...item1, status: 'generating' })
     await waitFor(() => {
-      expect(screen.getByTestId('batch-progress-banner')).toHaveTextContent('已提交 1 / 共 2')
+      expect(screen.getByTestId('batch-progress-banner')).toHaveTextContent('已提交 1 / 共 2 格')
     })
 
     // Resolve second -> clears progress and shows success notice

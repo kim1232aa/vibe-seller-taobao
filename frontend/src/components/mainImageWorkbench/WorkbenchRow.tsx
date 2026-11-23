@@ -1,19 +1,30 @@
 import { useTranslation } from 'react-i18next'
-import type { Main34Item, AIReviewResult } from '../../types'
+import { main34Api } from '../../api'
+import type { Main34Item, WritebackPlanSlot } from '../../types'
 import { HintTooltip } from './HintTooltip'
-import { getStatusDescriptionMeta, resolveSlotState } from './statusConfig'
-
-const DEFAULT_MANUAL_UPLOAD_URL = 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20'
+import { WritebackPlanFilesList } from './ManualFallbackBanner'
+import { SlotStrip } from './SlotStrip'
+import {
+  DEFAULT_MANUAL_UPLOAD_URL,
+  computeSlotSummary,
+  extractImageUrl,
+  getCandidateImageUrl,
+  getStatusDescriptionMeta,
+} from './statusConfig'
 
 export interface WorkbenchRowProps {
   item: Main34Item
+  storeId: string
+  writebackPlanSlots?: WritebackPlanSlot[]
   isChecked: boolean
   onToggleSelect: (id: string) => void
   actionLoading: boolean
   onGenerateOrRetry: (item: Main34Item) => void
+  onRetrySlot: (item: Main34Item, slotIndex: number) => void
   onOpenTask?: (taskId: string) => void
   onViewReason: (item: Main34Item) => void
-  onOpenReview: (item: Main34Item) => void
+  onOpenReview: (item: Main34Item, slotIndex?: number) => void
+  onOpenLightbox: (item: Main34Item, slotIndex: number) => void
   onWriteback: (item: Main34Item) => void
   onReadback: (item: Main34Item) => void
   onViewEvidence: (item: Main34Item) => void
@@ -30,13 +41,17 @@ function BusySpinner() {
 
 export function WorkbenchRow({
   item,
+  storeId,
+  writebackPlanSlots,
   isChecked,
   onToggleSelect,
   actionLoading,
   onGenerateOrRetry,
+  onRetrySlot,
   onOpenTask,
   onViewReason,
   onOpenReview,
+  onOpenLightbox,
   onWriteback,
   onReadback,
   onViewEvidence,
@@ -47,18 +62,99 @@ export function WorkbenchRow({
   const taskId = candidate?.task_id
   const isBusy = actionLoading
 
+  const summary = computeSlotSummary(item)
+  const slots = summary.slots
+  const firstOriginalUrl = slots[0]?.sourceUrl || extractImageUrl(item.source_images?.[0]) || ''
+  const storePageUrl = item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL
+  const archiveUrl =
+    item.latest_writeback?.archive_url ||
+    item.latest_writeback?.manual_fallback?.archive_url ||
+    main34Api.getArchiveUrl(storeId, item.item_id)
+
   const candidateReview = candidate?.ai_review as Record<string, unknown> | null
   const rejectReason =
     item.last_error ||
     item.reject_reason ||
     (typeof candidateReview?.reject_reason === 'string' ? candidateReview.reject_reason : null)
 
-  const aiReview = (candidate?.ai_review as AIReviewResult | null) || null
-  const verdict = aiReview?.verdict || (item.status === 'ai_rejected' ? 'reject' : item.status === 'pending_human_review' ? 'needs_human' : undefined)
-
   const statusMeta = getStatusDescriptionMeta(item.status)
   const statusDesc = statusMeta ? t(statusMeta.i18nKey, statusMeta.defaultDesc) : ''
-  const slot = resolveSlotState(item)
+
+  const slotBreakdownLines = slots.map(s => {
+    if (s.state === 'filled_on_qianniu') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotQianniuFilled', '千牛已有')}`
+    }
+    if (s.state === 'unverified') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotUnverified', '已填 · 规格待确认')}`
+    }
+    if (s.state === 'no_source') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotNoSource', '无原图')}`
+    }
+    if (s.state === 'empty') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotEmptyShort', '空位')}`
+    }
+    if (s.humanDecision === 'approve') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotApproved', '已确认')}`
+    }
+    if (s.humanDecision === 'reject') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotRejected', '已退回')}${s.humanNote ? ` (${s.humanNote})` : ''}`
+    }
+    if (s.aiVerdict === 'pass') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiPassedPrefix', 'AI：通过')}`
+    }
+    if (s.aiVerdict === 'reject') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotAiReject', 'AI驳回')}${s.aiReasons.length ? ` (${s.aiReasons.join(', ')})` : ''}`
+    }
+    return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiNeedsHumanPrefix', 'AI：需要人工检查')}`
+  })
+
+  const slotSummaryParts: string[] = [
+    t('mainImageWorkbench.table.slotSummaryFilled', {
+      filled: summary.covered,
+      total: summary.total,
+      defaultValue: `已补 ${summary.covered}/${summary.total} 格`,
+    }),
+  ]
+  if (summary.aiPassedCount > 0) {
+    slotSummaryParts.push(
+      t('mainImageWorkbench.table.slotSummaryAiPass', {
+        count: summary.aiPassedCount,
+        defaultValue: `AI 通过 ${summary.aiPassedCount}`,
+      }),
+    )
+  }
+  if (summary.aiNeedsHumanCount > 0) {
+    slotSummaryParts.push(
+      t('mainImageWorkbench.table.slotSummaryNeedsHuman', {
+        count: summary.aiNeedsHumanCount,
+        defaultValue: `需人工 ${summary.aiNeedsHumanCount}`,
+      }),
+    )
+  }
+  if (summary.aiRejectedCount > 0) {
+    slotSummaryParts.push(
+      t('mainImageWorkbench.table.slotSummaryAiReject', {
+        count: summary.aiRejectedCount,
+        defaultValue: `AI 驳回 ${summary.aiRejectedCount}`,
+      }),
+    )
+  }
+  if (summary.humanRejectedCount > 0) {
+    slotSummaryParts.push(
+      t('mainImageWorkbench.table.slotSummaryHumanReject', {
+        count: summary.humanRejectedCount,
+        defaultValue: `已退回 ${summary.humanRejectedCount}`,
+      }),
+    )
+  }
+  if (summary.approvedCount > 0) {
+    slotSummaryParts.push(
+      t('mainImageWorkbench.table.slotSummaryApproved', {
+        count: summary.approvedCount,
+        defaultValue: `已确认 ${summary.approvedCount}`,
+      }),
+    )
+  }
 
   const renderStatusPill = () => {
     switch (item.status) {
@@ -118,16 +214,24 @@ export function WorkbenchRow({
           )}
         </div>
 
+        <HintTooltip text={slotBreakdownLines.join(' | ')}>
+          <div
+            data-testid={`slot-summary-${item.id}`}
+            className="text-[11px] text-gray-700 font-medium leading-snug cursor-help"
+          >
+            {slotSummaryParts.join(' · ')}
+          </div>
+        </HintTooltip>
+
+        {item.slot_occupancy_known === false && (!item.slot_states || item.slot_states.length === 0) && (
+          <div className="text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+            {t('mainImageWorkbench.slotOccupancyUnknown', '格位未知，建议重新盘点')}
+          </div>
+        )}
+
         {item.status === 'ai_rejected' && rejectReason && (
           <div className="text-[11px] text-rose-600 line-clamp-2">
             {t('mainImageWorkbench.table.reasonPrefix', '原因：')}{rejectReason}
-          </div>
-        )}
-        {item.status === 'pending_human_review' && (
-          <div className="text-[11px] font-medium text-purple-700">
-            {verdict === 'pass'
-              ? t('mainImageWorkbench.table.aiPassedPrefix', 'AI：通过')
-              : t('mainImageWorkbench.table.aiNeedsHumanPrefix', 'AI：需要人工检查')}
           </div>
         )}
         {item.status === 'readback_failed' && (item.last_error || item.latest_writeback?.error) && (
@@ -144,56 +248,8 @@ export function WorkbenchRow({
     )
   }
 
-  const renderSlotBadge = () => {
-    if (slot.state === 'filled') {
-      const tip = t('mainImageWorkbench.table.slotFilledTooltip', {
-        count: slot.count,
-        defaultValue: `已上传 ${slot.count} 张，且已确认为合规 3:4 主图`,
-      })
-      return (
-        <HintTooltip text={tip}>
-          <span
-            data-testid="slot-status-badge"
-            data-slot-state="filled"
-            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap bg-green-50 text-green-700 border border-green-200"
-          >
-            {t('mainImageWorkbench.table.slotFilled', '已填')}
-          </span>
-        </HintTooltip>
-      )
-    }
-    if (slot.state === 'unverified') {
-      const tip = t('mainImageWorkbench.table.slotUnverifiedTooltip', {
-        count: slot.count,
-        defaultValue: `已上传 ${slot.count} 张，但未确认是 3:4 比例`,
-      })
-      return (
-        <HintTooltip text={tip}>
-          <span
-            data-testid="slot-status-badge"
-            data-slot-state="unverified"
-            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap cursor-help bg-amber-50 text-amber-800 border border-amber-200"
-          >
-            {t('mainImageWorkbench.table.slotUnverified', '已填 · 规格待确认')}
-          </span>
-        </HintTooltip>
-      )
-    }
-    const emptyTip = t('mainImageWorkbench.table.slotEmptyTooltip', '千牛 3:4 主图槽位暂无图片')
-    return (
-      <HintTooltip text={emptyTip}>
-        <span
-          data-testid="slot-status-badge"
-          data-slot-state="empty"
-          className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap bg-gray-100 text-gray-600 border border-gray-200"
-        >
-          {t('mainImageWorkbench.table.slotEmptyBadge', '空')}
-        </span>
-      </HintTooltip>
-    )
-  }
-
   const renderActionButtons = () => {
+    const legacyCandUrl = getCandidateImageUrl(candidate)
     return (
       <div className="flex items-center gap-1.5 flex-wrap">
         {(item.status === 'missing_3_4' || item.status === 'unscanned') && (
@@ -278,40 +334,53 @@ export function WorkbenchRow({
         )}
 
         {item.status === 'pending_writeback' && (
-          <>
-            <button
-              type="button"
-              data-testid="action-writeback-btn"
-              onClick={() => onWriteback(item)}
-              disabled={isBusy}
-              aria-busy={isBusy}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isBusy && <BusySpinner />}
-              {isBusy ? t('mainImageWorkbench.actions.writingBack', '正在落位…') : t('mainImageWorkbench.actions.writeback', '补到千牛（落位）')}
-            </button>
+          <div className="flex flex-col gap-1.5 w-full">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                data-testid="action-writeback-btn"
+                onClick={() => onWriteback(item)}
+                disabled={isBusy}
+                aria-busy={isBusy}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                {isBusy && <BusySpinner />}
+                {isBusy ? t('mainImageWorkbench.actions.writingBack', '正在落位…') : t('mainImageWorkbench.actions.writeback', '补到千牛（落位）')}
+              </button>
+              <a
+                data-testid="action-download-zip-btn"
+                href={archiveUrl}
+                download={`main34_${item.item_id}.zip`}
+                className="px-2 py-1 text-xs font-medium bg-blue-50 text-blue-700 rounded border border-blue-200 hover:bg-blue-100 whitespace-nowrap"
+              >
+                {t('mainImageWorkbench.actions.downloadAllZip', '下载全部（zip）')}
+              </a>
+            </div>
             {isHumanRequired && (
-              <>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(item.latest_writeback?.download_url || legacyCandUrl) && (
+                  <a
+                    href={item.latest_writeback?.download_url || legacyCandUrl}
+                    download={`taobao_3x4_${item.item_id}.png`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2 py-0.5 text-[11px] font-medium bg-blue-50 text-blue-700 rounded border border-blue-200 hover:bg-blue-100 whitespace-nowrap"
+                  >
+                    {t('mainImageWorkbench.actions.downloadImage', '下载图片')}
+                  </a>
+                )}
                 <a
-                  href={item.latest_writeback?.download_url || candidate?.download_url || candidate?.image_path}
-                  download={`taobao_3x4_${item.item_id}.png`}
+                  href={storePageUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="px-2 py-1 text-xs font-medium bg-blue-50 text-blue-700 rounded border border-blue-200 hover:bg-blue-100 whitespace-nowrap"
-                >
-                  {t('mainImageWorkbench.actions.downloadImage', '下载图片')}
-                </a>
-                <a
-                  href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-2 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded border border-gray-200 hover:bg-gray-200 whitespace-nowrap"
+                  className="px-2 py-0.5 text-[11px] font-medium bg-gray-100 text-gray-700 rounded border border-gray-200 hover:bg-gray-200 whitespace-nowrap"
                 >
                   {t('mainImageWorkbench.actions.openStorePage', '打开千牛页面')}
                 </a>
-              </>
+              </div>
             )}
-          </>
+            <WritebackPlanFilesList item={item} planSlots={writebackPlanSlots} />
+          </div>
         )}
 
         {item.status === 'writing' && (
@@ -325,7 +394,7 @@ export function WorkbenchRow({
           <div className="flex flex-col gap-1 w-full">
             <div className="flex items-center gap-1.5 flex-wrap">
               <a
-                href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
+                href={storePageUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="px-2.5 py-1 text-xs font-medium bg-amber-500 text-white rounded hover:bg-amber-600 flex items-center gap-1 whitespace-nowrap"
@@ -395,6 +464,7 @@ export function WorkbenchRow({
 
   return (
     <tr className="hover:bg-gray-50/80 transition-colors border-b border-gray-100 last:border-b-0">
+      {/* 1. Checkbox */}
       <td className="py-2.5 px-2 align-middle">
         <input
           type="checkbox"
@@ -404,76 +474,76 @@ export function WorkbenchRow({
         />
       </td>
 
+      {/* 2. Product Name (thumbnail + 2-line title + ID + Qianniu page link) */}
       <td className="py-2.5 px-2.5 align-middle">
-        <div className="font-medium text-gray-900 line-clamp-2 break-words" title={item.title}>
-          {item.title}
-        </div>
-        <div className="text-[11px] text-gray-400 font-mono mt-0.5 truncate" title={item.item_id}>
-          {t('mainImageWorkbench.table.itemId', { id: item.item_id, defaultValue: `ID: ${item.item_id}` })}
-        </div>
-      </td>
-
-      <td className="py-2.5 px-2 align-middle">
-        <div className="flex items-center gap-1 flex-wrap">
-          {item.source_images && item.source_images.length > 0 ? (
-            item.source_images.slice(0, 5).map((img: unknown, idx) => {
-              const entry = img as Record<string, unknown> | string
-              const url = typeof entry === 'string' ? entry : String(entry?.url || entry?.src || entry?.picture_path || '')
-              return (
-                <img
-                  key={idx}
-                  src={url}
-                  alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
-                  className="w-9 h-9 object-cover rounded border border-gray-200 bg-gray-100 shrink-0"
-                />
-              )
-            })
-          ) : (
-            <span className="text-gray-400 text-[11px] whitespace-nowrap">{t('mainImageWorkbench.table.noOriginalImages', '暂无原图')}</span>
-          )}
-        </div>
-      </td>
-
-      <td className="py-2.5 px-2 align-middle">
-        <div className="flex items-center gap-2 min-w-0">
-          {candidate?.download_url || candidate?.image_url || candidate?.image_path ? (
-            <div className="relative group w-11 h-[58px] rounded overflow-hidden border border-gray-300 bg-gray-100 shadow-sm shrink-0">
+        <div className="flex items-start gap-2.5">
+          {firstOriginalUrl ? (
+            <button
+              type="button"
+              onClick={() => onOpenLightbox(item, 1)}
+              className="w-12 h-12 rounded border border-gray-200 bg-gray-100 overflow-hidden shrink-0 cursor-zoom-in"
+              title={t('mainImageWorkbench.lightbox.openZoom', '查看大图对比')}
+            >
               <img
-                src={candidate.download_url || candidate.image_url || candidate.image_path}
-                alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
+                data-testid={`product-thumb-${item.id}`}
+                src={firstOriginalUrl}
+                alt={item.title}
                 className="w-full h-full object-cover"
               />
-              {item.status === 'pending_human_review' && (
-                <button
-                  type="button"
-                  data-testid="thumbnail-preview-btn"
-                  onClick={() => onOpenReview(item)}
-                  className="absolute inset-0 bg-black/40 text-white text-[10px] flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                >
-                  {t('mainImageWorkbench.actions.viewCandidate', '查看')}
-                </button>
-              )}
-            </div>
+            </button>
           ) : (
-            <div className="w-11 h-[58px] rounded border border-dashed border-gray-300 bg-gray-50 flex items-center justify-center text-gray-400 text-[10px] font-medium shrink-0">
-              3:4
+            <div className="w-12 h-12 rounded border border-dashed border-gray-200 bg-gray-50 shrink-0 flex items-center justify-center text-[10px] text-gray-400">
+              1:1
             </div>
           )}
-          <div className="min-w-0 flex flex-col items-start gap-1">
-            <span className="text-[11px] text-gray-500 font-medium whitespace-nowrap">
-              {slot.state === 'empty'
-                ? t('mainImageWorkbench.table.slotEmptyShort', '3:4 空位')
-                : t('mainImageWorkbench.table.qianniu34Slot', '千牛 3:4 位')}
-            </span>
-            {renderSlotBadge()}
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-gray-900 line-clamp-2 break-words leading-snug" title={item.title}>
+              {item.title}
+            </div>
+            <div className="text-[11px] text-gray-400 font-mono mt-0.5 truncate" title={item.item_id}>
+              {t('mainImageWorkbench.table.itemId', { id: item.item_id, defaultValue: `ID: ${item.item_id}` })}
+            </div>
+            <a
+              href={storePageUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 text-[11px] text-blue-600 hover:text-blue-700 hover:underline mt-0.5"
+            >
+              {t('mainImageWorkbench.table.qianniuPageLink', '商品装修')}
+            </a>
           </div>
         </div>
       </td>
 
+      {/* 3. 1:1 Main Images (5 square horizontal slots) */}
+      <td className="py-2.5 px-2 align-middle">
+        <SlotStrip
+          variant="1-1"
+          item={item}
+          slots={slots}
+          busy={isBusy}
+          onOpenLightbox={onOpenLightbox}
+        />
+      </td>
+
+      {/* 4. 3:4 Main Images (5 vertical 3:4 horizontal slots) */}
+      <td className="py-2.5 px-2 align-middle">
+        <SlotStrip
+          variant="3-4"
+          item={item}
+          slots={slots}
+          busy={isBusy}
+          onOpenLightbox={onOpenLightbox}
+          onRetrySlot={onRetrySlot}
+        />
+      </td>
+
+      {/* 5. Status (per-slot summary + tooltip + product status badge) */}
       <td className="py-2.5 px-2 align-middle">
         {renderStatusCell()}
       </td>
 
+      {/* 6. Actions */}
       <td className="py-2.5 px-2 align-middle">
         {renderActionButtons()}
       </td>

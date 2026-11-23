@@ -226,9 +226,9 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
       expect(screen.getByText('纯手工编织羊绒围巾')).toBeInTheDocument()
     })
 
-    // 1. In table row, needs_human renders "AI：需要人工检查", NOT "AI：通过"
-    expect(screen.getAllByText('AI：需要人工检查').length).toBeGreaterThanOrEqual(1)
-    expect(screen.queryByText('AI：通过')).toBeNull()
+    // 1. In table row, needs_human renders "需人工 1" / "AI：需要人工检查", NOT "AI：通过" or "AI 通过"
+    expect(screen.getAllByText(/需人工 1|AI：需要人工检查/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText(/AI：通过|AI 通过/)).toBeNull()
 
     // 2. Open modal for empty review item -> must display "未执行 AI 审核，需人工核对", NO fake check bullets
     const reviewBtns = screen.getAllByTestId('action-review-btn')
@@ -266,8 +266,10 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
     // In read-only mode, header says "查看结果（只读）"
     expect(screen.getByText('查看结果（只读）')).toBeInTheDocument()
     // Approve and reject buttons must NOT be present
-    expect(screen.queryByRole('button', { name: '确认使用这张图' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '退回重做' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '确认这张' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '退回这张' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '全部确认' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '退回所选' })).toBeNull()
   })
 
   it('generate route is called for missing_3_4 and retry is called for ai_rejected', async () => {

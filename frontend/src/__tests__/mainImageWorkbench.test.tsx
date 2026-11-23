@@ -279,14 +279,15 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
     // Modal is open
     expect(screen.getByText('人工看图审核')).toBeInTheDocument()
 
-    // Click "确认使用这张图"
-    const confirmBtn = screen.getByRole('button', { name: '确认使用这张图' })
+    // Click "确认这张"
+    const confirmBtn = screen.getByRole('button', { name: '确认这张' })
     fireEvent.click(confirmBtn)
 
     await waitFor(() => {
       expect(submitHumanReviewSpy).toHaveBeenCalledWith('tb-1', 'item-888', {
         decision: 'approve',
         candidate_id: 'cand-123',
+        candidate_ids: ['cand-123'],
         note: undefined,
         checklist: { check1: false, check2: false, check3: false },
       })

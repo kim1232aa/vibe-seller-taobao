@@ -9,9 +9,14 @@ import type {
   WorkbenchListResponse,
   ScanResponse,
   WorkbenchItemOut,
+  GenerateRequestBody,
   AIReviewRequest,
   AIReviewResponse,
+  AIReviewResult,
+  SlotAIReviewItem,
+  RetryRequest,
   WritebackActionResponse,
+  WritebackPlanResponse,
   AttachCandidateRequest,
   HumanReviewRequest,
   WritebackRequestBody,
@@ -203,8 +208,9 @@ export const main34Api = {
   generate: (
     storeId: string,
     itemId: string,
+    body?: GenerateRequestBody,
   ): Promise<WorkbenchItemOut> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`, undefined, {
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`, body, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
   attachCandidate: (
@@ -224,7 +230,7 @@ export const main34Api = {
   retry: (
     storeId: string,
     itemId: string,
-    body?: { automatic?: boolean },
+    body?: RetryRequest,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}, {
       timeoutMs: LONG_TIMEOUT_MS,
@@ -237,6 +243,13 @@ export const main34Api = {
     payload: HumanReviewRequest,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/human-review`, payload),
+  getWritebackPlan: (
+    storeId: string,
+    itemId: string,
+  ): Promise<WritebackPlanResponse> =>
+    api.get(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback-plan`),
+  getArchiveUrl: (storeId: string, itemId: string): string =>
+    `/api/stores/${storeId}/main-3-4/items/${itemId}/candidates/archive`,
   writeback: (
     storeId: string,
     itemId: string,
@@ -259,6 +272,8 @@ export interface Main34ReviewLoopEntry {
   retryCount: number
   maxRetries: number
   reason?: string
+  slotCount?: number
+  slotReviews?: SlotAIReviewItem[]
 }
 
 export interface Main34BannerNotice {
@@ -266,7 +281,91 @@ export interface Main34BannerNotice {
   text: string
 }
 
+function countDispatchedSlots(item: WorkbenchItemOut, explicitSlots?: number[]): number {
+  if (explicitSlots && explicitSlots.length > 0) return explicitSlots.length
+  if (Array.isArray(item.candidates) && item.candidates.length > 0) return item.candidates.length
+  if (Array.isArray(item.slot_states) && item.slot_states.length > 0) {
+    const active = item.slot_states.filter(s => s.state === 'candidate' || s.state === 'empty').length
+    if (active > 0) return active
+  }
+  const srcLen = Array.isArray(item.source_images) ? item.source_images.length : 0
+  return Math.max(1, Math.min(5, srcLen))
+}
+
+function mergeSlotReviewOnCandidate<T extends NonNullable<WorkbenchItemOut['latest_candidate']>>(
+  cand: T,
+  reviewMapBySlot: Map<number, SlotAIReviewItem>,
+  reviewMapByCandId: Map<string, SlotAIReviewItem>,
+): T {
+  const matched =
+    reviewMapByCandId.get(cand.candidate_id) ??
+    (typeof cand.slot_index === 'number' ? reviewMapBySlot.get(cand.slot_index) : undefined)
+  if (!matched) return cand
+  const prevAi = (cand.ai_review && typeof cand.ai_review === 'object' ? cand.ai_review : {}) as Partial<AIReviewResult>
+  const mergedAi: AIReviewResult = {
+    ...prevAi,
+    verdict: matched.verdict,
+    reasons: matched.reasons ?? prevAi.reasons ?? [],
+    deterministic: matched.deterministic ?? prevAi.deterministic,
+    vision: matched.vision ?? {
+      verdict: matched.verdict,
+      reasons: matched.reasons ?? [],
+      checks: matched.checks ?? [],
+    },
+  }
+  return { ...cand, ai_review: mergedAi }
+}
+
+function mergeReviewResponseIntoItem(res: AIReviewResponse): WorkbenchItemOut {
+  const reviews = Array.isArray(res.reviews) ? res.reviews : []
+  if (reviews.length === 0) return res.item
+
+  const bySlot = new Map<number, SlotAIReviewItem>()
+  const byCandId = new Map<string, SlotAIReviewItem>()
+  for (const r of reviews) {
+    if (typeof r.slot_index === 'number') bySlot.set(r.slot_index, r)
+    if (r.candidate_id) byCandId.set(r.candidate_id, r)
+  }
+
+  const nextItem: WorkbenchItemOut = { ...res.item }
+  if (Array.isArray(res.item.candidates)) {
+    nextItem.candidates = res.item.candidates.map(c =>
+      mergeSlotReviewOnCandidate(c, bySlot, byCandId),
+    )
+  }
+  if (Array.isArray(res.item.slot_states)) {
+    nextItem.slot_states = res.item.slot_states.map(s =>
+      s.candidate
+        ? { ...s, candidate: mergeSlotReviewOnCandidate(s.candidate, bySlot, byCandId) }
+        : s,
+    )
+  }
+  if (res.item.latest_candidate) {
+    nextItem.latest_candidate = mergeSlotReviewOnCandidate(res.item.latest_candidate, bySlot, byCandId)
+  }
+  return nextItem
+}
+
 function formatMain34ReviewReasons(res: AIReviewResponse): string {
+  const reviews = Array.isArray(res.reviews) ? res.reviews : []
+  if (reviews.length > 0) {
+    const slotReasons: string[] = []
+    for (const r of reviews) {
+      if (r.verdict === 'pass') continue
+      const texts = (r.reasons ?? []).filter(Boolean)
+      const checkTexts = texts.length > 0
+        ? texts
+        : (r.checks ?? [])
+            .filter(c => c.passed === false)
+            .map(c => c.reason || c.key)
+            .filter(Boolean)
+      if (checkTexts.length > 0) {
+        const prefix = typeof r.slot_index === 'number' ? `#${r.slot_index}: ` : ''
+        slotReasons.push(`${prefix}${checkTexts.join(', ')}`)
+      }
+    }
+    if (slotReasons.length > 0) return slotReasons.join('; ')
+  }
   const reasons = res.review?.reasons?.filter(Boolean) ?? []
   return reasons.length > 0 ? reasons.join('; ') : res.item.last_error || ''
 }
@@ -277,20 +376,49 @@ export async function runMain34GenerateAndReview(
   callbacks: {
     isActive: () => boolean
     onItemUpdate: (updated: WorkbenchItemOut) => void
-    onDispatched?: () => void
+    onDispatched?: (slotCount?: number) => void
     onReviewLoopChange: (itemId: string, entry: Main34ReviewLoopEntry | null) => void
   },
+  options?: {
+    slotIndices?: number[]
+    generationMethod?: GenerateRequestBody['generation_method']
+    aiMode?: GenerateRequestBody['ai_mode']
+  },
 ): Promise<{ item: WorkbenchItemOut; notice: Main34BannerNotice | null } | null> {
-  const isInitial = item.status === 'missing_3_4' || item.status === 'unscanned'
-  const generated = isInitial
-    ? await main34Api.generate(storeId, item.item_id)
-    : await main34Api.retry(storeId, item.item_id)
+  const slotIndices = options?.slotIndices
+  const isSlotRetry = Boolean(slotIndices && slotIndices.length > 0)
+  const isInitial = !isSlotRetry && (item.status === 'missing_3_4' || item.status === 'unscanned')
+  const methodBody = options?.generationMethod === 'ai'
+    ? {
+        generation_method: options.generationMethod,
+        ...(options.aiMode ? { ai_mode: options.aiMode } : {}),
+      }
+    : undefined
+
+  let generated: WorkbenchItemOut
+  if (isInitial) {
+    generated = methodBody
+      ? await main34Api.generate(storeId, item.item_id, methodBody)
+      : await main34Api.generate(storeId, item.item_id)
+  } else {
+    const retryBody: RetryRequest | undefined = isSlotRetry || methodBody
+      ? {
+          ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
+          ...(methodBody || {}),
+        }
+      : undefined
+    generated = retryBody
+      ? await main34Api.retry(storeId, item.item_id, retryBody)
+      : await main34Api.retry(storeId, item.item_id)
+  }
 
   if (!callbacks.isActive() || !generated) return null
   callbacks.onItemUpdate(generated)
 
+  const dispatchedSlots = countDispatchedSlots(generated, slotIndices)
+
   if (generated.status === 'generating') {
-    callbacks.onDispatched?.()
+    callbacks.onDispatched?.(dispatchedSlots)
     return { item: generated, notice: null }
   }
   if (generated.status !== 'ai_reviewing') {
@@ -306,7 +434,7 @@ export async function runMain34GenerateAndReview(
     }
   }
 
-  callbacks.onDispatched?.()
+  callbacks.onDispatched?.(dispatchedSlots)
   let current = generated
   const maxSteps = (generated.max_auto_retries ?? 2) + 2
   let notice: Main34BannerNotice | null = null
@@ -319,14 +447,18 @@ export async function runMain34GenerateAndReview(
       phase: 'reviewing',
       retryCount: generated.auto_retry_count,
       maxRetries: generated.max_auto_retries ?? 2,
+      slotCount: dispatchedSlots,
     })
 
     for (let step = 0; step < maxSteps; step++) {
       if (!callbacks.isActive()) break
-      const res = await main34Api.aiReview(storeId, current.item_id, { auto_retry: true })
+      const reviewPayload: AIReviewRequest = isSlotRetry
+        ? { auto_retry: true, slot_indices: slotIndices }
+        : { auto_retry: true }
+      const res = await main34Api.aiReview(storeId, current.item_id, reviewPayload)
       if (!callbacks.isActive()) break
 
-      current = res.item
+      current = mergeReviewResponseIntoItem(res)
       callbacks.onItemUpdate(current)
       const reasonText = formatMain34ReviewReasons(res)
 
@@ -339,12 +471,17 @@ export async function runMain34GenerateAndReview(
           retryCount: current.auto_retry_count,
           maxRetries: current.max_auto_retries ?? 2,
           reason: reasonText || undefined,
+          slotCount: res.reviews?.length ?? dispatchedSlots,
+          slotReviews: res.reviews,
         })
         continue
       }
 
+      const hasNeedsHuman = res.reviews?.some(r => r.verdict === 'needs_human') ||
+        res.review?.verdict === 'needs_human'
+
       if (current.status === 'pending_human_review') {
-        notice = res.review?.verdict === 'needs_human'
+        notice = hasNeedsHuman
           ? {
               type: 'info',
               text: reasonText

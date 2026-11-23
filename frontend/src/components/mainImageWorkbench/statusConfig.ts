@@ -1,4 +1,16 @@
-import type { Main34Item, WorkbenchItemStatus } from '../../types'
+import type {
+  AIReviewResult,
+  AIReviewVerdict,
+  CandidateOut,
+  Main34Item,
+  SlotStateKind,
+  WorkbenchItemStatus,
+} from '../../types'
+
+export const DEFAULT_MANUAL_UPLOAD_URL =
+  'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20'
+
+export const MAX_MAIN_SLOTS = 5
 
 export type SlotVisualState = 'empty' | 'filled' | 'unverified'
 
@@ -23,6 +35,371 @@ export function resolveSlotState(item: Main34Item): SlotResolution {
     return { state: 'filled', count }
   }
   return { state: 'unverified', count }
+}
+
+export interface ExtractedImageMeta {
+  url: string
+  width: number | null
+  height: number | null
+  sizeBytes: number | null
+}
+
+export function extractImageMeta(entry: unknown): ExtractedImageMeta {
+  if (typeof entry === 'string') {
+    return { url: entry, width: null, height: null, sizeBytes: null }
+  }
+  if (entry && typeof entry === 'object') {
+    const obj = entry as Record<string, unknown>
+    const url = String(obj.url || obj.src || obj.picture_path || obj.image_url || '')
+    const width = typeof obj.width === 'number' ? obj.width : null
+    const height = typeof obj.height === 'number' ? obj.height : null
+    const sizeBytes = typeof obj.size_bytes === 'number' ? obj.size_bytes : null
+    return { url, width, height, sizeBytes }
+  }
+  return { url: '', width: null, height: null, sizeBytes: null }
+}
+
+export function extractImageUrl(entry: unknown): string {
+  return extractImageMeta(entry).url
+}
+
+export function getCandidateImageUrl(cand?: CandidateOut | null): string {
+  if (!cand) return ''
+  return cand.download_url || cand.image_url || cand.image_path || ''
+}
+
+export function hasCandidateRisk(risk?: string | null): boolean {
+  if (!risk) return false
+  const normalized = risk.trim().toLowerCase()
+  return Boolean(normalized && normalized !== 'none')
+}
+
+export function formatCandidateFilename(
+  itemId: string,
+  slotIndex: number,
+  ext = 'jpg',
+  generationMethod?: string | null,
+): string {
+  const safeItem = itemId.trim().replace(/[^A-Za-z0-9_-]/g, '_') || 'item'
+  const cleanExt = ext.replace(/^\.+/, '').toLowerCase() || 'jpg'
+  const suffix = generationMethod === 'ai' ? '_ai' : ''
+  return `1_${safeItem}_${slotIndex}${suffix}.${cleanExt}`
+}
+
+export function formatBytes(bytes?: number | null): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+export type ResolvedSlotVisualKind = SlotStateKind | 'unverified'
+
+export interface ResolvedSlot {
+  slotIndex: number
+  sourceUrl: string | null
+  sourceWidth: number | null
+  sourceHeight: number | null
+  sourceSizeBytes: number | null
+  state: ResolvedSlotVisualKind
+  qianniuImageUrl: string | null
+  candidate: CandidateOut | null
+  displayUrl: string | null
+  aiReview: AIReviewResult | null
+  aiVerdict: AIReviewVerdict | null
+  aiReasons: string[]
+  humanDecision: 'approve' | 'reject' | null
+  humanNote: string | null
+  isApproved: boolean
+  isRejected: boolean
+  width: number | null
+  height: number | null
+  sizeBytes: number | null
+}
+
+function parseCandidateAiReview(cand: CandidateOut | null): AIReviewResult | null {
+  if (!cand || !cand.ai_review || typeof cand.ai_review !== 'object') return null
+  return cand.ai_review as AIReviewResult
+}
+
+function extractCandidateReasons(cand: CandidateOut | null, aiReview: AIReviewResult | null): string[] {
+  if (!aiReview) return []
+  const raw = aiReview.reasons?.length ? aiReview.reasons : aiReview.vision?.reasons ?? []
+  const list = raw.map(r => String(r).trim()).filter(Boolean)
+  if (list.length > 0) return list
+  const checks = aiReview.vision?.checks ?? []
+  const checkReasons = checks
+    .filter(c => c.passed === false)
+    .map(c => c.reason || c.key)
+    .filter(Boolean)
+  if (checkReasons.length > 0) return checkReasons
+  const legacyReject = (cand?.ai_review as Record<string, unknown> | null)?.reject_reason
+  return typeof legacyReject === 'string' && legacyReject.trim() ? [legacyReject.trim()] : []
+}
+
+function inferCandidateSlotIndex(cand: CandidateOut, fallbackPos: number): number {
+  if (typeof cand.slot_index === 'number' && cand.slot_index >= 1 && cand.slot_index <= MAX_MAIN_SLOTS) {
+    return cand.slot_index
+  }
+  if (typeof cand.source_index === 'number' && cand.source_index >= 1 && cand.source_index <= MAX_MAIN_SLOTS) {
+    return cand.source_index
+  }
+  return Math.min(MAX_MAIN_SLOTS, Math.max(1, fallbackPos + 1))
+}
+
+export function resolveItemSlots(item: Main34Item): ResolvedSlot[] {
+  const sources = Array.isArray(item.source_images) ? item.source_images : []
+  const current34 = Array.isArray(item.current_3_4_images) ? item.current_3_4_images : []
+  const legacyCandidates = Array.isArray(item.candidates) && item.candidates.length > 0
+    ? item.candidates
+    : (item.latest_candidate || item.current_candidate)
+      ? [item.latest_candidate || item.current_candidate!]
+      : []
+
+  const candidateBySlot = new Map<number, CandidateOut>()
+  legacyCandidates.forEach((cand, idx) => {
+    const slotIdx = inferCandidateSlotIndex(cand, idx)
+    if (!candidateBySlot.has(slotIdx)) {
+      candidateBySlot.set(slotIdx, cand)
+    }
+  })
+
+  const slotStateByIdx = new Map(
+    (Array.isArray(item.slot_states) ? item.slot_states : []).map(s => [s.slot_index, s]),
+  )
+
+  const slots: ResolvedSlot[] = []
+  for (let slotIndex = 1; slotIndex <= MAX_MAIN_SLOTS; slotIndex++) {
+    const srcMeta = extractImageMeta(sources[slotIndex - 1])
+    const explicit = slotStateByIdx.get(slotIndex)
+    const sourceUrl = explicit?.source_image_url || srcMeta.url || null
+
+    const currentMeta = extractImageMeta(current34[slotIndex - 1])
+    const cand = explicit?.candidate ?? candidateBySlot.get(slotIndex) ?? null
+    const aiReview = parseCandidateAiReview(cand)
+    const aiVerdict: AIReviewVerdict | null = aiReview?.verdict ?? null
+    const aiReasons = extractCandidateReasons(cand, aiReview)
+
+    const rawDecision = cand?.human_review?.decision
+    const humanDecision: 'approve' | 'reject' | null =
+      rawDecision === 'approve' ? 'approve' : rawDecision === 'reject' ? 'reject' : null
+    const humanNote = typeof cand?.human_review?.note === 'string' && cand.human_review.note.trim()
+      ? cand.human_review.note.trim()
+      : null
+
+    let state: ResolvedSlotVisualKind
+    let qianniuImageUrl: string | null = explicit?.qianniu_image_url ?? (currentMeta.url || null)
+
+    if (explicit) {
+      if (explicit.state === 'filled_on_qianniu' && explicit.verified === false) {
+        state = 'unverified'
+      } else {
+        state = explicit.state
+      }
+    } else if (cand && getCandidateImageUrl(cand)) {
+      state = 'candidate'
+    } else if (currentMeta.url) {
+      state = item.status === 'done' ? 'filled_on_qianniu' : 'unverified'
+      qianniuImageUrl = currentMeta.url
+    } else if (!sourceUrl && sources.length > 0) {
+      state = 'no_source'
+    } else {
+      state = 'empty'
+    }
+
+    const candUrl = getCandidateImageUrl(cand) || null
+    const displayUrl = state === 'candidate'
+      ? candUrl
+      : (state === 'filled_on_qianniu' || state === 'unverified')
+        ? qianniuImageUrl
+        : null
+
+    const det = aiReview?.deterministic
+    const width = cand?.width ?? det?.width ?? (state !== 'candidate' ? currentMeta.width : null) ?? null
+    const height = cand?.height ?? det?.height ?? (state !== 'candidate' ? currentMeta.height : null) ?? null
+    const sizeBytes = cand?.size_bytes ?? det?.size_bytes ?? (state !== 'candidate' ? currentMeta.sizeBytes : null) ?? null
+
+    slots.push({
+      slotIndex,
+      sourceUrl,
+      sourceWidth: srcMeta.width,
+      sourceHeight: srcMeta.height,
+      sourceSizeBytes: srcMeta.sizeBytes,
+      state,
+      qianniuImageUrl,
+      candidate: cand,
+      displayUrl,
+      aiReview,
+      aiVerdict,
+      aiReasons,
+      humanDecision,
+      humanNote,
+      isApproved: humanDecision === 'approve',
+      isRejected: humanDecision === 'reject' || aiVerdict === 'reject',
+      width,
+      height,
+      sizeBytes,
+    })
+  }
+  return slots
+}
+
+export interface SlotSummary {
+  total: number
+  covered: number
+  filledOnQianniu: number
+  candidateCount: number
+  approvedCount: number
+  aiPassedCount: number
+  aiNeedsHumanCount: number
+  aiRejectedCount: number
+  humanRejectedCount: number
+  unverifiedCount: number
+  emptyCount: number
+  noSourceCount: number
+  slots: ResolvedSlot[]
+}
+
+export function computeSlotSummary(item: Main34Item): SlotSummary {
+  const slots = resolveItemSlots(item)
+  let filledOnQianniu = 0
+  let candidateCount = 0
+  let approvedCount = 0
+  let aiPassedCount = 0
+  let aiNeedsHumanCount = 0
+  let aiRejectedCount = 0
+  let humanRejectedCount = 0
+  let unverifiedCount = 0
+  let emptyCount = 0
+  let noSourceCount = 0
+
+  for (const s of slots) {
+    if (s.state === 'filled_on_qianniu') filledOnQianniu++
+    else if (s.state === 'unverified') unverifiedCount++
+    else if (s.state === 'empty') emptyCount++
+    else if (s.state === 'no_source') noSourceCount++
+    else if (s.state === 'candidate') {
+      candidateCount++
+      if (s.humanDecision === 'approve') approvedCount++
+      else if (s.humanDecision === 'reject') humanRejectedCount++
+      if (s.aiVerdict === 'pass') aiPassedCount++
+      else if (s.aiVerdict === 'needs_human') aiNeedsHumanCount++
+      else if (s.aiVerdict === 'reject') aiRejectedCount++
+    }
+  }
+
+  const activeCandidates = slots.filter(s => s.state === 'candidate' && !s.isRejected).length
+  const covered = filledOnQianniu + activeCandidates
+
+  return {
+    total: MAX_MAIN_SLOTS,
+    covered,
+    filledOnQianniu,
+    candidateCount,
+    approvedCount,
+    aiPassedCount,
+    aiNeedsHumanCount,
+    aiRejectedCount,
+    humanRejectedCount,
+    unverifiedCount,
+    emptyCount,
+    noSourceCount,
+    slots,
+  }
+}
+
+export function countItemTargetSlots(item: Main34Item): number {
+  if (Array.isArray(item.slot_states) && item.slot_states.length > 0) {
+    if (item.status === 'ai_rejected') {
+      const rej = item.slot_states.filter(
+        s => (s.candidate?.ai_review as AIReviewResult | null)?.verdict === 'reject',
+      ).length
+      if (rej > 0) return rej
+    }
+    if (item.status === 'human_rejected') {
+      const rej = item.slot_states.filter(
+        s => s.candidate?.human_review?.decision === 'reject',
+      ).length
+      if (rej > 0) return rej
+    }
+    const emptyOrCand = item.slot_states.filter(
+      s => s.state === 'empty' || s.state === 'candidate',
+    ).length
+    if (emptyOrCand > 0) return emptyOrCand
+  }
+  if (Array.isArray(item.candidates) && item.candidates.length > 0) {
+    return item.candidates.length
+  }
+  if (Array.isArray(item.source_images) && item.source_images.length > 0) {
+    return Math.min(MAX_MAIN_SLOTS, item.source_images.length)
+  }
+  return 1
+}
+
+export function getCheckCategoryMeta(key: string): { i18nKey: string; defaultLabel: string } | null {
+  if (key === 'no_extra_items' || key === 'no_prohibited_overlay') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.addedElements',
+      defaultLabel: '新增文字/元素',
+    }
+  }
+  if (key === 'text_matches_original') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.originalTextDamaged',
+      defaultLabel: '原有文字被改坏',
+    }
+  }
+  if (key === 'same_product') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.sameProduct',
+      defaultLabel: '货对版',
+    }
+  }
+  if (key === 'subject_intact' || key === 'no_artifacts' || key === 'appearance_consistent') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.noDistortion',
+      defaultLabel: '无变形',
+    }
+  }
+  return null
+}
+
+export function resolveItemManualSlots(
+  item: Main34Item,
+  planSlots?: { slot_index: number; candidate_id?: string; filename: string; source_index: number; download_url: string; source_image_url?: string | null }[],
+): { slot_index: number; candidate_id?: string; filename: string; source_index: number; download_url: string; source_image_url?: string | null }[] {
+  const wb = item.latest_writeback
+  if (Array.isArray(wb?.manual_slots) && wb.manual_slots.length > 0) {
+    return wb.manual_slots
+  }
+  if (Array.isArray(wb?.manual_fallback?.slots) && wb.manual_fallback.slots.length > 0) {
+    return wb.manual_fallback.slots
+  }
+  if (Array.isArray(planSlots) && planSlots.length > 0) {
+    return planSlots.map(s => ({
+      slot_index: s.slot_index,
+      candidate_id: s.candidate_id,
+      filename: s.filename || formatCandidateFilename(item.item_id, s.slot_index),
+      source_index: s.source_index ?? s.slot_index,
+      download_url: s.download_url,
+      source_image_url: s.source_image_url,
+    }))
+  }
+  return resolveItemSlots(item)
+    .filter(s => s.state === 'candidate' && s.candidate)
+    .map(s => ({
+      slot_index: s.slotIndex,
+      candidate_id: s.candidate!.candidate_id,
+      filename: formatCandidateFilename(
+        item.item_id,
+        s.slotIndex,
+        'jpg',
+        s.candidate!.generation_method,
+      ),
+      source_index: s.candidate!.source_index ?? s.slotIndex,
+      download_url: getCandidateImageUrl(s.candidate!),
+      source_image_url: s.sourceUrl,
+    }))
 }
 
 export interface StatusDescriptionMeta {

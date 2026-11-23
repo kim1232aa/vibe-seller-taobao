@@ -487,6 +487,15 @@ export interface AIReviewResult {
   reasons?: string[]
 }
 
+export type SlotStateKind =
+  | 'filled_on_qianniu'
+  | 'candidate'
+  | 'empty'
+  | 'no_source'
+
+export type GenerationMethod = 'extend' | 'ai'
+export type AiGenerationMode = 'crop_recomposite' | 'full_image'
+
 export interface CandidateOut {
   candidate_id: string
   item_id: string
@@ -505,12 +514,58 @@ export interface CandidateOut {
   } | null
   download_url: string
   created_at: string
+  slot_index?: number | null
+  source_index?: number | null
+  generation_method?: GenerationMethod | string | null
+  generation_note?: string | null
+  risk?: string | null
+  retry_count?: number
+  width?: number | null
+  height?: number | null
+  size_bytes?: number | null
   // Aliases for compatibility
   id?: string
   image_url?: string
 }
 
 export type Main34Candidate = CandidateOut
+
+export interface SlotStateOut {
+  slot_index: number
+  qianniu_image_url: string | null
+  candidate: CandidateOut | null
+  state: SlotStateKind
+  source_image_url?: string | null
+  retry_count?: number
+  verified?: boolean | null
+}
+
+export interface ManualFallbackSlot {
+  slot_index: number
+  candidate_id?: string
+  filename: string
+  source_index: number
+  download_url: string
+  source_image_url?: string | null
+}
+
+export interface ManualFallbackInfo {
+  slot_count?: number
+  slots?: ManualFallbackSlot[]
+  archive_url?: string | null
+  manual_upload_url?: string | null
+}
+
+export interface PerSlotReadbackResult {
+  slot_index: number
+  matched: boolean
+  reason?: string | null
+  expected_url?: string | null
+  expected_image_id?: string | null
+  observed_url?: string | null
+  observed_image_id?: string | null
+  detail?: string | null
+}
 
 export interface WritebackOut {
   writeback_id: string
@@ -521,8 +576,13 @@ export interface WritebackOut {
   gate_resolution?: string | null
   gate_code?: string | null
   download_url?: string
+  archive_url?: string | null
   manual_upload_url?: string
+  manual_slots?: ManualFallbackSlot[]
+  manual_fallback?: ManualFallbackInfo | null
+  per_slot?: PerSlotReadbackResult[]
   expected_url?: string | null
+  expected_image_id?: string | null
   auto_reupload_allowed: boolean
   error: string | null
   created_at: string
@@ -540,7 +600,10 @@ export interface GateOut {
   detail: string
   download_path?: string | null
   download_url?: string | null
+  archive_url?: string | null
   manual_upload_url?: string | null
+  manual_slots?: ManualFallbackSlot[]
+  manual_fallback?: ManualFallbackInfo | null
 }
 
 export interface WorkbenchItemOut {
@@ -559,8 +622,10 @@ export interface WorkbenchItemOut {
   updated_at: string
   latest_candidate: CandidateOut | null
   latest_writeback: WritebackOut | null
-  // Compatibility getters/aliases
   candidates?: CandidateOut[]
+  slot_states?: SlotStateOut[]
+  slot_occupancy_known?: boolean
+  // Compatibility getters/aliases
   current_candidate?: CandidateOut | null
   reject_reason?: string | null
   error?: string | null
@@ -621,35 +686,84 @@ export interface AttachCandidateRequest {
 export interface AIReviewRequest {
   candidate_id?: string
   auto_retry?: boolean
+  slot_indices?: number[]
+}
+
+export interface SlotAIReviewItem {
+  slot_index: number | null
+  candidate_id?: string
+  verdict: AIReviewVerdict
+  reasons: string[]
+  checks: VisionCheckItem[]
+  deterministic?: DeterministicCheckResult | null
+  vision?: VisionReviewOutcome | null
 }
 
 export interface AIReviewResponse {
   item: WorkbenchItemOut
   candidate: CandidateOut
   review: AIReviewResult
+  reviews?: SlotAIReviewItem[]
   auto_retry_eligible: boolean
   auto_retried: boolean
   parked: boolean
 }
 
+export interface GenerateRequestBody {
+  slot_indices?: number[]
+  generation_method?: GenerationMethod
+  generation_methods?: Record<string, GenerationMethod>
+  ai_mode?: AiGenerationMode
+  ai_modes?: Record<string, AiGenerationMode>
+}
+
 export interface RetryRequest {
   automatic?: boolean
+  slot_indices?: number[]
+  candidate_ids?: string[]
+  generation_method?: GenerationMethod
+  generation_methods?: Record<string, GenerationMethod>
+  ai_mode?: AiGenerationMode
+  ai_modes?: Record<string, AiGenerationMode>
 }
 
 export interface HumanReviewRequest {
   decision: 'approve' | 'reject'
   note?: string
   candidate_id?: string
+  candidate_ids?: string[]
   checklist?: Record<string, boolean>
 }
 
 export interface WritebackRequestBody {
   candidate_id?: string
+  candidate_ids?: string[]
   automatic?: boolean
 }
 
 export interface ReadbackRequestBody {
   candidate_id?: string
+  candidate_ids?: string[]
+}
+
+export interface WritebackPlanSlot {
+  slot_index: number
+  candidate_id?: string
+  image_path?: string
+  filename: string
+  download_url: string
+  source_index: number
+  source_image_url?: string | null
+}
+
+export interface WritebackPlanResponse {
+  store_id?: string
+  item_id?: string
+  status?: WorkbenchItemStatus
+  ready?: boolean
+  missing_slots?: number[]
+  slots: WritebackPlanSlot[]
+  archive_url?: string | null
 }
 
 export interface WritebackActionResponse {
@@ -659,7 +773,11 @@ export interface WritebackActionResponse {
   gate?: GateOut | null
   download_path?: string | null
   download_url?: string | null
+  archive_url?: string | null
   manual_upload_url: string
+  manual_slots?: ManualFallbackSlot[]
+  manual_fallback?: ManualFallbackInfo | null
+  per_slot?: PerSlotReadbackResult[]
   writeback?: WritebackOut | null
   item: WorkbenchItemOut
 }
