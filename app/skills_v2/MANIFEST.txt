@@ -109,5 +109,12 @@ qianniu-growth/references/templates.md
 qianniu-growth/scripts/title_validator.py
 qianniu-growth/scripts/quality_score_parser.py
 qianniu-growth/scripts/video_carousel.py
+qianniu-sycm/SKILL.md
+qianniu-sycm/recipes/tb_shop_overview.json
+qianniu-sycm/recipes/tmall_shop_overview.json
+qianniu-sycm/scripts/sycm_metrics.py
+qianniu-sycm/scripts/recipe_loader.py
+qianniu-sycm/scripts/coverage_ledger.py
+qianniu-sycm/scripts/ledger_records.py
 review-collect/gates/review_completeness_review.py
 review-collect/gates/review_output_gate.py

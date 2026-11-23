@@ -1,0 +1,234 @@
+{
+  "schemaVersion": "multi-platform-rpa-execution-new.dsl-spec.v1",
+  "id": "tmall_shop_overview",
+  "platform": "tmall",
+  "description": "固定采集天猫店铺经营总览接口：进入生意参谋首页建立登录态，再按单日锚点读取 30 天经营总览接口的 JSON 响应。",
+  "conditions": {
+    "time": {
+      "kind": "range",
+      "bindings": {
+        "{dateRange}": "$condition.encoded"
+      }
+    }
+  },
+  "template": {
+    "schemaVersion": "multi-platform-rpa-execution-new.dsl-spec.v1",
+    "name": "天猫店铺经营总览（最近 30 天）",
+    "description": "固定采集天猫店铺经营总览接口：进入生意参谋首页完成弹窗清理与登录守卫，再用同源同步 XHR 请求 trend/v3.json（单日锚点 YYYY-MM-DD%7CYYYY-MM-DD）。",
+    "defaults": {
+      "timeoutMs": 15000,
+      "retries": 0,
+      "continueOnError": false,
+      "stepGapMs": 200
+    },
+    "steps": [
+      {
+        "id": "tmall_store_overview_30d:goto",
+        "action": "goto",
+        "url": "https://sycm.taobao.com/portal/home.htm",
+        "waitUntil": "domcontentloaded",
+        "after": [
+          {
+            "action": "waitFor",
+            "optional": true,
+            "id": "taobao.generic.dismiss-dialog",
+            "target": [
+              {
+                "by": "css",
+                "value": ":is([class*='-dialog'], [class*='dialog-'], [class*='-modal'], [class*='modal-'], [class*='dialog'][class*='wrapper'], [class*='modal'][class*='wrapper']) :is([class*='-close'], [class*='close-'])",
+                "nth": 0
+              }
+            ],
+            "state": "visible",
+            "timeoutMs": 10000,
+            "onError": "continue",
+            "retries": 0
+          },
+          {
+            "action": "click",
+            "optional": true,
+            "id": "taobao.generic.dismiss-dialog.click",
+            "target": [
+              {
+                "by": "css",
+                "value": ":is([class*='-dialog'], [class*='dialog-'], [class*='-modal'], [class*='modal-'], [class*='dialog'][class*='wrapper'], [class*='modal'][class*='wrapper']) :is([class*='-close'], [class*='close-'])",
+                "nth": 0
+              }
+            ],
+            "onError": "continue",
+            "retries": 0,
+            "timeoutMs": 1000
+          }
+        ]
+      },
+      {
+        "id": "tmall_store_overview_30d:wait-page-render",
+        "action": "waitTimeout",
+        "ms": 3000
+      },
+      {
+        "id": "tmall_store_overview_30d:read-login-guard-url",
+        "action": "readPageUrl",
+        "outputKey": "login_guard_entry_url",
+        "onError": "continue",
+        "retries": 0,
+        "description": "首屏 settle 后记录实际落地 URL 到 login_guard_entry_url，供登录态失效诊断。"
+      },
+      {
+        "id": "tmall_store_overview_30d:login-page-detected",
+        "action": "when",
+        "condition": {
+          "kind": "element",
+          "target": [
+            {
+              "by": "xpath",
+              "value": "//input[contains(@placeholder,'账号名/邮箱/手机号')]",
+              "nth": 0
+            },
+            {
+              "by": "xpath",
+              "value": "//iframe[@id='alibaba-login-box']",
+              "nth": 0
+            },
+            {
+              "by": "xpath",
+              "value": "//iframe[contains(@src,'login.taobao.com/member/login.jhtml')]",
+              "nth": 0
+            },
+            {
+              "by": "xpath",
+              "value": "//input[@id='fm-login-id']",
+              "nth": 0
+            }
+          ],
+          "state": "visible",
+          "timeoutMs": 8000
+        },
+        "then": [
+          {
+            "id": "tmall_store_overview_30d:LOGIN_REQUIRED__do-not-retry__未登录或登录态失效",
+            "action": "assertElement",
+            "state": "hidden",
+            "target": [
+              {
+                "by": "xpath",
+                "value": "//input[contains(@placeholder,'账号名/邮箱/手机号')]",
+                "nth": 0
+              },
+              {
+                "by": "xpath",
+                "value": "//iframe[@id='alibaba-login-box']",
+                "nth": 0
+              },
+              {
+                "by": "xpath",
+                "value": "//iframe[contains(@src,'login.taobao.com/member/login.jhtml')]",
+                "nth": 0
+              },
+              {
+                "by": "xpath",
+                "value": "//input[@id='fm-login-id']",
+                "nth": 0
+              }
+            ],
+            "timeoutMs": 500,
+            "onError": "fail",
+            "recovery": "none",
+            "description": "主文档登录守卫：命中即短路 LOGIN_REQUIRED，停止并转人工扫码/登录。"
+          }
+        ],
+        "onError": "continue",
+        "description": "登录守卫第一层（主文档三形态最小信号集：整页登录输入框、Havana mini-login iframe、Taobao login iframe）。"
+      },
+      {
+        "id": "tmall_store_overview_30d:login-iframe-form-detected",
+        "action": "when",
+        "description": "登录守卫第二层（穿框兜底）：探测跨域登录 iframe 内的 #fm-login-id，命中即短路 LOGIN_REQUIRED。",
+        "condition": {
+          "kind": "element",
+          "target": [
+            {
+              "by": "xpath",
+              "value": "//input[@id='fm-login-id']",
+              "nth": 0
+            }
+          ],
+          "state": "visible",
+          "timeoutMs": 3000,
+          "frame": [
+            {
+              "by": "css",
+              "value": "iframe#alibaba-login-box",
+              "nth": 0
+            },
+            {
+              "by": "css",
+              "value": "iframe[src*='login.taobao.com/member/login.jhtml']",
+              "nth": 0
+            }
+          ]
+        },
+        "then": [
+          {
+            "id": "tmall_store_overview_30d:LOGIN_REQUIRED__do-not-retry__未登录或登录态失效_跨域登录框内表单",
+            "action": "assertElement",
+            "state": "hidden",
+            "target": [
+              {
+                "by": "xpath",
+                "value": "//input[@id='fm-login-id']",
+                "nth": 0
+              }
+            ],
+            "timeoutMs": 500,
+            "onError": "fail",
+            "recovery": "none",
+            "description": "同 frame 断言 hidden，必然失败并短路 LOGIN_REQUIRED。",
+            "frame": [
+              {
+                "by": "css",
+                "value": "iframe#alibaba-login-box",
+                "nth": 0
+              },
+              {
+                "by": "css",
+                "value": "iframe[src*='login.taobao.com/member/login.jhtml']",
+                "nth": 0
+              }
+            ]
+          }
+        ],
+        "onError": "continue"
+      },
+      {
+        "id": "tmall_store_overview_30d:read-overview-response",
+        "action": "evaluate",
+        "outputKey": "overviewResponse",
+        "expression": "const url = 'https://sycm.taobao.com/portal/coreIndex/new/trend/v3.json?dateType=day&dateRange={dateRange}';\nconst x = new XMLHttpRequest();\nx.open('GET', url, false);\nx.withCredentials = true;\nx.send(null);\nif (x.status !== 200) throw new Error('HTTP ' + x.status);\nreturn x.responseText;"
+      },
+      {
+        "id": "tmall_store_overview_30d:read-url",
+        "action": "readPageUrl",
+        "outputKey": "finalUrl"
+      }
+    ]
+  },
+  "collection": {
+    "schedule": {
+      "mode": "trailing_window",
+      "days": 30,
+      "query_anchor": "end"
+    },
+    "artifacts": [
+      {
+        "role": "business",
+        "kind": "json_string",
+        "output_key": "overviewResponse"
+      }
+    ]
+  },
+  "domains": [
+    "经营总览"
+  ],
+  "verified": true
+}
