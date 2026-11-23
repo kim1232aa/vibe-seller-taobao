@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { main34Api } from '../api'
+import {
+  main34Api,
+  runMain34GenerateAndReview,
+  type Main34BannerNotice,
+  type Main34ReviewLoopEntry,
+} from '../api'
 import type {
   Store,
   Main34Item,
@@ -10,6 +15,11 @@ import { HumanReviewModal } from '../components/mainImageWorkbench/HumanReviewMo
 import { WorkbenchRow } from '../components/mainImageWorkbench/WorkbenchRow'
 import { ReasonModal, EvidenceModal } from '../components/mainImageWorkbench/WorkbenchModals'
 import { WorkbenchStatsBar } from '../components/mainImageWorkbench/WorkbenchStatsBar'
+
+const INITIAL_COUNTS: Main34Counts = {
+  missing_3_4: 0, generating: 0, ai_rejected: 0,
+  pending_human_review: 0, pending_writeback: 0, readback_failed: 0, done: 0,
+}
 
 export interface MainImageWorkbenchProps {
   store: Store
@@ -42,15 +52,7 @@ export function MainImageWorkbench({
   const { t } = useTranslation()
 
   const [items, setItems] = useState<Main34Item[]>([])
-  const [counts, setCounts] = useState<Main34Counts>({
-    missing_3_4: 0,
-    generating: 0,
-    ai_rejected: 0,
-    pending_human_review: 0,
-    pending_writeback: 0,
-    readback_failed: 0,
-    done: 0,
-  })
+  const [counts, setCounts] = useState<Main34Counts>(INITIAL_COUNTS)
   const [lastScannedAt, setLastScannedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [scanning, setScanning] = useState(false)
@@ -59,47 +61,41 @@ export function MainImageWorkbench({
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
 
-  // User visible alert / message banner
-  const [bannerNotice, setBannerNotice] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null)
-
-  // Batch submission progress
+  const [bannerNotice, setBannerNotice] = useState<Main34BannerNotice | null>(null)
   const [batchProgress, setBatchProgress] = useState<{ submitted: number; total: number } | null>(null)
+  const [reviewLoops, setReviewLoops] = useState<Record<string, Main34ReviewLoopEntry>>({})
 
-  // Dialog/Panel states
   const [reviewItem, setReviewItem] = useState<Main34Item | null>(null)
   const [evidenceItem, setEvidenceItem] = useState<Main34Item | null>(null)
   const [reasonItem, setReasonItem] = useState<Main34Item | null>(null)
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
 
-  // Ref guards to prevent duplicate clicks before React flushes disabled state
   const inFlightActionsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+  const activeStoreIdRef = useRef(store.id)
 
-  // Human review modal state
-  const [humanChecks, setHumanChecks] = useState({
-    check1: false,
-    check2: false,
-    check3: false,
-  })
+  const [humanChecks, setHumanChecks] = useState({ check1: false, check2: false, check3: false })
   const [rejectNote, setRejectNote] = useState('')
   const [submittingReview, setSubmittingReview] = useState(false)
 
-  // AbortController ref for in-flight queries
   const abortCtrlRef = useRef<AbortController | null>(null)
   const requestIdRef = useRef(0)
 
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
   // P2-3: 300ms debounce on search query to avoid firing on every keystroke
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedQuery(searchQuery)
-    }, 300)
+    const timer = setTimeout(() => setDebouncedQuery(searchQuery), 300)
     return () => clearTimeout(timer)
   }, [searchQuery])
 
   // Reset filter/selection when switching stores
   useEffect(() => {
-    if (abortCtrlRef.current) {
-      abortCtrlRef.current.abort()
-    }
+    activeStoreIdRef.current = store.id
+    abortCtrlRef.current?.abort()
     inFlightActionsRef.current.clear()
     setItems([])
     setLastScannedAt(null)
@@ -109,6 +105,7 @@ export function MainImageWorkbench({
     setDebouncedQuery('')
     setBannerNotice(null)
     setBatchProgress(null)
+    setReviewLoops({})
     setReviewItem(null)
     setEvidenceItem(null)
     setReasonItem(null)
@@ -186,32 +183,69 @@ export function MainImageWorkbench({
     }
   }
 
-  // 1. Initial generation uses /generate; Retrying rejected items uses /retry
-  const handleGenerateOrRetry = async (item: Main34Item) => {
-    if (inFlightActionsRef.current.has(item.id)) return
-    inFlightActionsRef.current.add(item.id)
-    try {
-      setActionLoading(prev => ({ ...prev, [item.id]: true }))
-      setBannerNotice(null)
-      if (item.status === 'missing_3_4' || item.status === 'unscanned') {
-        await main34Api.generate(store.id, item.item_id)
-      } else {
-        await main34Api.retry(store.id, item.item_id)
+  const patchItemInList = useCallback((updated: Main34Item) => {
+    setItems(prev => prev.map(row => (row.id === updated.id ? updated : row)))
+  }, [])
+
+  const updateReviewLoop = useCallback((itemId: string, entry: Main34ReviewLoopEntry | null) => {
+    setReviewLoops(prev => {
+      if (!entry) {
+        if (!(itemId in prev)) return prev
+        const next = { ...prev }
+        delete next[itemId]
+        return next
       }
-      await loadData()
+      return { ...prev, [itemId]: entry }
+    })
+  }, [])
+
+  const withRowAction = async (
+    itemId: string,
+    label: string,
+    fn: (targetStoreId: string) => Promise<void>,
+    refreshOnError = false,
+  ) => {
+    if (inFlightActionsRef.current.has(itemId)) return
+    const targetStoreId = store.id
+    inFlightActionsRef.current.add(itemId)
+    try {
+      setActionLoading(prev => ({ ...prev, [itemId]: true }))
+      setBannerNotice(null)
+      await fn(targetStoreId)
     } catch (err: unknown) {
-      console.error('Failed to generate/retry item:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
+      console.error(`Failed to ${label}:`, err)
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
+        if (refreshOnError) await loadData()
+      }
     } finally {
-      inFlightActionsRef.current.delete(item.id)
-      setActionLoading(prev => ({ ...prev, [item.id]: false }))
+      inFlightActionsRef.current.delete(itemId)
+      if (mountedRef.current) setActionLoading(prev => ({ ...prev, [itemId]: false }))
     }
   }
+
+  // 1. Initial generation uses /generate; Retrying rejected items uses /retry; ai_reviewing continues into /ai-review
+  const handleGenerateOrRetry = (item: Main34Item) =>
+    withRowAction(
+      item.id,
+      'generate/retry item',
+      async targetStoreId => {
+        const outcome = await runMain34GenerateAndReview(targetStoreId, item, {
+          isActive: () => mountedRef.current && activeStoreIdRef.current === targetStoreId,
+          onItemUpdate: patchItemInList,
+          onReviewLoopChange: updateReviewLoop,
+        })
+        if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+        if (outcome?.notice) setBannerNotice(outcome.notice)
+        await loadData()
+      },
+      true,
+    )
 
   // P2-2: Batch generation reports submitted and skipped counts explicitly + live progress
   const handleBatchGenerate = async () => {
     if (selectedIds.size === 0 || batchProgress !== null) return
+    const targetStoreId = store.id
     const selectedItems = items.filter(i => selectedIds.has(i.id))
     const eligibleItems = selectedItems.filter(
       i =>
@@ -251,49 +285,51 @@ export function MainImageWorkbench({
       setActionLoading(prev => ({ ...prev, ...batchBusyPatch }))
 
       const errors: string[] = []
+      const loopNotices: Main34BannerNotice[] = []
       let submittedCount = 0
 
       await Promise.all(
         eligibleItems.map(async item => {
           try {
-            if (item.status === 'missing_3_4' || item.status === 'unscanned') {
-              await main34Api.generate(store.id, item.item_id)
-            } else {
-              await main34Api.retry(store.id, item.item_id)
+            const outcome = await runMain34GenerateAndReview(targetStoreId, item, {
+              isActive: () => mountedRef.current && activeStoreIdRef.current === targetStoreId,
+              onItemUpdate: patchItemInList,
+              onDispatched: () => {
+                submittedCount++
+                setBatchProgress(prev => (prev ? { ...prev, submitted: prev.submitted + 1 } : null))
+              },
+              onReviewLoopChange: updateReviewLoop,
+            })
+            if (outcome?.notice) {
+              if (outcome.notice.type === 'error') errors.push(`${item.item_id}: ${outcome.notice.text}`)
+              else loopNotices.push(outcome.notice)
             }
-            submittedCount++
-            setBatchProgress(prev => (prev ? { ...prev, submitted: prev.submitted + 1 } : null))
           } catch (e: unknown) {
             errors.push(`${item.item_id}: ${e instanceof Error ? e.message : String(e)}`)
           } finally {
             inFlightActionsRef.current.delete(item.id)
-            setActionLoading(prev => ({ ...prev, [item.id]: false }))
+            if (mountedRef.current) setActionLoading(prev => ({ ...prev, [item.id]: false }))
           }
         }),
       )
 
-      if (errors.length > 0) {
-        setBannerNotice({
-          type: 'error',
-          text:
-            errors.slice(0, 3).join('; ') +
-            (skippedCount > 0
-              ? ` · ${t('mainImageWorkbench.batchNotice.partial', {
-                  submitted: submittedCount,
-                  skipped: skippedCount,
-                  defaultValue: `已提交 ${submittedCount} 件，跳过 ${skippedCount} 件（状态不允许）`,
-                })}`
-              : ''),
-        })
-      } else if (submittedCount > 0 && skippedCount > 0) {
-        setBannerNotice({
-          type: 'info',
-          text: t('mainImageWorkbench.batchNotice.partial', {
+      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+      const partialText = skippedCount > 0
+        ? t('mainImageWorkbench.batchNotice.partial', {
             submitted: submittedCount,
             skipped: skippedCount,
             defaultValue: `已提交 ${submittedCount} 件，跳过 ${skippedCount} 件（状态不允许）`,
-          }),
+          })
+        : ''
+      if (errors.length > 0) {
+        setBannerNotice({
+          type: 'error',
+          text: errors.slice(0, 3).join('; ') + (partialText ? ` · ${partialText}` : ''),
         })
+      } else if (submittedCount > 0 && skippedCount > 0) {
+        setBannerNotice({ type: 'info', text: partialText })
+      } else if (loopNotices.length === 1 && submittedCount === 1) {
+        setBannerNotice(loopNotices[0])
       } else if (submittedCount > 0) {
         setBannerNotice({
           type: 'success',
@@ -308,25 +344,22 @@ export function MainImageWorkbench({
       await loadData()
     } catch (err: unknown) {
       console.error('Failed to batch generate:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
-    } finally {
-      for (const item of eligibleItems) {
-        inFlightActionsRef.current.delete(item.id)
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
       }
-      setBatchProgress(null)
-      setLoading(false)
+    } finally {
+      for (const item of eligibleItems) inFlightActionsRef.current.delete(item.id)
+      if (mountedRef.current) {
+        setBatchProgress(null)
+        setLoading(false)
+      }
     }
   }
 
-  const handleWriteback = async (item: Main34Item) => {
-    if (inFlightActionsRef.current.has(item.id)) return
-    inFlightActionsRef.current.add(item.id)
+  const handleWriteback = (item: Main34Item) => {
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-    try {
-      setActionLoading(prev => ({ ...prev, [item.id]: true }))
-      setBannerNotice(null)
-      const res = await main34Api.writeback(store.id, item.item_id, {
+    return withRowAction(item.id, 'write back to Qianniu', async targetStoreId => {
+      const res = await main34Api.writeback(targetStoreId, item.item_id, {
         candidate_id: candidate?.candidate_id || candidate?.id,
       })
       if (res && res.gate_resolution === 'human_required') {
@@ -336,24 +369,13 @@ export function MainImageWorkbench({
         })
       }
       await loadData()
-    } catch (err: unknown) {
-      console.error('Failed to write back to Qianniu:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
-    } finally {
-      inFlightActionsRef.current.delete(item.id)
-      setActionLoading(prev => ({ ...prev, [item.id]: false }))
-    }
+    })
   }
 
-  const handleReadback = async (item: Main34Item) => {
-    if (inFlightActionsRef.current.has(item.id)) return
-    inFlightActionsRef.current.add(item.id)
+  const handleReadback = (item: Main34Item) => {
     const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-    try {
-      setActionLoading(prev => ({ ...prev, [item.id]: true }))
-      setBannerNotice(null)
-      const res = await main34Api.readback(store.id, item.item_id, {
+    return withRowAction(item.id, 'readback from Qianniu', async targetStoreId => {
+      const res = await main34Api.readback(targetStoreId, item.item_id, {
         candidate_id: candidate?.candidate_id || candidate?.id,
       })
       if (res) {
@@ -375,14 +397,7 @@ export function MainImageWorkbench({
         }
       }
       await loadData()
-    } catch (err: unknown) {
-      console.error('Failed to readback from Qianniu:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
-    } finally {
-      inFlightActionsRef.current.delete(item.id)
-      setActionLoading(prev => ({ ...prev, [item.id]: false }))
-    }
+    })
   }
 
   const openReviewPanel = (item: Main34Item) => {
@@ -414,22 +429,16 @@ export function MainImageWorkbench({
     }
   }
 
-  const toggleSelectAll = () => {
-    if (selectedIds.size === items.length && items.length > 0) {
-      setSelectedIds(new Set())
-    } else {
-      setSelectedIds(new Set(items.map(i => i.id)))
-    }
-  }
+  const toggleSelectAll = () =>
+    setSelectedIds(selectedIds.size === items.length && items.length > 0 ? new Set() : new Set(items.map(i => i.id)))
 
-  const toggleSelectItem = (id: string) => {
+  const toggleSelectItem = (id: string) =>
     setSelectedIds(prev => {
       const next = new Set(prev)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
     })
-  }
 
   const filterButtons = [
     { key: 'all', label: t('mainImageWorkbench.filters.all', '全部') },
@@ -451,6 +460,14 @@ export function MainImageWorkbench({
   const batchProgressPct = batchProgress && batchProgress.total > 0
     ? Math.round((batchProgress.submitted / batchProgress.total) * 100)
     : 0
+  const batchSubmittingText = batchProgress
+    ? t('mainImageWorkbench.actions.batchSubmitting', {
+        submitted: batchProgress.submitted,
+        total: batchProgress.total,
+        defaultValue: `已提交 ${batchProgress.submitted} / 共 ${batchProgress.total}`,
+      })
+    : ''
+  const activeReviewLoopList = Object.values(reviewLoops)
 
   return (
     <div className={`flex flex-col h-full min-h-0 bg-gray-50 overflow-y-auto ${className}`}>
@@ -473,6 +490,34 @@ export function MainImageWorkbench({
           >
             ✕
           </button>
+        </div>
+      )}
+
+      {/* Live AI review & auto-retry banner */}
+      {activeReviewLoopList.length > 0 && (
+        <div
+          data-testid="ai-review-loop-banner"
+          className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 text-indigo-900 text-xs shrink-0 space-y-1"
+        >
+          {activeReviewLoopList.map(entry => (
+            <div key={entry.itemId} className="flex items-center gap-2">
+              <ButtonSpinner />
+              <span>
+                {entry.phase === 'auto_retrying'
+                  ? t('mainImageWorkbench.aiLoop.autoRetrying', {
+                      title: entry.title || entry.itemCode,
+                      retry: entry.retryCount,
+                      max: entry.maxRetries,
+                      reason: entry.reason || '',
+                      defaultValue: `${entry.title || entry.itemCode}：AI 驳回，自动重试 ${entry.retryCount}/${entry.maxRetries}${entry.reason ? `（${entry.reason}）` : ''}，正在重新审核…`,
+                    })
+                  : t('mainImageWorkbench.aiLoop.reviewing', {
+                      title: entry.title || entry.itemCode,
+                      defaultValue: `${entry.title || entry.itemCode}：正在 AI 审核…`,
+                    })}
+              </span>
+            </div>
+          ))}
         </div>
       )}
 
@@ -543,13 +588,7 @@ export function MainImageWorkbench({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm whitespace-nowrap"
             >
               {isBatchRunning && <ButtonSpinner />}
-              {isBatchRunning && batchProgress
-                ? t('mainImageWorkbench.actions.batchSubmitting', {
-                    submitted: batchProgress.submitted,
-                    total: batchProgress.total,
-                    defaultValue: `已提交 ${batchProgress.submitted} / 共 ${batchProgress.total}`,
-                  })
-                : t('mainImageWorkbench.startProcessing', '开始处理')}
+              {isBatchRunning ? batchSubmittingText : t('mainImageWorkbench.startProcessing', '开始处理')}
             </button>
           </div>
         </div>
@@ -594,13 +633,7 @@ export function MainImageWorkbench({
               className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
             >
               {isBatchRunning && <ButtonSpinner />}
-              {isBatchRunning && batchProgress
-                ? t('mainImageWorkbench.actions.batchSubmitting', {
-                    submitted: batchProgress.submitted,
-                    total: batchProgress.total,
-                    defaultValue: `已提交 ${batchProgress.submitted} / 共 ${batchProgress.total}`,
-                  })
-                : t('mainImageWorkbench.batchGenerate', '批量生成')}
+              {isBatchRunning ? batchSubmittingText : t('mainImageWorkbench.batchGenerate', '批量生成')}
             </button>
           </div>
         </div>

@@ -37,6 +37,7 @@ from app.main_3_4.schemas import (
 from app.main_3_4.state import (
     DEFAULT_MAX_AUTO_RETRIES,
     HumanDecision,
+    ItemStateSnapshot,
     RetryLimitExceededError,
     StateTransitionError,
     WorkbenchItemStatus,
@@ -195,23 +196,72 @@ async def _call_orchestrator(
     return await orchestrate(db, store_id, item_id, **kwargs)
 
 
-async def _revert_generating_to_missing(
+async def _revert_failed_generation(
     db: AsyncSession,
     item: Main34Item,
+    fallback_status: WorkbenchItemStatus,
     detail: str,
 ) -> None:
     await db.refresh(item)
-    if item.status == WorkbenchItemStatus.GENERATING.value:
-        cand = await repo.latest_candidate(db, item.id)
-        fallback = transition(
-            repo.snapshot_from_records(item, cand),
-            WorkbenchItemStatus.MISSING_3_4,
-        )
-        item.status = fallback.status.value
+    if fallback_status == WorkbenchItemStatus.MISSING_3_4:
+        if item.status == WorkbenchItemStatus.GENERATING.value:
+            cand = await repo.latest_candidate(db, item.id)
+            fallback = transition(
+                repo.snapshot_from_records(item, cand),
+                WorkbenchItemStatus.MISSING_3_4,
+            )
+            item.status = fallback.status.value
+    else:
+        item.status = fallback_status.value
     item.last_error = detail
     item.updated_at = repo.now_iso()
     await db.commit()
     await db.refresh(item)
+
+
+async def _run_generation_step(
+    db: AsyncSession,
+    store_id: str,
+    item: Main34Item,
+    next_snap: ItemStateSnapshot,
+    *,
+    fallback_status: WorkbenchItemStatus,
+    after_iso: str | None,
+    fetcher: FetcherLike,
+    orchestrate: CandidateGeneratorFn,
+    allow_retry: bool,
+    automatic: bool,
+) -> WorkbenchItemOut:
+    item.status = next_snap.status.value
+    item.auto_retry_count = next_snap.auto_retry_count
+    item.last_error = None
+    item.updated_at = repo.now_iso()
+    await db.commit()
+    await db.refresh(item)
+
+    try:
+        await _call_orchestrator(
+            orchestrate,
+            db,
+            store_id,
+            item.item_id,
+            fetcher=fetcher,
+            allow_retry=allow_retry,
+            automatic=automatic,
+            after_iso=after_iso,
+        )
+    except OrchestrationConflictError as exc:
+        await _revert_failed_generation(db, item, fallback_status, str(exc))
+        raise HTTPException(status_code=409, detail=str(exc))
+    except OrchestrationError as exc:
+        await _revert_failed_generation(db, item, fallback_status, str(exc))
+
+    await db.refresh(item)
+    return repo.item_to_out(
+        item,
+        latest_candidate=await repo.latest_candidate(db, item.id),
+        latest_writeback=await repo.latest_writeback(db, item.id),
+    )
 
 
 @actions_router.post('/scan', response_model=ScanResponse)
@@ -318,33 +368,17 @@ async def start_item_generation(
         )
 
     next_snap = start_generation(snap, automatic=False)
-    item.status = next_snap.status.value
-    item.last_error = None
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-
-    try:
-        await _call_orchestrator(
-            orchestrate,
-            db,
-            store_id,
-            item.item_id,
-            fetcher=fetcher,
-            allow_retry=False,
-            automatic=False,
-            after_iso=candidate.created_at if candidate else None,
-        )
-    except OrchestrationConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    except OrchestrationError as exc:
-        await _revert_generating_to_missing(db, item, str(exc))
-
-    await db.refresh(item)
-    return repo.item_to_out(
+    return await _run_generation_step(
+        db,
+        store_id,
         item,
-        latest_candidate=await repo.latest_candidate(db, item.id),
-        latest_writeback=await repo.latest_writeback(db, item.id),
+        next_snap,
+        fallback_status=WorkbenchItemStatus.MISSING_3_4,
+        after_iso=candidate.created_at if candidate else None,
+        fetcher=fetcher,
+        orchestrate=orchestrate,
+        allow_retry=False,
+        automatic=False,
     )
 
 
@@ -420,7 +454,9 @@ async def trigger_ai_review(
                     )
                     auto_retried = True
                 except OrchestrationError as exc:
-                    await _revert_generating_to_missing(db, item, str(exc))
+                    await _revert_failed_generation(
+                        db, item, WorkbenchItemStatus.MISSING_3_4, str(exc)
+                    )
                     parked = not can_auto_retry(
                         item.auto_retry_count, DEFAULT_MAX_AUTO_RETRIES
                     )
@@ -471,8 +507,10 @@ async def retry_item_generation(
     body: RetryRequest = Body(default_factory=RetryRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
+    fetcher: FetcherLike = Depends(get_source_fetcher),
+    orchestrate: CandidateGeneratorFn = Depends(get_candidate_generator),
 ):
-    """Move an AI- or human-rejected item back to GENERATING (capped if auto)."""
+    """Regenerate 3:4 candidates from a rejected or skipped item."""
     await repo.require_taobao_store(db, store_id)
     item = await repo.find_item(db, store_id, item_id)
     candidate = await repo.latest_candidate(db, item.id)
@@ -494,15 +532,17 @@ async def retry_item_generation(
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
-    item.status = next_snap.status.value
-    item.auto_retry_count = next_snap.auto_retry_count
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-    return repo.item_to_out(
+    return await _run_generation_step(
+        db,
+        store_id,
         item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
+        next_snap,
+        fallback_status=snap.status,
+        after_iso=candidate.created_at if candidate else None,
+        fetcher=fetcher,
+        orchestrate=orchestrate,
+        allow_retry=True,
+        automatic=body.automatic,
     )
 
 

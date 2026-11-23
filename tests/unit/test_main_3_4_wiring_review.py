@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from PIL import Image
 import pytest
 from sqlalchemy import select
 
@@ -299,4 +302,276 @@ async def test_writeback_typed_gate_and_human_review_remain_fail_closed(
     )
     assert (
         wb_body['item']['status'] == WorkbenchItemStatus.PENDING_WRITEBACK.value
+    )
+
+
+async def test_retry_endpoint_regenerates_candidates_and_reverts_typed_failures(
+    authenticated_client, async_db_session, ws_dir
+):
+    """POST /retry actually runs orchestrator + fetcher and reverts typed failures."""
+    store = await mk_store(async_db_session, name='acme-retry')
+    url = f'{CDN_BASE}/retry_src.png'
+    item = await mk_item(
+        async_db_session,
+        store.id,
+        item_id=ITEM_1,
+        status=WorkbenchItemStatus.MISSING_3_4.value,
+        source_images=[url],
+    )
+    bad_path = ws_dir / 'main_3_4' / 'old_bad.png'
+    bad_path.write_bytes(make_square_png(600, label='OLD'))
+    att = await authenticated_client.post(
+        f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/candidates',
+        json={'image_path': str(bad_path)},
+    )
+    assert att.status_code == 200
+    old_cand_id = att.json()['latest_candidate']['candidate_id']
+
+    # Move item to ai_rejected via deterministic review failure on 1:1 image.
+    rev = await authenticated_client.post(
+        f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
+        json={'auto_retry': False},
+    )
+    assert rev.status_code == 200
+    assert rev.json()['item']['status'] == WorkbenchItemStatus.AI_REJECTED.value
+
+    # 1. Typed failure on /retry reverts to ai_rejected with last_error, HTTP 200.
+    bad_fetcher = FakeFetcher({url: RuntimeError('upstream 502')})
+    with dep_overrides(get_source_fetcher=lambda: bad_fetcher):
+        fail_ai = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
+            json={'automatic': True},
+        )
+    assert fail_ai.status_code == 200
+    fail_body = fail_ai.json()
+    assert fail_body['status'] == WorkbenchItemStatus.AI_REJECTED.value
+    assert fail_body['auto_retry_count'] == 1
+    assert 'no_usable_images' in (fail_body['last_error'] or '')
+    assert fail_body['latest_candidate']['candidate_id'] == old_cand_id
+
+    # 2. Successful /retry from ai_rejected fetches & generates 1440x1920 candidate.
+    good_fetcher = FakeFetcher({url: make_square_png(800, label='RETRY1')})
+    with dep_overrides(get_source_fetcher=lambda: good_fetcher):
+        ok_ai = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
+            json={},
+        )
+    assert ok_ai.status_code == 200
+    ok_body = ok_ai.json()
+    assert ok_body['status'] == WorkbenchItemStatus.AI_REVIEWING.value
+    assert ok_body['last_error'] is None
+    assert good_fetcher.called_urls == [url]
+    new_cand = ok_body['latest_candidate']
+    assert new_cand['candidate_id'] != old_cand_id
+    with Image.open(Path(new_cand['image_path'])) as im:
+        assert im.size == (1440, 1920)
+
+    # 3. Pass AI review -> human reject -> typed failure on /retry stays human_rejected.
+    pass_rev = FakeReviewer(
+        VisionReviewOutcome(
+            verdict=AV.PASS,
+            checks=(VisionCheckItem(key='subject_intact', passed=True),),
+        )
+    )
+    with dep_overrides(get_vision_reviewer=lambda: pass_rev):
+        ar = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
+            json={},
+        )
+    assert ar.status_code == 200
+    assert (
+        ar.json()['item']['status']
+        == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+    )
+    hr = await authenticated_client.post(
+        f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/human-review',
+        json={'decision': 'reject', 'note': 'background dark'},
+    )
+    assert hr.status_code == 200
+    assert hr.json()['status'] == WorkbenchItemStatus.HUMAN_REJECTED.value
+
+    with dep_overrides(get_source_fetcher=lambda: bad_fetcher):
+        fail_hr = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
+            json={},
+        )
+    assert fail_hr.status_code == 200
+    assert fail_hr.json()['status'] == WorkbenchItemStatus.HUMAN_REJECTED.value
+    assert 'no_usable_images' in (fail_hr.json()['last_error'] or '')
+
+    # 4. Successful /retry from human_rejected produces another new candidate.
+    with dep_overrides(get_source_fetcher=lambda: good_fetcher):
+        ok_hr = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
+            json={},
+        )
+    assert ok_hr.status_code == 200
+    assert ok_hr.json()['status'] == WorkbenchItemStatus.AI_REVIEWING.value
+    assert (
+        ok_hr.json()['latest_candidate']['candidate_id']
+        != new_cand['candidate_id']
+    )
+    await async_db_session.refresh(item)
+    assert item.status == WorkbenchItemStatus.AI_REVIEWING.value
+
+
+async def test_full_generate_ai_review_auto_retry_park_and_manual_recovery_loop(
+    authenticated_client, async_db_session, ws_dir
+):
+    """Full loop: generate -> reject x2 (auto-retry orchestrates) -> reject #3 parks -> manual retry recovers."""
+    store = await mk_store(async_db_session, name='acme-loop')
+    url = f'{CDN_BASE}/loop.png'
+    await mk_item(
+        async_db_session,
+        store.id,
+        item_id=ITEM_2,
+        status=WorkbenchItemStatus.MISSING_3_4.value,
+        source_images=[url],
+    )
+    fetcher = FakeFetcher({url: make_square_png(600, label='LOOP')})
+    reviewer = FakeReviewer([
+        VisionReviewOutcome(verdict=AV.REJECT, reasons=('garbled text 1',)),
+        VisionReviewOutcome(verdict=AV.REJECT, reasons=('garbled text 2',)),
+        VisionReviewOutcome(verdict=AV.REJECT, reasons=('garbled text 3',)),
+        VisionReviewOutcome(
+            verdict=AV.PASS,
+            checks=(VisionCheckItem(key='subject_intact', passed=True),),
+        ),
+    ])
+    orch_calls: list[dict] = []
+
+    async def _spy_orchestrate(db, store_id, item_id, **kwargs):
+        orch_calls.append({'store_id': store_id, 'item_id': item_id, **kwargs})
+        return await orchestrator.generate_candidates_for_item(
+            db, store_id, item_id, **kwargs
+        )
+
+    with dep_overrides(
+        get_source_fetcher=lambda: fetcher,
+        get_vision_reviewer=lambda: reviewer,
+        get_candidate_generator=lambda: _spy_orchestrate,
+    ):
+        # Initial generation -> ai_reviewing (orchestrator call #1)
+        gen = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/generate'
+        )
+        assert gen.status_code == 200
+        assert gen.json()['status'] == WorkbenchItemStatus.AI_REVIEWING.value
+        cand0 = gen.json()['latest_candidate']['candidate_id']
+
+        # Rejection 1 -> auto-retry 1 regenerates (orchestrator call #2) -> ai_reviewing
+        r1 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/ai-review',
+            json={'auto_retry': True},
+        )
+        assert r1.status_code == 200 and r1.json()['auto_retried'] is True
+        assert r1.json()['parked'] is False
+        assert r1.json()['item']['auto_retry_count'] == 1
+        assert (
+            r1.json()['item']['status']
+            == WorkbenchItemStatus.AI_REVIEWING.value
+        )
+        cand1 = r1.json()['item']['latest_candidate']['candidate_id']
+        assert cand1 != cand0
+
+        # Rejection 2 -> auto-retry 2 regenerates (orchestrator call #3) -> ai_reviewing
+        r2 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/ai-review',
+            json={'auto_retry': True},
+        )
+        assert r2.status_code == 200 and r2.json()['auto_retried'] is True
+        assert r2.json()['parked'] is False
+        assert r2.json()['item']['auto_retry_count'] == 2
+        assert (
+            r2.json()['item']['status']
+            == WorkbenchItemStatus.AI_REVIEWING.value
+        )
+        cand2 = r2.json()['item']['latest_candidate']['candidate_id']
+        assert cand2 != cand1
+
+        # Rejection 3 -> no orchestrator call; parked at ai_rejected
+        r3 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/ai-review',
+            json={'auto_retry': True},
+        )
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3['auto_retried'] is False
+        assert b3['parked'] is True
+        assert b3['item']['status'] == WorkbenchItemStatus.AI_REJECTED.value
+        assert b3['item']['auto_retry_count'] == 2
+        assert b3['item']['last_error'] == 'garbled text 3'
+        assert len(orch_calls) == 3
+
+        # Manual retry from parked ai_rejected -> orchestrator call #4 -> AI pass
+        manual = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/retry',
+            json={'automatic': False},
+        )
+        assert manual.status_code == 200
+        assert manual.json()['status'] == WorkbenchItemStatus.AI_REVIEWING.value
+        cand3 = manual.json()['latest_candidate']['candidate_id']
+        assert cand3 != cand2
+        assert len(orch_calls) == 4
+        assert orch_calls[3]['allow_retry'] is True
+        assert orch_calls[3]['automatic'] is False
+
+        r4 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/ai-review',
+            json={'auto_retry': True},
+        )
+        assert r4.status_code == 200
+        assert (
+            r4.json()['item']['status']
+            == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+        )
+        assert r4.json()['review']['verdict'] == AV.PASS.value
+
+    cands = list(
+        (
+            await async_db_session.scalars(
+                select(Main34Candidate).where(Main34Candidate.item_id == ITEM_2)
+            )
+        ).all()
+    )
+    assert len(cands) == 4
+    assert len(fetcher.called_urls) == 4
+
+
+async def test_generate_followed_by_auto_retry_ai_review_when_reviewer_none(
+    authenticated_client, async_db_session, ws_dir
+):
+    """When reviewer is None, generate -> ai-review(auto_retry=True) stops honestly at pending_human_review."""
+    store = await mk_store(async_db_session, name='acme-norev')
+    url = f'{CDN_BASE}/norev.png'
+    await mk_item(
+        async_db_session,
+        store.id,
+        item_id=ITEM_3,
+        status=WorkbenchItemStatus.MISSING_3_4.value,
+        source_images=[url],
+    )
+    fetcher = FakeFetcher({url: make_square_png(600, label='NR')})
+    with dep_overrides(
+        get_source_fetcher=lambda: fetcher,
+        get_vision_reviewer=lambda: None,
+    ):
+        gen = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_3}/generate'
+        )
+        assert gen.status_code == 200
+        assert gen.json()['status'] == WorkbenchItemStatus.AI_REVIEWING.value
+
+        rev = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_3}/ai-review',
+            json={'auto_retry': True},
+        )
+    assert rev.status_code == 200
+    body = rev.json()
+    assert body['auto_retried'] is False
+    assert body['parked'] is False
+    assert body['review']['verdict'] == AV.NEEDS_HUMAN.value
+    assert 'vision_reviewer_unavailable' in body['review']['reasons']
+    assert (
+        body['item']['status'] == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
     )

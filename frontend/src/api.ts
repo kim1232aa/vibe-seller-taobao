@@ -18,7 +18,10 @@ import type {
   ReadbackRequestBody,
 } from './types'
 import {
-  DEFAULT_TIMEOUT_MS, RequestTimeoutError, type RequestOptions,
+  DEFAULT_TIMEOUT_MS,
+  LONG_TIMEOUT_MS,
+  RequestTimeoutError,
+  type RequestOptions,
 } from './lib/requestDeadline'
 import { apiRouteShape, sendEvent } from './lib/telemetry'
 import { FrontendEvent } from './lib/telemetryEvents'
@@ -201,7 +204,9 @@ export const main34Api = {
     storeId: string,
     itemId: string,
   ): Promise<WorkbenchItemOut> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`),
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`, undefined, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   attachCandidate: (
     storeId: string,
     itemId: string,
@@ -213,13 +218,17 @@ export const main34Api = {
     itemId: string,
     body?: AIReviewRequest,
   ): Promise<AIReviewResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/ai-review`, body || {}),
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/ai-review`, body || {}, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   retry: (
     storeId: string,
     itemId: string,
     body?: { automatic?: boolean },
   ): Promise<WorkbenchItemOut> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}),
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
   submitHumanReview: (
@@ -240,4 +249,126 @@ export const main34Api = {
     body?: ReadbackRequestBody,
   ): Promise<WritebackActionResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
+}
+
+export interface Main34ReviewLoopEntry {
+  itemId: string
+  itemCode: string
+  title: string
+  phase: 'reviewing' | 'auto_retrying'
+  retryCount: number
+  maxRetries: number
+  reason?: string
+}
+
+export interface Main34BannerNotice {
+  type: 'info' | 'error' | 'success'
+  text: string
+}
+
+function formatMain34ReviewReasons(res: AIReviewResponse): string {
+  const reasons = res.review?.reasons?.filter(Boolean) ?? []
+  return reasons.length > 0 ? reasons.join('; ') : res.item.last_error || ''
+}
+
+export async function runMain34GenerateAndReview(
+  storeId: string,
+  item: WorkbenchItemOut,
+  callbacks: {
+    isActive: () => boolean
+    onItemUpdate: (updated: WorkbenchItemOut) => void
+    onDispatched?: () => void
+    onReviewLoopChange: (itemId: string, entry: Main34ReviewLoopEntry | null) => void
+  },
+): Promise<{ item: WorkbenchItemOut; notice: Main34BannerNotice | null } | null> {
+  const isInitial = item.status === 'missing_3_4' || item.status === 'unscanned'
+  const generated = isInitial
+    ? await main34Api.generate(storeId, item.item_id)
+    : await main34Api.retry(storeId, item.item_id)
+
+  if (!callbacks.isActive() || !generated) return null
+  callbacks.onItemUpdate(generated)
+
+  if (generated.status === 'generating') {
+    callbacks.onDispatched?.()
+    return { item: generated, notice: null }
+  }
+  if (generated.status !== 'ai_reviewing') {
+    const detail = generated.last_error || (
+      isInitial ? '生成失败，请检查原图或网络后重试' : '重新生成失败，请检查原图或网络后重试'
+    )
+    return {
+      item: generated,
+      notice: {
+        type: 'error',
+        text: isInitial ? `生成失败：${detail}` : `重新生成失败：${detail}`,
+      },
+    }
+  }
+
+  callbacks.onDispatched?.()
+  let current = generated
+  const maxSteps = (generated.max_auto_retries ?? 2) + 2
+  let notice: Main34BannerNotice | null = null
+
+  try {
+    callbacks.onReviewLoopChange(generated.id, {
+      itemId: generated.id,
+      itemCode: generated.item_id,
+      title: generated.title,
+      phase: 'reviewing',
+      retryCount: generated.auto_retry_count,
+      maxRetries: generated.max_auto_retries ?? 2,
+    })
+
+    for (let step = 0; step < maxSteps; step++) {
+      if (!callbacks.isActive()) break
+      const res = await main34Api.aiReview(storeId, current.item_id, { auto_retry: true })
+      if (!callbacks.isActive()) break
+
+      current = res.item
+      callbacks.onItemUpdate(current)
+      const reasonText = formatMain34ReviewReasons(res)
+
+      if (res.auto_retried && current.status === 'ai_reviewing') {
+        callbacks.onReviewLoopChange(generated.id, {
+          itemId: generated.id,
+          itemCode: current.item_id,
+          title: current.title,
+          phase: 'auto_retrying',
+          retryCount: current.auto_retry_count,
+          maxRetries: current.max_auto_retries ?? 2,
+          reason: reasonText || undefined,
+        })
+        continue
+      }
+
+      if (current.status === 'pending_human_review') {
+        notice = res.review?.verdict === 'needs_human'
+          ? {
+              type: 'info',
+              text: reasonText
+                ? `AI 审核暂不可用（${reasonText}），已转为待人工看图`
+                : 'AI 审核暂不可用，已转为待人工看图',
+            }
+          : { type: 'success', text: 'AI 审核通过，请点击「去看图」进行人工确认' }
+      } else if (current.status === 'ai_rejected') {
+        const maxR = current.max_auto_retries ?? 2
+        const detail = current.last_error || reasonText
+        notice = {
+          type: 'error',
+          text: res.parked
+            ? `AI 驳回，已自动重试 ${current.auto_retry_count}/${maxR} 次仍未通过，已停在「AI 驳回」等待人工处理${detail ? `：${detail}` : ''}`
+            : `AI 驳回${detail ? `：${detail}` : ''}`,
+        }
+      } else if (current.last_error) {
+        notice = { type: 'error', text: current.last_error }
+      }
+      break
+    }
+  } finally {
+    callbacks.onReviewLoopChange(generated.id, null)
+  }
+
+  return { item: current, notice }
 }
