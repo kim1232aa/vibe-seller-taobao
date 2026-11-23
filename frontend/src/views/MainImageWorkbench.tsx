@@ -89,9 +89,15 @@ export function MainImageWorkbench({
 
   // AbortController ref for in-flight queries
   const abortCtrlRef = useRef<AbortController | null>(null)
+  const requestIdRef = useRef(0)
 
   // Reset filter/selection when switching stores
   useEffect(() => {
+    if (abortCtrlRef.current) {
+      abortCtrlRef.current.abort()
+    }
+    setItems([])
+    setLastScannedAt(null)
     setSelectedIds(new Set())
     setStatusFilter('all')
     setSearchQuery('')
@@ -107,6 +113,7 @@ export function MainImageWorkbench({
     }
     const ctrl = new AbortController()
     abortCtrlRef.current = ctrl
+    const currentRequestId = ++requestIdRef.current
 
     try {
       setLoading(true)
@@ -115,8 +122,9 @@ export function MainImageWorkbench({
       const res = await main34Api.getItems(store.id, {
         status: targetFilter !== 'all' ? targetFilter : undefined,
         q: targetQuery || undefined,
+        signal: ctrl.signal,
       })
-      if (!ctrl.signal.aborted && res) {
+      if (currentRequestId === requestIdRef.current && !ctrl.signal.aborted && res) {
         if (Array.isArray(res.items)) {
           setItems(res.items)
         }
@@ -128,13 +136,13 @@ export function MainImageWorkbench({
         }
       }
     } catch (err: unknown) {
-      if (!ctrl.signal.aborted) {
+      if (currentRequestId === requestIdRef.current && !ctrl.signal.aborted) {
         console.error('Failed to load 3:4 workbench data:', err)
         const msg = err instanceof Error ? err.message : String(err)
         setBannerNotice({ type: 'error', text: msg })
       }
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (currentRequestId === requestIdRef.current && !ctrl.signal.aborted) {
         setLoading(false)
       }
     }
@@ -257,11 +265,23 @@ export function MainImageWorkbench({
       const res = await main34Api.readback(store.id, item.item_id, {
         candidate_id: candidate?.candidate_id || candidate?.id,
       })
-      if (res && res.readback_status === 'mismatch') {
-        setBannerNotice({
-          type: 'error',
-          text: res.writeback?.error || t('mainImageWorkbench.honest.readbackFailedDesc', '千牛页面读取到的图片与上传候选图不一致或未生效，已保留现场证据，禁止自动重复上传以防损坏商品数据。'),
-        })
+      if (res) {
+        if (res.gate_resolution === 'human_required' || res.readback_status === 'not_run') {
+          setBannerNotice({
+            type: 'info',
+            text: res.gate?.detail || res.writeback?.error || t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要人工确认或千牛接口未接入，请手动核对或下载图片处理。'),
+          })
+        } else if (res.readback_status === 'mismatch') {
+          setBannerNotice({
+            type: 'error',
+            text: res.writeback?.error || t('mainImageWorkbench.honest.readbackFailedDesc', '千牛页面读取到的图片与上传候选图不一致或未生效，已保留现场证据，禁止自动重复上传以防损坏商品数据。'),
+          })
+        } else if (res.readback_status === 'matched') {
+          setBannerNotice({
+            type: 'success',
+            text: t('mainImageWorkbench.status.done', '已完成'),
+          })
+        }
       }
       await loadData()
     } catch (err: unknown) {
@@ -340,10 +360,11 @@ export function MainImageWorkbench({
     { key: 'readback_failed', label: t('mainImageWorkbench.filters.readback_failed', '失败') },
   ]
 
-  // 8. lastScannedText uses response last_scanned_at first
+  // 8. lastScannedText uses response last_scanned_at first, falling back to '未盘点' (never store.updated_at)
   const lastScannedText = useMemo(() => {
-    return formatDate(lastScannedAt || store.updated_at)
-  }, [lastScannedAt, store.updated_at])
+    if (lastScannedAt) return formatDate(lastScannedAt)
+    return t('mainImageWorkbench.lastScannedNever', '未盘点')
+  }, [lastScannedAt, t])
 
   const renderStatusBadge = (item: Main34Item) => {
     // 2. Persisted gate_resolution check instead of volatile state

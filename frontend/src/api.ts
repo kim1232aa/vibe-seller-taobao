@@ -71,12 +71,21 @@ const jsonInit = (method: string, body?: unknown): RequestInit => ({
 async function request(
   url: string,
   init: RequestInit,
-  opts?: RequestOptions,
+  opts?: RequestOptions & { signal?: AbortSignal },
 ) {
   const ms = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const ctrl = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, ms)
+
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      ctrl.abort()
+    } else {
+      opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+    }
+  }
+
   try {
     // The deadline covers the body too: a server can send headers and
     // then stall mid-body.
@@ -110,15 +119,15 @@ function reportFailure(url: string, method: string, kind: string, ms: number) {
 }
 
 export const api = {
-  get: (url: string, opts?: RequestOptions) =>
+  get: (url: string, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, { credentials: 'include' }, opts),
-  post: (url: string, body?: unknown, opts?: RequestOptions) =>
+  post: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('POST', body), opts),
-  put: (url: string, body?: unknown, opts?: RequestOptions) =>
+  put: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('PUT', body), opts),
-  patch: (url: string, body?: unknown, opts?: RequestOptions) =>
+  patch: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('PATCH', body), opts),
-  del: (url: string, opts?: RequestOptions) =>
+  del: (url: string, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, { method: 'DELETE', credentials: 'include' }, opts),
 }
 
@@ -176,7 +185,7 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
 export const main34Api = {
   getItems: (
     storeId: string,
-    params?: { status?: string; q?: string; limit?: number; offset?: number },
+    params?: { status?: string; q?: string; limit?: number; offset?: number; signal?: AbortSignal },
   ): Promise<WorkbenchListResponse> => {
     const qs = new URLSearchParams()
     if (params?.status && params.status !== 'all') qs.set('status', params.status)
@@ -184,7 +193,7 @@ export const main34Api = {
     if (params?.limit !== undefined) qs.set('limit', String(params.limit))
     if (params?.offset !== undefined) qs.set('offset', String(params.offset))
     const query = qs.toString() ? `?${qs.toString()}` : ''
-    return api.get(`/api/stores/${storeId}/main-3-4/items${query}`)
+    return api.get(`/api/stores/${storeId}/main-3-4/items${query}`, { signal: params?.signal })
   },
   scan: (storeId: string, items: unknown[] = []): Promise<ScanResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/scan`, { items }),
@@ -232,4 +241,3 @@ export const main34Api = {
   ): Promise<WritebackActionResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
 }
-

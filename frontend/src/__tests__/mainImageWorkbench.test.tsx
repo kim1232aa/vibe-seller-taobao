@@ -114,7 +114,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     vi.restoreAllMocks()
   })
 
-  it('the tab is hidden for a non-taobao store and shown for a taobao store (including platform_countries and case-insensitivity), and switching from scheduled to main_image works', () => {
+  it('the tab is hidden for a non-taobao store and shown for a taobao store (including platform_countries and case-insensitivity), and switching from scheduled to main_image mounts workbench', async () => {
     // 1. Non-taobao store (e.g. Amazon)
     const amazonStore = makeStore({
       id: 'store-amazon',
@@ -144,6 +144,14 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     })
 
     const setTaskSubTabMock = vi.fn()
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'store-tb',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: null,
+      counts: {},
+      items: [],
+    })
 
     rerender(
       wrap(
@@ -164,6 +172,30 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     // 3. Click "主图补齐" from "scheduled" tab -> must call setTaskSubTab('onetime')
     fireEvent.click(mainTabBtn)
     expect(setTaskSubTabMock).toHaveBeenCalledWith('onetime')
+
+    // 4. Re-render with controlled taskSubTab="onetime" to confirm workbench mounts
+    rerender(
+      wrap(
+        <TasksView
+          {...BASE_TASKSVIEW_PROPS}
+          selectedStore={taobaoStore}
+          stores={[taobaoStore]}
+          taskSubTab="onetime"
+          setTaskSubTab={setTaskSubTabMock}
+        />,
+      ),
+    )
+
+    // Click "主图补齐" to ensure active tab
+    fireEvent.click(screen.getByRole('button', { name: '主图补齐' }))
+
+    await waitFor(() => {
+      // MainImageWorkbench is mounted: search placeholder and rescan button present
+      expect(screen.getByPlaceholderText('搜索：商品名 / 商品ID')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /重新盘点/ })).toBeInTheDocument()
+      // Never scanned store displays "未盘点"
+      expect(screen.getByText(/未盘点/)).toBeInTheDocument()
+    })
   })
 
   it('confirming a candidate does not trigger the writeback request', async () => {
@@ -289,7 +321,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     render(wrap(<MainImageWorkbench store={store} />))
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: undefined, q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: undefined, q: undefined }))
     })
 
     // Click stat card "缺 3:4" -> maps to M14 status "missing_3_4"
@@ -297,7 +329,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     fireEvent.click(missingCard)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'missing_3_4', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: 'missing_3_4', q: undefined }))
     })
 
     // Click filter button "AI 驳回" -> maps to M14 status "ai_rejected"
@@ -305,7 +337,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     fireEvent.click(aiRejectedBtn)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'ai_rejected', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: 'ai_rejected', q: undefined }))
     })
 
     // Click stat card "待人工看图" -> maps to M14 status "pending_human_review"
@@ -313,7 +345,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     fireEvent.click(pendingHumanCard)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'pending_human_review', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: 'pending_human_review', q: undefined }))
     })
 
     // Click filter button "已完成" -> maps to M14 status "done"
@@ -321,7 +353,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     fireEvent.click(doneBtn)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'done', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: 'done', q: undefined }))
     })
 
     // Click stat card "回读失败" -> maps to M14 status "readback_failed"
@@ -329,7 +361,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     fireEvent.click(readbackFailedCard)
 
     await waitFor(() => {
-      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', { status: 'readback_failed', q: undefined })
+      expect(getItemsSpy).toHaveBeenCalledWith('tb-2', expect.objectContaining({ status: 'readback_failed', q: undefined }))
     })
   })
 
@@ -346,7 +378,7 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
       status: 'pending_writeback',
       auto_retry_count: 0,
       max_auto_retries: 2,
-      last_error: 'Qianniu slider captcha requires manual intervention',
+      last_error: null,
       last_scanned_at: new Date().toISOString(),
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -397,11 +429,37 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     }
 
     vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
+    const writebackSpy = vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      gate: {
+        code: 'SLIDER_CAPTCHA',
+        resolution: 'human_required',
+        detail: 'Qianniu slider captcha requires manual intervention',
+        download_url: '/api/stores/tb-3/main-3-4/candidates/cand-999/download',
+        manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+      },
+      download_url: '/api/stores/tb-3/main-3-4/candidates/cand-999/download',
+      manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+      writeback: mockItem.latest_writeback,
+      item: mockItem,
+    })
 
     render(wrap(<MainImageWorkbench store={store} />))
 
     await waitFor(() => {
       expect(screen.getByText('男士加绒保暖连帽衫')).toBeInTheDocument()
+    })
+
+    // Click writeback button to exercise handleWriteback
+    const writebackBtn = screen.getByTestId('action-writeback-btn')
+    fireEvent.click(writebackBtn)
+
+    await waitFor(() => {
+      expect(writebackSpy).toHaveBeenCalledWith('tb-3', 'item-999', { candidate_id: 'cand-999' })
+      // Visible banner appears from gate.detail
+      expect(screen.getByText('Qianniu slider captcha requires manual intervention')).toBeInTheDocument()
     })
 
     // Must be rendered as "待补图" status badge
@@ -415,6 +473,114 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
     // Manual intervention links must be present
     expect(screen.getByText('下载图片')).toBeInTheDocument()
     expect(screen.getByText('打开千牛页面')).toBeInTheDocument()
+  })
+
+  it('handleReadback surfaces human_required / not_run notice instead of pretending it completed', async () => {
+    const store = makeStore({ id: 'tb-r', name: 'TB Store Readback', platforms: ['taobao'] })
+
+    const mockItemPendingPublish: Main34Item = {
+      id: 'm-pub',
+      store_id: 'tb-r',
+      item_id: 'item-pub-1',
+      title: '高支纯棉商务长袖衬衫',
+      source_images: ['https://example.com/shirt.jpg'],
+      current_3_4_images: [],
+      status: 'pending_publish',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-pub',
+        item_id: 'item-pub-1',
+        task_id: null,
+        image_path: '/tasks/t4/shirt_3x4.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: null,
+        human_review: { decision: 'approve' },
+        download_url: '/api/stores/tb-r/main-3-4/candidates/cand-pub/download',
+        created_at: new Date().toISOString(),
+      },
+      latest_writeback: {
+        writeback_id: 'wb-pub',
+        candidate_id: 'cand-pub',
+        before_snapshot: {},
+        after_snapshot: {},
+        status: 'pending_publish',
+        gate_resolution: 'resolved',
+        gate_code: null,
+        download_url: '/api/stores/tb-r/main-3-4/candidates/cand-pub/download',
+        manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+        auto_reupload_allowed: true,
+        error: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    }
+
+    const mockResponse: WorkbenchListResponse = {
+      store_id: 'tb-r',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+      },
+      items: [mockItemPendingPublish],
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
+
+    // Mock M14 real readback response when contract is unverified: gate_resolution='human_required', readback_status='not_run'
+    const readbackSpy = vi.spyOn(main34Api, 'readback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: false,
+      gate: {
+        code: 'UNVERIFIED_SESSION',
+        resolution: 'human_required',
+        detail: 'Qianniu writeback route is unverified; download candidate image and upload manually',
+        download_url: '/api/stores/tb-r/main-3-4/candidates/cand-pub/download',
+        manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+      },
+      download_url: '/api/stores/tb-r/main-3-4/candidates/cand-pub/download',
+      manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+      writeback: null,
+      item: mockItemPendingPublish,
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    await waitFor(() => {
+      expect(screen.getByText('高支纯棉商务长袖衬衫')).toBeInTheDocument()
+    })
+
+    // Inline pendingPublishNotice must be visible in table row
+    expect(screen.getByText(/已在千牛素材位落位，请前往千牛页面点击「发布」/)).toBeInTheDocument()
+
+    // Click "已发布，验证回读"
+    const readbackBtn = screen.getByTestId('action-publish-btn')
+    fireEvent.click(readbackBtn)
+
+    await waitFor(() => {
+      expect(readbackSpy).toHaveBeenCalledWith('tb-r', 'item-pub-1', { candidate_id: 'cand-pub' })
+      // Crucial: User sees the gate.detail banner explaining that readback could not run
+      expect(
+        screen.getByText('Qianniu writeback route is unverified; download candidate image and upload manually'),
+      ).toBeInTheDocument()
+    })
+
+    // Item must still NOT be marked as completed in status badge
+    expect(screen.getByTestId('item-status-badge')).not.toHaveTextContent('已完成')
   })
 
   it('NEEDS_HUMAN AI verdict does NOT render as pass, empty AI review displays unreviewed notice, and completed item view is read-only', async () => {
@@ -461,6 +627,19 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
       latest_writeback: null,
     }
 
+    // Item with completely empty AI review (ai_review: null)
+    const mockItemEmptyReview: Main34Item = {
+      ...mockItemNeedsHuman,
+      id: 'm-empty',
+      item_id: 'item-empty-1',
+      title: '纯手工编织羊绒围巾',
+      latest_candidate: {
+        ...mockItemNeedsHuman.latest_candidate!,
+        candidate_id: 'cand-empty',
+        ai_review: null,
+      },
+    }
+
     const mockResponse: WorkbenchListResponse = {
       store_id: 'tb-4',
       supported: true,
@@ -470,11 +649,11 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
         missing_3_4: 0,
         generating: 0,
         ai_rejected: 0,
-        pending_human_review: 1,
+        pending_human_review: 2,
         pending_writeback: 0,
         readback_failed: 0,
       },
-      items: [mockItemNeedsHuman],
+      items: [mockItemNeedsHuman, mockItemEmptyReview],
     }
 
     vi.spyOn(main34Api, 'getItems').mockResolvedValue(mockResponse)
@@ -483,23 +662,25 @@ describe('Main 3:4 Workbench Frontend (Aligned with M14)', () => {
 
     await waitFor(() => {
       expect(screen.getByText('高档真丝提花旗袍连衣裙')).toBeInTheDocument()
+      expect(screen.getByText('纯手工编织羊绒围巾')).toBeInTheDocument()
     })
 
-    // In the table row, it must render "AI：需要人工检查", NOT "AI：通过"
-    expect(screen.getByText('AI：需要人工检查')).toBeInTheDocument()
+    // 1. In table row, needs_human renders "AI：需要人工检查", NOT "AI：通过"
+    expect(screen.getAllByText('AI：需要人工检查').length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByText('AI：通过')).toBeNull()
 
-    // Open human review modal
-    fireEvent.click(screen.getByTestId('action-review-btn'))
+    // 2. Open modal for empty review item -> must display "未执行 AI 审核，需人工核对", NO fake check bullets
+    const reviewBtns = screen.getAllByTestId('action-review-btn')
+    fireEvent.click(reviewBtns[1]) // click empty review item
 
-    // In the modal, must show "AI 审核：需要人工检查", NOT "AI 审核：通过"
-    expect(screen.getByText('AI 审核：需要人工检查')).toBeInTheDocument()
-    expect(screen.queryByText('AI 审核：通过')).toBeNull()
+    expect(screen.getByText('未执行 AI 审核，需人工核对')).toBeInTheDocument()
+    // Must NOT render affirmative checks
+    expect(screen.queryByText('✓')).toBeNull()
 
     // Close modal
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
 
-    // Now test a completed item (status: 'done')
+    // 3. Completed item (status: 'done') view is read-only
     const mockItemDone: Main34Item = {
       ...mockItemNeedsHuman,
       id: 'm-done',
