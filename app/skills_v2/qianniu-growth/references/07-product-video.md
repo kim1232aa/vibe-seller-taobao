@@ -54,8 +54,8 @@ python3 .claude/skills/qianniu-growth/scripts/video_carousel.py \
 
 1. **暂存文件**：将 `{item_id}.mp4` 放入每店下载目录 `~/.vibe-seller/downloads/<slug>/`（确保浏览器进程有权读取，见 `browser-harness` 上传规范）。
 2. **清理干扰覆盖层**：进入商品 v2 编辑页，按 `Esc` 关闭提示浮层，并用 `js(...)` 隐藏悬浮手机预览 iframe 及第三方扩展高亮层。
-3. **定位视频槽**：若「上传视频 / 选择视频」槽位因虚拟滚动未挂载，分段向下滚动触发渲染；点击空白视频槽（`emptyVideo` 态）打开「选择视频」弹窗（内嵌 `sucai.wangpu.taobao.com` 跨域 iframe）。
-4. **上传并刷新素材网格**：在 `sucai.wangpu.taobao.com` iframe 内通过 `DOM.setFileInputFiles` / `setInputFiles` 上传 MP4；上传完成后**素材列表网格不会自动刷新，必须 reload 该 iframe** 才能看到新视频卡片。
+3. **定位视频槽**：若「上传视频 / 选择视频」槽位因虚拟滚动未挂载，分段向下滚动触发渲染；点击空白视频槽（`emptyVideo` 态）打开「选择视频」弹窗（内嵌 `market.m.taobao.com/app/crs-qn/sucai-selector-ng/` 跨域 iframe；旧域名 `sucai.wangpu.taobao.com` 已于 2026-11-24 核验过期，仅作历史注记）。
+4. **上传并刷新素材网格**：在 `sucai-selector-ng` iframe 内通过 `DOM.setFileInputFiles` / `setInputFiles` 上传 MP4；上传完成后**素材列表网格不会自动刷新，必须 reload 该 iframe** 才能看到新视频卡片。
 5. **CDP 真实鼠标选中并确认**：使用 CDP 真实点击（`click_at_xy` / Playwright 鼠标点击）选中新视频卡片本体（直接勾选隐藏 checkbox 无效）→ 点击「确认上传(1)」；若弹出智能剪辑提示，选「无需优化，直接上传」。
 6. **绑定后立刻无缝提交**：确认视频封面落入编辑页视频槽后，**在同一运行链路内立刻点击「提交宝贝信息」**（视频绑定仅存在于当前表单内存态，刷新或重载即丢失）。
 7. **验收与写回台账**：确认 `success.htm` 中「缺少商品视频」检测项已消失，重载编辑页复核视频槽已呈已绑定预览态，再用 `.claude/skills/qianniu-growth/scripts/quality_score_parser.py ledger-upsert` 更新台账 `video_status=uploaded`。
