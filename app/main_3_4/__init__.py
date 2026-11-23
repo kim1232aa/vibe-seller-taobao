@@ -1,5 +1,12 @@
 """Domain layer for the Taobao/Tmall 3:4 main-image workbench."""
 
+from app.main_3_4.orchestrator import (
+    OrchestrationConflictError,
+    OrchestrationError,
+    OrchestrationFailureReason,
+    OrchestrationResult,
+    generate_candidates_for_item,
+)
 from app.main_3_4.qianniu_spec import (
     ALL_SUCAI_ROUTE_SPEC,
     DEFAULT_MANUAL_UPLOAD_URL,
@@ -40,6 +47,27 @@ from app.main_3_4.review import (
     run_ai_review,
     run_vision_review,
 )
+from app.main_3_4.scan_transport import (
+    CdpScanDriver,
+    CdpScanTransport,
+    adapt_scan_driver,
+    scan_store_inventory,
+)
+from app.main_3_4.scanner import (
+    LoginRequiredError,
+    PageShapeUnexpectedError,
+    QianniuScanTransport,
+    ScanError,
+    ScanErrorCode,
+    ScannedPageResult,
+    scan_all_sucai_page,
+)
+from app.main_3_4.source_fetcher import (
+    HttpSourceImageFetcher,
+    SourceFetchError,
+    UnsafeSourceUrlError,
+    validate_source_image_url,
+)
 from app.main_3_4.state import (
     ALLOWED_TRANSITIONS,
     DEFAULT_MAX_AUTO_RETRIES,
@@ -65,6 +93,7 @@ from app.main_3_4.state import (
     submit_for_ai_review,
     transition,
 )
+from app.main_3_4.vision_reviewer import MagpieVisionReviewer
 from app.main_3_4.writeback import (
     AllSucaiWritebackTransport,
     AutomaticReuploadForbiddenError,
@@ -94,19 +123,30 @@ __all__ = [
     'AllSucaiWritebackTransport',
     'AutomaticReuploadForbiddenError',
     'CONSERVATIVE_MAX_BYTES',
+    'CdpScanDriver',
+    'CdpScanTransport',
     'DEFAULT_MANUAL_UPLOAD_URL',
     'DEFAULT_MAX_AUTO_RETRIES',
     'DEFAULT_MAX_BYTES',
     'DeterministicCheckResult',
+    'HttpSourceImageFetcher',
     'HumanDecision',
     'ItemStateSnapshot',
     'LEGACY_UPSTREAM_IFRAME_HOST',
+    'LoginRequiredError',
     'MAX_MAIN_3_4_SLOTS',
     'MIN_HEIGHT',
     'MIN_WIDTH',
     'MODAL_MIN_SIDE_PX',
+    'MagpieVisionReviewer',
     'MeasuredSlotImage',
+    'OrchestrationConflictError',
+    'OrchestrationError',
+    'OrchestrationFailureReason',
+    'OrchestrationResult',
+    'PageShapeUnexpectedError',
     'QianniuItemSnapshot',
+    'QianniuScanTransport',
     'RECOMMENDED_1_1_SIZE',
     'RECOMMENDED_3_4_HEIGHT',
     'RECOMMENDED_3_4_WIDTH',
@@ -115,10 +155,15 @@ __all__ = [
     'RetryDecision',
     'RetryLimitExceededError',
     'ReviewFormat',
+    'ScanError',
+    'ScanErrorCode',
+    'ScannedPageResult',
+    'SourceFetchError',
     'StateTransitionError',
     'TEXT_OVERLAY_POLICY',
     'UPLOAD_PREFIX_MAIN',
     'UPLOAD_PREFIX_MAP',
+    'UnsafeSourceUrlError',
     'VERIFIED_ALL_SUCAI_ROUTE',
     'VERIFIED_MODAL_MAX_BYTES',
     'VERIFIED_SELECTOR_IFRAME_INDEX_PATH',
@@ -139,6 +184,7 @@ __all__ = [
     'WritebackRequest',
     'WritebackStatus',
     'WritebackTransport',
+    'adapt_scan_driver',
     'apply_ai_review',
     'apply_human_review',
     'apply_readback',
@@ -150,14 +196,18 @@ __all__ = [
     'enter_readback',
     'execute_readback',
     'execute_writeback',
+    'generate_candidates_for_item',
     'handle_ai_rejection_retry',
     'mark_pending_publish',
     'parse_vision_response',
     'require_transition',
     'run_ai_review',
     'run_vision_review',
+    'scan_all_sucai_page',
+    'scan_store_inventory',
     'start_generation',
     'submit_for_ai_review',
     'transition',
+    'validate_source_image_url',
     'verify_readback_snapshot',
 ]

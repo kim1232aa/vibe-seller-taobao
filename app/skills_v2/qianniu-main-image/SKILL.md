@@ -57,7 +57,7 @@ requires: [qianniu-shared]
 
 1. **打开列表页**，跑 `qianniu-shared § 4` 关弹窗循环，`js(...)` 确认 `#icestarkNode` 已渲染、行内含目标 `ID:xxx`。
 2. **点 `td[3]` 空位 `.image-empty`** → 弹出「选择图片」弹层，弹层是**跨域 iframe**：`https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index?type=pic&...`（cdp 侧用 `iframe_target('sucai-selector-ng')` 定位）。
-3. **iframe 内点「本地上传」** → 触发 file chooser（`multiple=true`）→ `set_files` / `DOM.setFileInputFiles` 挂载本地 3:4 图（文件先放每店下载目录 `~/.vibe-seller/downloads/<slug>/`）。
+3. **iframe 内点「本地上传」** → 触发 file chooser（`multiple=true`）→ `set_files` / `DOM.setFileInputFiles` 挂载本地 3:4 图（文件先放每店下载目录 `~/.vibe-seller/downloads/<slug>/`；注意：**仅限 AI 助手通过 `browser-use` 手工上传时放 `downloads/`**，若走下方「产品工作台」API 编排生成，文件会落在 `~/.vibe-seller/main_3_4/<slug>/`，两条路径不要混）。
 4. **等待上传结果页**（显示「N 个文件上传成功」）→ 点「完成」回到素材列表。
 5. **必须点图片卡片本体**（点文件名文本无效——只有卡片本体才出勾选态）。选中后按钮从「确定」变为「确定（N）」。
 6. **点「确定（N）」** → 弹层关闭，图落入 `td[3]`，回读为 `img.image-item`，`naturalWidth/naturalHeight` 应为 3:4（如 240×320）。
@@ -98,6 +98,42 @@ requires: [qianniu-shared]
 - [ ] 已点行内「发布」并确认「提交主图修改」弹窗
 - [ ] **整页刷新后**以上三条仍然成立（落位≠生效的兜底验收）
 - [ ] 台账已写回（`item_id`、3:4 张数、发布时间、状态）
+
+## 产品工作台（API 路由与状态机）
+
+除使用 `browser-use` 手动操作页面外，系统提供淘宝/天猫 3:4 主图工作台路由，前缀为 `/api/stores/{store_id}/main-3-4`（非淘宝/天猫店铺一律返回 400）。
+
+### 两条路径的存放目录区别（重要，切勿混淆）
+
+- **路径一（AI 助手用 `browser-use` 手工流程）**：图片放在每店下载目录 `~/.vibe-seller/downloads/<slug>/`，由浏览器文件选择器直接读取。
+- **路径二（产品工作台 `/api/stores/{store_id}/main-3-4/...` 流程）**：编排器 `generate_candidates_for_item` 默认将 3:4 候选图写入 `~/.vibe-seller/main_3_4/<slug>/`（若传入 `task_id` 则写入 `~/.vibe-seller/tasks/<task_id>/main_3_4/`）。候选图下载接口 `GET /candidates/{candidate_id}/download` 通过 `contain_candidate_path` 做路径白名单隔离，**只允许读取 `tasks/`、`stores/`、`main_3_4/` 三个目录**——放在 `downloads/` 下的图片会被工作台下载接口返回 HTTP 400 拒绝。
+
+### 工作台接口清单
+
+| 路由 | 作用 | 返回与失败语义 |
+|---|---|---|
+| `GET /items` | 分页与筛选列表（参数 `status`、`q`、`limit`、`offset`） | 返回 `WorkbenchListResponse`（门店支持性、平台、`counts` 统计、`items` 及最新候选图/回写） |
+| `POST /scan` | 盘点千牛 `all_sucai` 列表并入库 | 注入 CDP 驱动时调用 `QianniuScanTransport` 抓取并入库；也可显式传入 `items` 入库。未注入驱动且无 `items` 时返回 HTTP 200 `ScanResponse(ok=False, gate_resolution='human_required', detail='SCANNER_UNAVAILABLE: ...')`。遇到登录墙或页面结构不符时同样返回 HTTP 200、`ok=False`、`gate_resolution='human_required'`，且 `detail` 以 `LOGIN_REQUIRED:` 或 `PAGE_SHAPE_UNEXPECTED:` 开头，绝不伪装为空成功盘点 |
+| `POST /items/{item_id}/generate` | 触发出图（仅允许 `unscanned` / `missing_3_4`） | 进入 `generating` 后运行 `generate_candidates_for_item`，从 `source_images` 拉取 1:1 原图并零改动扩边为 1440×1920 3:4 JPEG，落盘至 `main_3_4/<slug>/`，成功后状态进入 `ai_reviewing`；类型化失败（如 `no_source_images` / `no_usable_images`）时退回 `missing_3_4` 并记录 `last_error`，返回 HTTP 200 `WorkbenchItemOut`；若商品已在 `generating` 或非可生成状态则返回 `409` |
+| `POST /items/{item_id}/ai-review` | 两层 AI 审核（可选 `auto_retry`） | 先做确定性检验（存在性、格式、≥750×1000、3:4 比例、非空白、≤20MB），通过后再调用视觉审核器（配置 Magpie 时为 `MagpieVisionReviewer`，未配置则为 `None` 并输出 `NEEDS_HUMAN`）。`pass` / `needs_human` 转 `pending_human_review`；`reject` 转 `ai_rejected`。当 `auto_retry=True` 时，自动调用编排器 `allow_retry=True` 重新生成候选图并回到 `ai_reviewing`；**默认最多自动重试 2 次，第 3 次（第 2 次重试后仍不通过）停在 `ai_rejected` 并返回 `parked=True` 等人处理** |
+| `POST /items/{item_id}/retry` | 手动或带上限重试出图 | 支持从 `ai_rejected`、`human_rejected`、`skipped` 回到 `generating`（`automatic=True` 受 2 次上限约束，超限返回 `409`） |
+| `POST /items/{item_id}/human-review` | 人工审核确认或驳回 | 仅 Web UI 真人用户可调用（`ai_bot` 返回 `403`）。`approve` 转 `pending_writeback`，`reject` 转 `human_rejected`。**只记录确认，绝不自动写入千牛** |
+| `POST /items/{item_id}/writeback` | 人工确认后显式点击「补到千牛」 | **类型化闸门**：人工确认后必须再点一次才触发写入；未注入已验证路由 + 已登录店铺会话 + 传输层时，默认返回 `gate_resolution='human_required'`、`gate.code='unverified_writeback_route'`，并给出 `download_url` 与 `manual_upload_url` 供人工上传（不得向用户承诺未验证的自动写回一定可用）。若仅落位未点击行内「发布」确认，则停在 `pending_publish` |
+| `POST /items/{item_id}/readback` | 刷新后只读回读验收 | 重新读取千牛 `td[3] img.image-item` 且绝不自动重传。核对一致转 `done`；**回读不一致默认停止在 `readback_failed`（`auto_reupload_allowed=False`），绝不自动重传** |
+| `GET /candidates/{candidate_id}/download` | 下载或预览候选图（`?attachment=false` 预览） | 受 `contain_candidate_path` 约束，仅放行 `tasks/`、`stores/`、`main_3_4/` 目录内文件 |
+
+### 工作台 14 个状态与业务硬规则
+
+- **14 个状态**：`unscanned` → `missing_3_4` → `generating` → `ai_reviewing` → `ai_rejected` / `pending_human_review` → `human_rejected` / `pending_writeback` → `writing` → `pending_publish` → `readback_checking` → `readback_failed` / `done` / `skipped`。
+- **AI 驳回自动重试规则**：默认自动重试 **2** 次，第 3 次还不通过就停在 `ai_rejected` 等人决策。
+- **人工确认与补图分离**：人工确认（`human-review`）后必须再点击一次「补到千牛」（`writeback`）才写入，且无已验证写回契约时一律返回 `human_required`。
+- **回读不一致规则**：回读发现不一致默认停止在 `readback_failed`，绝不自动重传。
+
+### AI 审核诚实规则与网关接入要点
+
+- **审核模型与禁用清单**：`MagpieVisionReviewer` 默认使用 `auto/gemini-4-hydrogen`。网关实测 `auto/glm-5.3` 和 `auto/deepseek-v4.1-flash` **看不到图**（前者会在文本里承认无法看图，后者会返回结构合法但 `text_seen=[]`、`product=""` 的全空 JSON），两者已在代码 `KNOWN_NON_VISION_MODELS` 中禁用；`auto/grok-4.6` 也能真读图但会把 JSON 包在 ```` ```json ```` 代码围栏里（解析器仅剥离合法围栏，并拒绝从拒绝散文里提取示例 JSON）。
+- **诚实兜底原则**：只要无审核器（`get_vision_reviewer()` 为 `None`）、网关未真正摄入图片（`prompt_tokens < 500`）、模型看不到图、观察字段全空或返回无法解析，结论**必须是 `NEEDS_HUMAN`**，永远不得判为 `PASS`。
+- **网关接入硬要求**：Magpie `base_url` 必须使用 **`https://`**（使用 `http://` 会触发 301 重定向使 `POST` 变成 `GET` 进而 404）；发起请求时必须携带浏览器 `User-Agent`，否则会被边缘防护拦截返回 HTTP 403（error code 1010）。
 
 ## 未验证事项（诚实边界）
 
