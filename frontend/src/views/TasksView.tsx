@@ -20,6 +20,7 @@ import { getUI, hasProgressingTask } from '../taskStates'
 import type { Task, TaskStep, AgentMessage, TodoItem, AuthUser, Profile, Schedule, Store, ConversationItem, StagedAttachment } from '../types'
 import { TaskUsageMeter } from '../components/TaskUsageMeter'
 import { TaskOpenState, TranscriptLoading } from '../components/TaskOpenState'
+import { MainImageWorkbench } from './MainImageWorkbench'
 
 function formatDate(dateStr: string): string {
   const d = new Date(dateStr)
@@ -248,6 +249,10 @@ export function TasksView({
 
   const onetimeTasks = tasks.filter(task => !task.schedule_id)
 
+  const isTaobaoOrTmall = selectedStore?.platforms?.some(p => p === 'taobao' || p === 'tmall') ?? false
+  const [isMainImageTabSelected, setIsMainImageTabSelected] = useState(false)
+  const isMainImageTab = isMainImageTabSelected && isTaobaoOrTmall && taskSubTab !== 'scheduled'
+
   // Mobile drill-down: the list and detail are separate full-screen
   // steps. Show detail (task or schedule) full-width and hide the list
   // once something is selected; otherwise the list fills the screen.
@@ -257,11 +262,12 @@ export function TasksView({
   const openingTask = taskLoad && (selectedTask?.id !== taskLoad.taskId || taskLoad.error != null) ? taskLoad : null
   // The header is up; its transcript is still on the way.
   const loadingTranscript = !!taskLoad && !openingTask
-  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask)
+  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask || (isMainImageTab && isTaobaoOrTmall))
   const onMobileBack = () => {
     // The opening / failed-to-open pane is route state: leave the route.
     if (openingTask) onLeaveTaskLoad?.()
     else if (selectedTask) setSelectedTask(null)
+    else if (isMainImageTab) setIsMainImageTabSelected(false)
     // A schedule detail is route state too: leave to ITS scope's list.
     else closeSchedule()
   }
@@ -280,35 +286,66 @@ export function TasksView({
                   )}
                   <h2 className="font-semibold truncate">{taskPanelTitle}</h2>
                 </div>
-                <button
-                  onClick={taskSubTab === 'onetime' ? openCreateModal : () => setShowCreateSchedule(true)}
-                  className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 flex items-center gap-1"
-                >
-                  <span className="text-base leading-none">+</span> {taskSubTab === 'onetime' ? t('tasks.newTask') : t('schedules.newSchedule')}
-                </button>
+                {!isMainImageTab && (
+                  <button
+                    onClick={taskSubTab === 'onetime' ? openCreateModal : () => setShowCreateSchedule(true)}
+                    className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 flex items-center gap-1"
+                  >
+                    <span className="text-base leading-none">+</span> {taskSubTab === 'onetime' ? t('tasks.newTask') : t('schedules.newSchedule')}
+                  </button>
+                )}
               </div>
               <div data-tour="task-type" className="flex bg-gray-100 rounded-lg p-0.5 mb-2">
                 <button
-                  onClick={() => { setTaskSubTab('onetime'); setSelectedSchedule(null) }}
-                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${taskSubTab === 'onetime' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
+                  onClick={() => { setIsMainImageTabSelected(false); setTaskSubTab('onetime'); setSelectedSchedule(null) }}
+                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${!isMainImageTab && taskSubTab === 'onetime' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
                 >
                   {t('schedules.oneTimeTasks')}
                 </button>
+                {isTaobaoOrTmall && (
+                  <button
+                    onClick={() => {
+                      setIsMainImageTabSelected(true)
+                      setSelectedTask(null)
+                      setSelectedSchedule(null)
+                    }}
+                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${isMainImageTab ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
+                  >
+                    {t('mainImageWorkbench.tabTitle', '主图补齐')}
+                  </button>
+                )}
                 <button
-                  onClick={() => setTaskSubTab('scheduled')}
-                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${taskSubTab === 'scheduled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
+                  onClick={() => { setIsMainImageTabSelected(false); setTaskSubTab('scheduled') }}
+                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${!isMainImageTab && taskSubTab === 'scheduled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
                 >
                   {t('schedules.scheduledTasks')}
                 </button>
               </div>
             </div>
-            {showAllTasks && taskSubTab === 'onetime' && (
+            {showAllTasks && !isMainImageTab && taskSubTab === 'onetime' && (
               <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 text-[11px] leading-snug text-amber-900">
                 {t('tasks.allStoresHint')}
               </div>
             )}
             <div className="flex-1 overflow-y-auto">
-              {taskSubTab === 'onetime' ? (
+              {isMainImageTab && isTaobaoOrTmall && selectedStore ? (
+                <div className="p-4 space-y-3">
+                  <div className="p-3 bg-indigo-50/70 rounded-lg border border-indigo-100 text-xs text-indigo-900">
+                    <div className="font-medium mb-1">{t('mainImageWorkbench.guideTitle', '3:4 主图补齐流程')}</div>
+                    <ol className="list-decimal list-inside space-y-1 text-indigo-700">
+                      <li>{t('mainImageWorkbench.step1', '缺图盘点')}</li>
+                      <li>{t('mainImageWorkbench.step2', '生成 3:4 主图')}</li>
+                      <li>{t('mainImageWorkbench.step3', 'AI 智能审核')}</li>
+                      <li>{t('mainImageWorkbench.step4', '人工看图确认')}</li>
+                      <li>{t('mainImageWorkbench.step5', '补到千牛商品')}</li>
+                      <li>{t('mainImageWorkbench.step6', '千牛回读验证')}</li>
+                    </ol>
+                  </div>
+                  <div className="text-xs text-gray-500 leading-relaxed">
+                    {t('mainImageWorkbench.guideHint', '请在右侧工作台管理商品主图缺失与补齐状态。')}
+                  </div>
+                </div>
+              ) : taskSubTab === 'onetime' ? (
                 tasksLoading ? (
                   <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
                     <div className="w-6 h-6 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-3" />
@@ -401,6 +438,18 @@ export function TasksView({
         )}
         {openingTask ? (
           <TaskOpenState error={openingTask.error} onRetry={onRetryTaskLoad} />
+        ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
+          <MainImageWorkbench
+            store={selectedStore}
+            onOpenTask={(taskId) => {
+              const t = tasks.find(x => x.id === taskId)
+              if (t) {
+                setIsMainImageTabSelected(false)
+                setTaskSubTab('onetime')
+                selectTask(t)
+              }
+            }}
+          />
         ) : selectedSchedule && !selectedTask ? (
           <ScheduleDetailView
             schedule={selectedSchedule}

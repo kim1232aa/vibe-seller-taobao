@@ -428,3 +428,134 @@ export interface StoreEmailLink {
   watermark_date: string | null
   last_polled_at: string | null
 }
+
+// ─── 3:4 Main Image Workbench (Design §5, §9) ─────────
+export type Main34ItemStatus =
+  | 'missing'
+  | 'generating'
+  | 'ai_reviewing'
+  | 'ai_rejected'
+  | 'pending_human'
+  | 'human_rejected'
+  | 'pending_writeback'
+  | 'writing_back'
+  | 'staged_pending_publish'
+  | 'reading_back'
+  | 'completed'
+  | 'readback_failed'
+
+export interface Main34AiReview {
+  passed: boolean
+  confidence?: number
+  reasons: string[]
+  reject_reason?: string
+}
+
+export interface Main34HumanReview {
+  action: 'approve' | 'reject'
+  note?: string
+  reviewed_at?: string
+}
+
+export interface Main34Candidate {
+  id: string
+  item_id: string
+  task_id?: string
+  image_path?: string
+  image_url?: string
+  prompt_version?: string
+  model?: string
+  reference_images?: string[]
+  ai_review?: Main34AiReview | null
+  human_review?: Main34HumanReview | null
+  created_at: string
+}
+
+export interface Main34Writeback {
+  id: string
+  candidate_id: string
+  item_id: string
+  status: 'pending_writeback' | 'writing_back' | 'staged_pending_publish' | 'completed' | 'readback_failed' | 'HUMAN_REQUIRED'
+  before_snapshot?: string | null
+  after_snapshot?: string | null
+  error?: string | null
+  evidence?: string | null
+  created_at: string
+}
+
+export interface Main34Item {
+  id: string
+  store_id: string
+  item_id: string
+  title: string
+  source_images: string[]
+  current_3_4_images: string[]
+  status: Main34ItemStatus
+  last_scanned_at?: string | null
+  candidates?: Main34Candidate[]
+  current_candidate?: Main34Candidate | null
+  latest_writeback?: Main34Writeback | null
+  reject_reason?: string | null
+  error?: string | null
+  task_id?: string | null
+}
+
+export interface Main34Counts {
+  all?: number
+  missing: number
+  generating: number
+  ai_rejected: number
+  pending_human: number
+  pending_writeback: number
+  readback_failed: number
+  completed?: number
+}
+
+export interface Main34ItemsResponse {
+  items: Main34Item[]
+  counts: Main34Counts
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface Main34ScanResponse {
+  ok: boolean
+  scanned_count?: number
+  missing_count?: number
+  message?: string
+}
+
+export interface Main34CandidateResponse {
+  ok: boolean
+  candidate?: Main34Candidate
+  item?: Main34Item
+  task_id?: string
+}
+
+export interface Main34HumanReviewResponse {
+  ok: boolean
+  candidate_id: string
+  item_id: string
+  status: Main34ItemStatus
+}
+
+export interface Main34WritebackResponse {
+  ok: boolean
+  writeback_id?: string
+  status: 'pending_writeback' | 'writing_back' | 'staged_pending_publish' | 'completed' | 'readback_failed' | 'HUMAN_REQUIRED'
+  error?: string | null
+  evidence?: string | null
+}
+
+export interface Main34ReadbackResponse {
+  ok: boolean
+  writeback_id?: string
+  status: 'completed' | 'readback_failed'
+  matched: boolean
+  before_snapshot?: string | null
+  after_snapshot?: string | null
+  error?: string | null
+  evidence?: string | null
+}
+

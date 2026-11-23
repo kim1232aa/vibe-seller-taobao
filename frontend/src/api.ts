@@ -3,7 +3,16 @@
 // `auth:expired` event so any view/button that hits an expired
 // session redirects to the login screen — no per-caller handling
 // needed (App.tsx listens once and clears auth state).
-import type { ApiToken, CreatedApiToken } from './types'
+import type {
+  ApiToken,
+  CreatedApiToken,
+  Main34ItemsResponse,
+  Main34ScanResponse,
+  Main34CandidateResponse,
+  Main34HumanReviewResponse,
+  Main34WritebackResponse,
+  Main34ReadbackResponse,
+} from './types'
 import {
   DEFAULT_TIMEOUT_MS, RequestTimeoutError, type RequestOptions,
 } from './lib/requestDeadline'
@@ -158,3 +167,55 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
   const r = await fetch(`/api/attachments/${taskId}`, { method: 'POST', body: form, credentials: 'include' })
   if (!r.ok) throw new Error(`upload failed (${r.status})`)
 }
+
+// ─── 3:4 Main Image Workbench API (M14 / Design §9) ───
+// Note: Backend routes are specified by design §9 / M14 contract.
+// Interface shape subject to final calibration against M14 backend router.
+export const main34Api = {
+  getItems: (
+    storeId: string,
+    params?: { status?: string; q?: string; limit?: number; offset?: number },
+  ): Promise<Main34ItemsResponse> => {
+    const qs = new URLSearchParams()
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit))
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset))
+    const query = qs.toString() ? `?${qs.toString()}` : ''
+    return api.get(`/api/stores/${storeId}/main-3-4/items${query}`)
+  },
+  scan: (storeId: string): Promise<Main34ScanResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan`),
+  generateCandidate: (
+    storeId: string,
+    itemId: string,
+  ): Promise<Main34CandidateResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/candidates`),
+  batchGenerate: (
+    storeId: string,
+    itemIds: string[],
+  ): Promise<{ ok: boolean; count: number }> =>
+    api.post(`/api/stores/${storeId}/main-3-4/candidates/batch`, { item_ids: itemIds }),
+  reviewCandidate: (
+    storeId: string,
+    candidateId: string,
+  ): Promise<{ ok: boolean }> =>
+    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/review`),
+  submitHumanReview: (
+    storeId: string,
+    candidateId: string,
+    payload: { action: 'approve' | 'reject'; note?: string },
+  ): Promise<Main34HumanReviewResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/human`, payload),
+  writeback: (
+    storeId: string,
+    candidateId: string,
+  ): Promise<Main34WritebackResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/writeback`),
+  readback: (
+    storeId: string,
+    writebackId: string,
+  ): Promise<Main34ReadbackResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/writebacks/${writebackId}/readback`),
+}
+
