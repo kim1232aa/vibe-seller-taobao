@@ -20,14 +20,15 @@ import { getUI, hasProgressingTask } from '../taskStates'
 import type { Task, TaskStep, AgentMessage, TodoItem, AuthUser, Profile, Schedule, Store, ConversationItem, StagedAttachment } from '../types'
 import { TaskUsageMeter } from '../components/TaskUsageMeter'
 import { TaskOpenState, TranscriptLoading } from '../components/TaskOpenState'
-import { MainImageWorkbench } from './MainImageWorkbench'
-
-function formatDate(dateStr: string): string {
-  const d = new Date(dateStr)
-  if (isNaN(d.getTime())) return '--'
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
+import {
+  TasksViewSubTabs,
+  MainImageWorkbenchGuide,
+  StoreMainImageWorkbenchPane,
+} from '../components/mainImageWorkbenchGuide/MainImageWorkbenchGuide'
+import {
+  formatTasksDate as formatDate,
+  useTasksViewNavigation,
+} from '../components/mainImageWorkbenchGuide/guideHelpers'
 
 export interface TasksViewProps {
   isMobile: boolean
@@ -57,53 +58,29 @@ export interface TasksViewProps {
   chatDraft: DraftStore
   chatAttachments: StagedAttachment[]
   setChatAttachments: React.Dispatch<React.SetStateAction<StagedAttachment[]>>
-  debugMode: boolean
-  setDebugMode: React.Dispatch<React.SetStateAction<boolean>>
-  profiles: Profile[]
-  selectedProfileId: string
-  setSelectedProfileId: (id: string) => void
-  currentUser: AuthUser
-  showAllTasks: boolean
-  // Callbacks
-  openCreateModal: () => void
-  selectTask: (task: Task) => void
-  // Header actions: each rejects when the server did not carry it out,
-  // so the view can say so (see useTaskAction).
-  stopAgent: () => Promise<void> | void
-  retryTask: (taskId: string) => Promise<void> | void
-  continueTask: (taskId: string) => Promise<void> | void
-  deleteTask: (taskId: string) => void
+  debugMode: boolean; setDebugMode: React.Dispatch<React.SetStateAction<boolean>>
+  profiles: Profile[]; selectedProfileId: string; setSelectedProfileId: (id: string) => void
+  currentUser: AuthUser; showAllTasks: boolean
+  openCreateModal: () => void; selectTask: (task: Task) => void
+  stopAgent: () => Promise<void> | void; retryTask: (taskId: string) => Promise<void> | void
+  continueTask: (taskId: string) => Promise<void> | void; deleteTask: (taskId: string) => void
   selectAnswer: (questionText: string, answer: string) => void
-  toggleOtherInput: (questionText: string) => void
-  setOtherAnswer: (questionText: string, text: string) => void
+  toggleOtherInput: (questionText: string) => void; setOtherAnswer: (questionText: string, text: string) => void
   submitAllAnswers: (overrideAnswers?: Record<string, string>) => void
   submitImageDecision: (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[]) => void
-  /** Sends the composer's draft; rejects when the server did not accept it. */
   sendChatMessage: () => Promise<void> | void
   setSelectedTask: React.Dispatch<React.SetStateAction<Task | null>>
   setTasks: React.Dispatch<React.SetStateAction<Task[]>>
-  setEditingProfile: (p: Profile | undefined) => void
-  setShowProfileModal: (v: boolean) => void
+  setEditingProfile: (p: Profile | undefined) => void; setShowProfileModal: (v: boolean) => void
   questionBannerRef: React.RefObject<HTMLDivElement | null>
-  // Schedule props
-  taskSubTab: 'onetime' | 'scheduled'
-  setTaskSubTab: (tab: 'onetime' | 'scheduled') => void
-  schedules: Schedule[]
-  selectedSchedule: Schedule | null
-  scheduleTasks: Task[]
-  showCreateSchedule: boolean
-  setShowCreateSchedule: (v: boolean) => void
-  selectSchedule: (schedule: Schedule) => void
-  deleteSchedule: (id: string) => void
-  toggleSchedulePause: (id: string, isActive: boolean) => void
-  triggerSchedule: (id: string) => void
-  replanSchedule: (id: string) => void
+  taskSubTab: 'onetime' | 'scheduled'; setTaskSubTab: (tab: 'onetime' | 'scheduled') => void
+  schedules: Schedule[]; selectedSchedule: Schedule | null; scheduleTasks: Task[]
+  showCreateSchedule: boolean; setShowCreateSchedule: (v: boolean) => void
+  selectSchedule: (schedule: Schedule) => void; deleteSchedule: (id: string) => void
+  toggleSchedulePause: (id: string, isActive: boolean) => void; triggerSchedule: (id: string) => void; replanSchedule: (id: string) => void
   setSelectedSchedule: React.Dispatch<React.SetStateAction<Schedule | null>>
-  /** Leave the open schedule detail to its own scope's schedule list. */
-  closeSchedule: () => void
-  onScheduleUpdated: (schedule: Schedule) => void
-  selectedStore: Store | null
-  stores: Store[]
+  closeSchedule: () => void; onScheduleUpdated: (schedule: Schedule) => void
+  selectedStore: Store | null; stores: Store[]
   onOpenVisionSetup?: () => void
 }
 
@@ -249,17 +226,20 @@ export function TasksView({
 
   const onetimeTasks = tasks.filter(task => !task.schedule_id)
 
-  const isTaobaoOrTmall = useMemo(() => {
-    if (!selectedStore) return false
-    const pcKeys = selectedStore.platform_countries ? Object.keys(selectedStore.platform_countries) : []
-    const platforms = pcKeys.length > 0 ? pcKeys : (selectedStore.platforms || [])
-    return platforms.some(p => {
-      const norm = String(p).trim().toLowerCase()
-      return norm === 'taobao' || norm === 'tmall'
-    })
-  }, [selectedStore])
-  const [isMainImageTabSelected, setIsMainImageTabSelected] = useState(false)
-  const isMainImageTab = isMainImageTabSelected && isTaobaoOrTmall && taskSubTab !== 'scheduled'
+  const {
+    isTaobaoOrTmall,
+    isMainImageTab,
+    setIsMainImageTabSelected,
+    onSelectOnetime,
+    onSelectScheduled,
+    onSelectMainImage,
+  } = useTasksViewNavigation({
+    selectedStore,
+    taskSubTab,
+    setTaskSubTab,
+    setSelectedTask,
+    setSelectedSchedule,
+  })
 
   // Mobile drill-down: the list and detail are separate full-screen
   // steps. Show detail (task or schedule) full-width and hide the list
@@ -303,33 +283,14 @@ export function TasksView({
                   </button>
                 )}
               </div>
-              <div data-tour="task-type" className="flex bg-gray-100 rounded-lg p-0.5 mb-2">
-                <button
-                  onClick={() => { setIsMainImageTabSelected(false); setTaskSubTab('onetime'); setSelectedSchedule(null) }}
-                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${!isMainImageTab && taskSubTab === 'onetime' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
-                >
-                  {t('schedules.oneTimeTasks')}
-                </button>
-                {isTaobaoOrTmall && (
-                  <button
-                    onClick={() => {
-                      setIsMainImageTabSelected(true)
-                      setTaskSubTab('onetime')
-                      setSelectedTask(null)
-                      setSelectedSchedule(null)
-                    }}
-                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${isMainImageTab ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
-                  >
-                    {t('mainImageWorkbench.tabTitle', '主图补齐')}
-                  </button>
-                )}
-                <button
-                  onClick={() => { setIsMainImageTabSelected(false); setTaskSubTab('scheduled') }}
-                  className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${!isMainImageTab && taskSubTab === 'scheduled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
-                >
-                  {t('schedules.scheduledTasks')}
-                </button>
-              </div>
+              <TasksViewSubTabs
+                taskSubTab={taskSubTab}
+                isTaobaoOrTmall={isTaobaoOrTmall}
+                isMainImageTab={isMainImageTab}
+                onSelectOnetime={onSelectOnetime}
+                onSelectScheduled={onSelectScheduled}
+                onSelectMainImage={onSelectMainImage}
+              />
             </div>
             {showAllTasks && !isMainImageTab && taskSubTab === 'onetime' && (
               <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 text-[11px] leading-snug text-amber-900">
@@ -338,22 +299,7 @@ export function TasksView({
             )}
             <div className="flex-1 overflow-y-auto">
               {isMainImageTab && isTaobaoOrTmall && selectedStore ? (
-                <div className="p-4 space-y-3">
-                  <div className="p-3 bg-indigo-50/70 rounded-lg border border-indigo-100 text-xs text-indigo-900">
-                    <div className="font-medium mb-1">{t('mainImageWorkbench.guideTitle', '3:4 主图补齐流程')}</div>
-                    <ol className="list-decimal list-inside space-y-1 text-indigo-700">
-                      <li>{t('mainImageWorkbench.step1', '缺图盘点')}</li>
-                      <li>{t('mainImageWorkbench.step2', '生成 3:4 主图')}</li>
-                      <li>{t('mainImageWorkbench.step3', 'AI 智能审核')}</li>
-                      <li>{t('mainImageWorkbench.step4', '人工看图确认')}</li>
-                      <li>{t('mainImageWorkbench.step5', '补到千牛商品')}</li>
-                      <li>{t('mainImageWorkbench.step6', '千牛回读验证')}</li>
-                    </ol>
-                  </div>
-                  <div className="text-xs text-gray-500 leading-relaxed">
-                    {t('mainImageWorkbench.guideHint', '请在右侧工作台管理商品主图缺失与补齐状态。')}
-                  </div>
-                </div>
+                <MainImageWorkbenchGuide />
               ) : taskSubTab === 'onetime' ? (
                 tasksLoading ? (
                   <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
@@ -448,17 +394,12 @@ export function TasksView({
         {openingTask ? (
           <TaskOpenState error={openingTask.error} onRetry={onRetryTaskLoad} />
         ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
-          <MainImageWorkbench
-            key={selectedStore.id}
-            store={selectedStore}
-            onOpenTask={(taskId) => {
-              const t = tasks.find(x => x.id === taskId)
-              if (t) {
-                setIsMainImageTabSelected(false)
-                setTaskSubTab('onetime')
-                selectTask(t)
-              }
-            }}
+          <StoreMainImageWorkbenchPane
+            selectedStore={selectedStore}
+            tasks={tasks}
+            selectTask={selectTask}
+            setTaskSubTab={setTaskSubTab}
+            onClose={() => setIsMainImageTabSelected(false)}
           />
         ) : selectedSchedule && !selectedTask ? (
           <ScheduleDetailView

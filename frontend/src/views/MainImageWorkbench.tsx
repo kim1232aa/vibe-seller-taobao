@@ -5,8 +5,10 @@ import type {
   Store,
   Main34Item,
   Main34Counts,
-  AIReviewResult,
 } from '../types'
+import { HumanReviewModal } from '../components/mainImageWorkbench/HumanReviewModal'
+import { WorkbenchRow } from '../components/mainImageWorkbench/WorkbenchRow'
+import { ReasonModal, EvidenceModal } from '../components/mainImageWorkbench/WorkbenchModals'
 
 export interface MainImageWorkbenchProps {
   store: Store
@@ -21,29 +23,6 @@ function formatDate(dateStr?: string | null): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-
-function formatSnapshot(snap?: Record<string, unknown> | string | null): string {
-  if (!snap) return ''
-  if (typeof snap === 'object') {
-    const s = snap as Record<string, unknown>
-    if (Array.isArray(s.images_3_4) && s.images_3_4.length > 0) {
-      return s.images_3_4
-        .map((img: unknown) => {
-          if (typeof img === 'string') return img
-          if (img && typeof img === 'object') {
-            const entry = img as Record<string, unknown>
-            return String(entry.url || entry.src || entry.picture_path || JSON.stringify(img))
-          }
-          return String(img)
-        })
-        .join(', ')
-    }
-    return JSON.stringify(snap, null, 2)
-  }
-  return String(snap)
-}
-
-const DEFAULT_MANUAL_UPLOAD_URL = 'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20'
 
 export function MainImageWorkbench({
   store,
@@ -208,7 +187,7 @@ export function MainImageWorkbench({
     }
   }
 
-  // Batch generation loops single-item calls matching M14 transitions
+  // P2-2: Batch generation reports submitted and skipped counts explicitly
   const handleBatchGenerate = async () => {
     if (selectedIds.size === 0) return
     try {
@@ -421,239 +400,6 @@ export function MainImageWorkbench({
     return t('mainImageWorkbench.lastScannedNever', '未盘点')
   }, [lastScannedAt, t])
 
-  const renderStatusBadge = (item: Main34Item) => {
-    // 2. Persisted gate_resolution check instead of volatile state
-    const isHumanRequired = item.latest_writeback?.gate_resolution === 'human_required'
-
-    switch (item.status) {
-      case 'unscanned':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-700">{t('mainImageWorkbench.status.unscanned', '未盘点')}</span>
-      case 'missing_3_4':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-800">{t('mainImageWorkbench.status.missing_3_4', '缺 3:4')}</span>
-      case 'generating':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800 animate-pulse">{t('mainImageWorkbench.status.generating', '生成中')}</span>
-      case 'ai_reviewing':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-indigo-100 text-indigo-800">{t('mainImageWorkbench.status.ai_reviewing', 'AI 审核中')}</span>
-      case 'ai_rejected':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-rose-100 text-rose-800">{t('mainImageWorkbench.status.ai_rejected', 'AI 驳回')}</span>
-      case 'pending_human_review':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-purple-100 text-purple-800">{t('mainImageWorkbench.status.pending_human_review', '待人工看图')}</span>
-      case 'human_rejected':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-rose-100 text-rose-800">{t('mainImageWorkbench.status.human_rejected', '人工退回')}</span>
-      case 'pending_writeback':
-        return (
-          <div className="flex flex-col gap-0.5">
-            <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-orange-100 text-orange-800">{t('mainImageWorkbench.status.pending_writeback', '待补图')}</span>
-            {isHumanRequired && (
-              <span data-testid="human-required-badge" className="px-1.5 py-0.2 rounded text-[10px] bg-red-100 text-red-700 font-normal">
-                {t('mainImageWorkbench.honest.humanRequiredTitle', '需要人工补图')}
-              </span>
-            )}
-          </div>
-        )
-      case 'writing':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">{t('mainImageWorkbench.status.writing', '补图中')}</span>
-      case 'pending_publish':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-cyan-100 text-cyan-800">{t('mainImageWorkbench.status.pending_publish', '已落位（未发布，刷新即丢）')}</span>
-      case 'readback_checking':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-indigo-100 text-indigo-800">{t('mainImageWorkbench.status.readback_checking', '回读中')}</span>
-      case 'done':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800">{t('mainImageWorkbench.status.done', '已完成')}</span>
-      case 'readback_failed':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">{t('mainImageWorkbench.status.readback_failed', '回读失败')}</span>
-      case 'skipped':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-500">{t('mainImageWorkbench.status.skipped', '已跳过')}</span>
-      default:
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-800">{item.status}</span>
-    }
-  }
-
-  const renderActionButtons = (item: Main34Item) => {
-    const isBusy = actionLoading[item.id] || false
-    const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-    // 2. Persisted gate_resolution
-    const isHumanRequired = item.latest_writeback?.gate_resolution === 'human_required'
-    // 10. Read task_id from candidate
-    const taskId = candidate?.task_id
-
-    return (
-      <div className="flex items-center gap-1.5 flex-wrap">
-        {(item.status === 'missing_3_4' || item.status === 'unscanned') && (
-          <button
-            data-testid="action-generate-btn"
-            onClick={() => handleGenerateOrRetry(item)}
-            disabled={isBusy}
-            className="px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50"
-          >
-            {isBusy ? t('mainImageWorkbench.actions.generating', '正在提交…') : t('mainImageWorkbench.actions.generate', '生成')}
-          </button>
-        )}
-
-        {item.status === 'generating' && (
-          taskId ? (
-            <button
-              onClick={() => onOpenTask?.(taskId)}
-              className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200"
-            >
-              {t('mainImageWorkbench.actions.viewTask', '查看任务')}
-            </button>
-          ) : (
-            <span className="text-xs text-blue-600 animate-pulse">{t('mainImageWorkbench.status.generating', '生成中')}</span>
-          )
-        )}
-
-        {item.status === 'ai_reviewing' && (
-          <span className="text-xs text-indigo-600 flex items-center gap-1">
-            <span className="animate-spin inline-block">⟳</span>
-            {t('mainImageWorkbench.status.ai_reviewing', 'AI 审核中')}
-          </span>
-        )}
-
-        {item.status === 'ai_rejected' && (
-          <>
-            <button
-              onClick={() => setReasonItem(item)}
-              className="px-2.5 py-1 text-xs font-medium bg-rose-50 text-rose-700 rounded border border-rose-200 hover:bg-rose-100"
-            >
-              {t('mainImageWorkbench.actions.viewReason', '查看原因')}
-            </button>
-            <button
-              onClick={() => handleGenerateOrRetry(item)}
-              disabled={isBusy}
-              className="px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {isBusy ? t('mainImageWorkbench.actions.generating', '正在提交…') : t('mainImageWorkbench.actions.regenerate', '重新生成')}
-            </button>
-          </>
-        )}
-
-        {item.status === 'pending_human_review' && (
-          <button
-            data-testid="action-review-btn"
-            onClick={() => openReviewPanel(item)}
-            className="px-2.5 py-1 text-xs font-medium bg-purple-600 text-white rounded hover:bg-purple-700"
-          >
-            {t('mainImageWorkbench.actions.review', '去看图')}
-          </button>
-        )}
-
-        {item.status === 'human_rejected' && (
-          <button
-            onClick={() => handleGenerateOrRetry(item)}
-            disabled={isBusy}
-            className="px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50"
-          >
-            {isBusy ? t('mainImageWorkbench.actions.generating', '正在提交…') : t('mainImageWorkbench.actions.regenerateByFeedback', '按意见重生成')}
-          </button>
-        )}
-
-        {item.status === 'pending_writeback' && (
-          <>
-            <button
-              data-testid="action-writeback-btn"
-              onClick={() => handleWriteback(item)}
-              disabled={isBusy}
-              className="px-2.5 py-1 text-xs font-medium bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50"
-            >
-              {isBusy ? t('mainImageWorkbench.actions.writingBack', '正在落位…') : t('mainImageWorkbench.actions.writeback', '补到千牛（落位）')}
-            </button>
-            {isHumanRequired && (
-              <>
-                <a
-                  href={item.latest_writeback?.download_url || candidate?.download_url || candidate?.image_path}
-                  download={`taobao_3x4_${item.item_id}.png`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-2 py-1 text-xs font-medium bg-blue-50 text-blue-700 rounded border border-blue-200 hover:bg-blue-100"
-                >
-                  {t('mainImageWorkbench.actions.downloadImage', '下载图片')}
-                </a>
-                <a
-                  href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-2 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded border border-gray-200 hover:bg-gray-200"
-                >
-                  {t('mainImageWorkbench.actions.openStorePage', '打开千牛页面')}
-                </a>
-              </>
-            )}
-          </>
-        )}
-
-        {item.status === 'writing' && (
-          <span className="text-xs text-blue-600 flex items-center gap-1">
-            <span className="animate-spin inline-block">⟳</span>
-            {t('mainImageWorkbench.status.writing', '补图中')}
-          </span>
-        )}
-
-        {/* Clear two-step guide for pending_publish: Step 1 publish on Qianniu, Step 2 readback */}
-        {item.status === 'pending_publish' && (
-          <div className="flex flex-col gap-1 w-full">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <a
-                href={item.latest_writeback?.manual_upload_url || DEFAULT_MANUAL_UPLOAD_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="px-2.5 py-1 text-xs font-medium bg-amber-500 text-white rounded hover:bg-amber-600 flex items-center gap-1"
-              >
-                <span>↗</span>
-                {t('mainImageWorkbench.actions.goToQianniuPublish', '前往千牛发布')}
-              </a>
-              <button
-                data-testid="action-publish-btn"
-                onClick={() => handleReadback(item)}
-                disabled={isBusy}
-                className="px-2.5 py-1 text-xs font-medium bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50"
-              >
-                {isBusy ? t('mainImageWorkbench.actions.verifying', '正在回读…') : t('mainImageWorkbench.actions.confirmPublishedAndReadback', '已发布，验证回读')}
-              </button>
-            </div>
-            {/* 4. pendingPublishNotice rendered inline in table row instead of dead modal */}
-            <div className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-1 leading-tight mt-0.5">
-              {t('mainImageWorkbench.humanReview.pendingPublishNotice', '千牛提示：已在千牛素材位落位，请前往千牛页面点击「发布」，确认生效后再点击「已发布，验证回读」。未发布直接刷新会导致落位丢失！')}
-            </div>
-          </div>
-        )}
-
-        {item.status === 'readback_checking' && (
-          <span className="text-xs text-indigo-600 flex items-center gap-1">
-            <span className="animate-spin inline-block">⟳</span>
-            {t('mainImageWorkbench.status.readback_checking', '回读中')}
-          </span>
-        )}
-
-        {item.status === 'readback_failed' && (
-          <>
-            <button
-              onClick={() => setEvidenceItem(item)}
-              className="px-2.5 py-1 text-xs font-medium bg-red-50 text-red-700 rounded border border-red-200 hover:bg-red-100"
-            >
-              {t('mainImageWorkbench.actions.viewEvidence', '查看证据')}
-            </button>
-            <button
-              onClick={() => handleReadback(item)}
-              disabled={isBusy}
-              className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200 disabled:opacity-50"
-            >
-              {isBusy ? t('mainImageWorkbench.actions.rereading', '正在回读…') : t('mainImageWorkbench.actions.rereadback', '重新回读')}
-            </button>
-          </>
-        )}
-
-        {item.status === 'done' && (
-          <button
-            onClick={() => openReviewPanel(item)}
-            className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200"
-          >
-            {t('mainImageWorkbench.actions.viewResult', '查看结果')}
-          </button>
-        )}
-      </div>
-    )
-  }
-
   return (
     <div className={`flex flex-col h-full bg-gray-50 overflow-y-auto ${className}`}>
       {/* User-visible error/info alert banner */}
@@ -829,134 +575,22 @@ export function MainImageWorkbench({
                   </td>
                 </tr>
               ) : (
-                items.map(item => {
-                  const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-                  const isChecked = selectedIds.has(item.id)
-                  const candidateReview = candidate?.ai_review as Record<string, unknown> | null
-                  const rejectReason =
-                    item.last_error ||
-                    item.reject_reason ||
-                    (typeof candidateReview?.reject_reason === 'string' ? candidateReview.reject_reason : null)
-
-                  // Resolve real AI review verdict (never hardcode)
-                  const aiReview = (candidate?.ai_review as AIReviewResult | null) || null
-                  const verdict = aiReview?.verdict || (item.status === 'ai_rejected' ? 'reject' : item.status === 'pending_human_review' ? 'needs_human' : undefined)
-
-                  return (
-                    <tr key={item.id} className="hover:bg-gray-50/80 transition-colors">
-                      {/* Checkbox */}
-                      <td className="py-3 px-3 align-middle">
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleSelectItem(item.id)}
-                          className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                        />
-                      </td>
-
-                      {/* Product Title / ID */}
-                      <td className="py-3 px-3 align-middle">
-                        <div className="font-medium text-gray-900 line-clamp-2" title={item.title}>
-                          {item.title}
-                        </div>
-                        <div className="text-[11px] text-gray-400 mt-0.5">
-                          {t('mainImageWorkbench.table.itemId', { id: item.item_id, defaultValue: `ID: ${item.item_id}` })}
-                        </div>
-                      </td>
-
-                      {/* Source 1:1 Images (thumbnails) with localized alt */}
-                      <td className="py-3 px-3 align-middle">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {item.source_images && item.source_images.length > 0 ? (
-                            item.source_images.slice(0, 5).map((img: unknown, idx) => {
-                              const entry = img as Record<string, unknown> | string
-                              const url = typeof entry === 'string' ? entry : String(entry?.url || entry?.src || entry?.picture_path || '')
-                              return (
-                                <img
-                                  key={idx}
-                                  src={url}
-                                  alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
-                                  className="w-10 h-10 object-cover rounded border border-gray-200 bg-gray-100 shrink-0"
-                                />
-                              )
-                            })
-                          ) : (
-                            <span className="text-gray-400 text-[11px]">{t('mainImageWorkbench.table.noOriginalImages', '暂无原图')}</span>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Current Candidate 3:4 Image & Slot State with localized alt */}
-                      <td className="py-3 px-3 align-middle">
-                        <div className="flex items-center gap-2">
-                          {candidate?.download_url || candidate?.image_url || candidate?.image_path ? (
-                            <div className="relative group w-12 h-16 rounded overflow-hidden border border-gray-300 bg-gray-100 shadow-sm shrink-0">
-                              <img
-                                src={candidate.download_url || candidate.image_url || candidate.image_path}
-                                alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
-                                className="w-full h-full object-cover"
-                              />
-                              {item.status === 'pending_human_review' && (
-                                <button
-                                  data-testid="thumbnail-preview-btn"
-                                  onClick={() => openReviewPanel(item)}
-                                  className="absolute inset-0 bg-black/40 text-white text-[10px] flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                                >
-                                  {t('mainImageWorkbench.actions.viewCandidate', '查看')}
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <div className="w-12 h-16 rounded border border-dashed border-gray-300 bg-gray-50 flex items-center justify-center text-gray-300 text-[10px] shrink-0">
-                              3:4
-                            </div>
-                          )}
-                          <div className="text-[10px] text-gray-400 flex flex-col">
-                            <span className="font-mono text-gray-500">{t('mainImageWorkbench.table.qianniu34Slot', '千牛 3:4 位')}</span>
-                            <span className={`px-1 py-0.5 rounded text-[9px] w-fit font-medium mt-0.5 ${
-                              item.current_3_4_images && item.current_3_4_images.length > 0
-                                ? 'bg-green-50 text-green-700 border border-green-200'
-                                : 'bg-gray-100 text-gray-500 border border-gray-200'
-                            }`}>
-                              {item.current_3_4_images && item.current_3_4_images.length > 0
-                                ? t('mainImageWorkbench.table.slotFilled', '已填')
-                                : t('mainImageWorkbench.table.slotEmpty', '空位')}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-
-                      {/* Status & Latest Reason / Real AI Verdict */}
-                      <td className="py-3 px-3 align-middle">
-                        <div className="flex flex-col gap-1">
-                          <div>{renderStatusBadge(item)}</div>
-                          {item.status === 'ai_rejected' && rejectReason && (
-                            <div className="text-[11px] text-rose-600 line-clamp-2">
-                              {t('mainImageWorkbench.table.reasonPrefix', '原因：')}{rejectReason}
-                            </div>
-                          )}
-                          {item.status === 'pending_human_review' && (
-                            <div className="text-[11px] font-medium text-purple-700">
-                              {verdict === 'pass'
-                                ? t('mainImageWorkbench.table.aiPassedPrefix', 'AI：通过')
-                                : t('mainImageWorkbench.table.aiNeedsHumanPrefix', 'AI：需要人工检查')}
-                            </div>
-                          )}
-                          {item.status === 'readback_failed' && (item.last_error || item.latest_writeback?.error) && (
-                            <div className="text-[11px] text-red-600 line-clamp-2">
-                              {t('mainImageWorkbench.table.evidencePrefix', '证据：')}{item.last_error || item.latest_writeback?.error}
-                            </div>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Action buttons */}
-                      <td className="py-3 px-3 align-middle">
-                        {renderActionButtons(item)}
-                      </td>
-                    </tr>
-                  )
-                })
+                items.map(item => (
+                  <WorkbenchRow
+                    key={item.id}
+                    item={item}
+                    isChecked={selectedIds.has(item.id)}
+                    onToggleSelect={toggleSelectItem}
+                    actionLoading={actionLoading[item.id] || false}
+                    onGenerateOrRetry={handleGenerateOrRetry}
+                    onOpenTask={onOpenTask}
+                    onViewReason={setReasonItem}
+                    onOpenReview={openReviewPanel}
+                    onWriteback={handleWriteback}
+                    onReadback={handleReadback}
+                    onViewEvidence={setEvidenceItem}
+                  />
+                ))
               )}
             </tbody>
           </table>
@@ -964,323 +598,34 @@ export function MainImageWorkbench({
       </div>
 
       {/* 5.5 Human Review Panel (Modal / Drawer) */}
-      {reviewItem && (() => {
-        const candidate = reviewItem.latest_candidate || reviewItem.current_candidate || reviewItem.candidates?.[0]
-        const aiReview = (candidate?.ai_review as AIReviewResult | null) || null
-        const verdict = aiReview?.verdict || (reviewItem.status === 'pending_human_review' ? 'needs_human' : undefined)
-        const isReadOnly = reviewItem.status === 'done'
-
-        return (
-          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in duration-150">
-              {/* Header */}
-              <div className="p-4 border-b border-gray-200 flex items-center justify-between bg-gray-50">
-                <div className="min-w-0 pr-4">
-                  <h3 className="font-semibold text-gray-900 text-sm">
-                    {isReadOnly
-                      ? t('mainImageWorkbench.humanReview.viewResultTitle', '查看结果（只读）')
-                      : t('mainImageWorkbench.humanReview.title', '人工看图审核')}
-                  </h3>
-                  <p className="text-xs text-gray-500 truncate mt-0.5">
-                    {t('mainImageWorkbench.humanReview.itemHeader', {
-                      title: reviewItem.title,
-                      id: reviewItem.item_id,
-                      defaultValue: `商品：${reviewItem.title} / ${reviewItem.item_id}`,
-                    })}
-                  </p>
-                </div>
-                <button
-                  onClick={() => setReviewItem(null)}
-                  className="text-gray-400 hover:text-gray-600 text-lg leading-none p-1"
-                >
-                  ✕
-                </button>
-              </div>
-
-              {/* Body */}
-              <div className="p-4 overflow-y-auto space-y-4 flex-1 text-xs">
-                {/* Official specs notice */}
-                <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-col gap-1">
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <span>ℹ</span>
-                    <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，尺寸 ≥ 200px')}</span>
-                  </div>
-                </div>
-
-                {/* Images comparison: 1:1 original vs 3:4 candidate with localized alt */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
-                  <div>
-                    <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.originalSection', '原 1:1 主图（最多 5 张）')}</div>
-                    <div className="flex flex-wrap gap-2">
-                      {reviewItem.source_images && reviewItem.source_images.length > 0 ? (
-                        reviewItem.source_images.slice(0, 5).map((img: unknown, idx) => {
-                          const entry = img as Record<string, unknown> | string
-                          const url = typeof entry === 'string' ? entry : String(entry?.url || entry?.src || entry?.picture_path || '')
-                          return (
-                            <div key={idx} className="flex flex-col items-center">
-                              <img
-                                src={url}
-                                alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
-                                className="w-16 h-16 object-cover rounded border border-gray-200 bg-white"
-                              />
-                              <span className="text-[9px] text-gray-400 mt-0.5">#{idx + 1}</span>
-                            </div>
-                          )
-                        })
-                      ) : (
-                        <div className="text-gray-400">{t('mainImageWorkbench.table.noOriginalImages', '暂无原图')}</div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.candidateSection', '候选 3:4（对应顺序，最多 5 张）')}</div>
-                    {reviewItem.candidates && reviewItem.candidates.length > 0 ? (
-                      <div className="flex flex-wrap gap-2">
-                        {reviewItem.candidates.slice(0, 5).map((cand, idx) => (
-                          <div key={cand.candidate_id || cand.id || idx} className="w-16 h-22 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col shrink-0">
-                            <img
-                              src={cand.download_url || cand.image_url || cand.image_path}
-                              alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
-                              className="w-full h-full object-cover flex-1"
-                            />
-                            <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#{idx + 1}</span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : candidate?.download_url || candidate?.image_url || candidate?.image_path ? (
-                      <div className="w-28 h-38 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col">
-                        <img
-                          src={candidate.download_url || candidate.image_url || candidate.image_path}
-                          alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
-                          className="w-full h-full object-cover flex-1"
-                        />
-                        <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#1</span>
-                      </div>
-                    ) : (
-                      <div className="text-gray-400">{t('mainImageWorkbench.table.noCandidateImage', '暂无候选图')}</div>
-                    )}
-                  </div>
-                </div>
-
-                {/* AI Review Results (Dynamic, never hardcoded) */}
-                <div className={`p-3 rounded-lg border ${
-                  verdict === 'pass'
-                    ? 'bg-green-50/60 border-green-200 text-green-900'
-                    : verdict === 'reject'
-                      ? 'bg-rose-50/60 border-rose-200 text-rose-900'
-                      : 'bg-purple-50/60 border-purple-200 text-purple-900'
-                }`}>
-                  <div className="font-semibold mb-1.5 flex items-center gap-1.5">
-                    <span>{verdict === 'pass' ? '✓' : verdict === 'reject' ? '✕' : 'ℹ'}</span>
-                    <span>
-                      {verdict === 'pass'
-                        ? t('mainImageWorkbench.humanReview.aiReviewPassed', 'AI 审核：通过')
-                        : verdict === 'reject'
-                          ? t('mainImageWorkbench.humanReview.aiReviewRejected', 'AI 审核：未通过')
-                          : verdict === 'needs_human'
-                            ? t('mainImageWorkbench.humanReview.aiReviewNeedsHuman', 'AI 审核：需要人工检查')
-                            : t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
-                    </span>
-                  </div>
-
-                  {/* 4. Only render check items when real AI vision checks exist; else show empty notice */}
-                  {aiReview?.vision?.checks && aiReview.vision.checks.length > 0 ? (
-                    <ul className="space-y-1 list-none pl-0">
-                      {aiReview.vision.checks.map(chk => (
-                        <li key={chk.key} className="flex items-center gap-1.5">
-                          <span className={chk.passed === true ? 'text-green-600' : chk.passed === false ? 'text-red-600 font-bold' : 'text-amber-600'}>
-                            {chk.passed === true ? '✓' : chk.passed === false ? '✗' : '?'}
-                          </span>
-                          <span>{t(`mainImageWorkbench.visionChecks.${chk.key}`, chk.key)}</span>
-                          {chk.reason && <span className="text-gray-500 text-[10px]">({chk.reason})</span>}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : aiReview?.reasons && aiReview.reasons.length > 0 ? (
-                    <ul className="space-y-1 list-disc list-inside">
-                      {aiReview.reasons.map((r, idx) => (
-                        <li key={idx}>{r}</li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <div className="text-purple-700 italic text-[11px]">
-                      {t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
-                    </div>
-                  )}
-                </div>
-
-                {/* 3 Manual Checkboxes (Only enabled in non-read-only review) */}
-                {!isReadOnly && (
-                  <div className="p-3 bg-white rounded-lg border border-gray-200 space-y-2">
-                    <div className="font-semibold text-gray-900 mb-1">{t('mainImageWorkbench.humanReview.humanCheckTitle', '人工检查')}</div>
-                    <label className="flex items-center gap-2 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={humanChecks.check1}
-                        onChange={e => setHumanChecks(prev => ({ ...prev, check1: e.target.checked }))}
-                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span className="text-gray-700">{t('mainImageWorkbench.humanReview.check1', '商品外观一致')}</span>
-                    </label>
-                    <label className="flex items-center gap-2 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={humanChecks.check2}
-                        onChange={e => setHumanChecks(prev => ({ ...prev, check2: e.target.checked }))}
-                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span className="text-gray-700">{t('mainImageWorkbench.humanReview.check2', '颜色、包装、文字没有被改错')}</span>
-                    </label>
-                    <label className="flex items-center gap-2 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={humanChecks.check3}
-                        onChange={e => setHumanChecks(prev => ({ ...prev, check3: e.target.checked }))}
-                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span className="text-gray-700">{t('mainImageWorkbench.humanReview.check3', '可以展示在商品详情页')}</span>
-                    </label>
-                  </div>
-                )}
-
-                {/* Feedback note for reject (Only in non-read-only review) */}
-                {!isReadOnly && (
-                  <div>
-                    <label className="block font-medium text-gray-700 mb-1">
-                      {t('mainImageWorkbench.humanReview.rejectPromptTitle', '退回重做意见')}
-                    </label>
-                    <textarea
-                      value={rejectNote}
-                      onChange={e => setRejectNote(e.target.value)}
-                      placeholder={t('mainImageWorkbench.humanReview.rejectPlaceholder', '请写明需要调整的细节（如：背景过暗、商品边缘毛糙、文字有误）')}
-                      className="w-full h-16 p-2 text-xs border border-gray-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Footer actions: in read-only mode, only show Close; otherwise show Reject/Approve */}
-              <div className="p-4 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
-                {!isReadOnly ? (
-                  <>
-                    <button
-                      onClick={() => submitHumanDecision('reject')}
-                      disabled={submittingReview}
-                      className="px-3.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
-                    >
-                      {submittingReview ? t('mainImageWorkbench.humanReview.submitting', '正在处理…') : t('mainImageWorkbench.humanReview.rejectAndRedo', '退回重做')}
-                    </button>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => setReviewItem(null)}
-                        className="px-3.5 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
-                      >
-                        {t('mainImageWorkbench.humanReview.close', '关闭')}
-                      </button>
-                      <button
-                        onClick={() => submitHumanDecision('approve')}
-                        disabled={submittingReview}
-                        className="px-4 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 shadow-sm"
-                      >
-                        {submittingReview ? t('mainImageWorkbench.humanReview.submitting', '正在处理…') : t('mainImageWorkbench.humanReview.confirmUse', '确认使用这张图')}
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="flex justify-end w-full">
-                    <button
-                      onClick={() => setReviewItem(null)}
-                      className="px-4 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
-                    >
-                      {t('mainImageWorkbench.humanReview.close', '关闭')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )
-      })()}
+      {reviewItem && (
+        <HumanReviewModal
+          reviewItem={reviewItem}
+          onClose={() => setReviewItem(null)}
+          onSubmit={submitHumanDecision}
+          humanChecks={humanChecks}
+          setHumanChecks={setHumanChecks}
+          rejectNote={rejectNote}
+          setRejectNote={setRejectNote}
+          submittingReview={submittingReview}
+        />
+      )}
 
       {/* Reject reason dialog */}
       {reasonItem && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-4 space-y-3">
-            <h3 className="font-semibold text-gray-900 text-sm">{t('mainImageWorkbench.actions.viewReason', '查看原因')}</h3>
-            <div className="p-3 bg-rose-50 text-rose-800 rounded-lg border border-rose-200 text-xs break-words">
-              {reasonItem.last_error ||
-                reasonItem.reject_reason ||
-                (typeof (reasonItem.latest_candidate?.ai_review as Record<string, unknown> | null)?.reject_reason === 'string'
-                  ? ((reasonItem.latest_candidate?.ai_review as Record<string, unknown>).reject_reason as string)
-                  : null) ||
-                t('common.none', '无')}
-            </div>
-            <div className="flex justify-end">
-              <button
-                onClick={() => setReasonItem(null)}
-                className="px-3 py-1.5 text-xs font-medium bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200"
-              >
-                {t('common.close', '关闭')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <ReasonModal
+          reasonItem={reasonItem}
+          onClose={() => setReasonItem(null)}
+        />
       )}
 
-      {/* Readback failure evidence dialog (Safely stringifies snapshots) */}
+      {/* Readback failure evidence dialog */}
       {evidenceItem && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full p-4 space-y-3">
-            <h3 className="font-semibold text-red-900 text-sm flex items-center gap-1.5">
-              <span>⚠</span>
-              <span>{t('mainImageWorkbench.honest.readbackFailedTitle', '千牛回读不一致')}</span>
-            </h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              {t('mainImageWorkbench.honest.readbackFailedDesc', '千牛页面读取到的图片与上传候选图不一致或未生效，已保留现场证据，禁止自动重复上传以防损坏商品数据。')}
-            </p>
-            <div className="p-3 bg-red-50 text-red-800 rounded-lg border border-red-200 text-xs space-y-2">
-              <div className="font-medium">{t('mainImageWorkbench.honest.readbackEvidence', '回读比对证据')}：</div>
-              <div className="text-gray-700 font-mono text-[11px] break-all">
-                {evidenceItem.latest_writeback?.error || evidenceItem.last_error || evidenceItem.error || t('common.none', '无')}
-              </div>
-              {evidenceItem.latest_writeback?.before_snapshot && (
-                <div>
-                  <span className="font-medium">{t('mainImageWorkbench.honest.before', '补图前快照')}：</span>
-                  <pre className="font-mono text-[11px] bg-white/70 p-1 rounded mt-0.5 overflow-x-auto whitespace-pre-wrap">
-                    {formatSnapshot(evidenceItem.latest_writeback.before_snapshot)}
-                  </pre>
-                </div>
-              )}
-              {evidenceItem.latest_writeback?.after_snapshot && (
-                <div>
-                  <span className="font-medium">{t('mainImageWorkbench.honest.after', '回读后快照')}：</span>
-                  <pre className="font-mono text-[11px] bg-white/70 p-1 rounded mt-0.5 overflow-x-auto whitespace-pre-wrap">
-                    {formatSnapshot(evidenceItem.latest_writeback.after_snapshot)}
-                  </pre>
-                </div>
-              )}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setEvidenceItem(null)}
-                className="px-3 py-1.5 text-xs font-medium bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200"
-              >
-                {t('common.close', '关闭')}
-              </button>
-              <button
-                onClick={() => {
-                  setEvidenceItem(null)
-                  handleReadback(evidenceItem)
-                }}
-                className="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700"
-              >
-                {t('mainImageWorkbench.actions.rereadback', '重新回读')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <EvidenceModal
+          evidenceItem={evidenceItem}
+          onClose={() => setEvidenceItem(null)}
+          onReadback={handleReadback}
+        />
       )}
     </div>
   )
