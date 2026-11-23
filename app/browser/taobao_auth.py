@@ -16,23 +16,19 @@ from playwright.async_api import (
     Page,
 )
 
+from app.browser import taobao_login_flow as login_flow
+
 Cookie = Mapping[str, object]
 CdpSend = Callable[[str, dict], Awaitable[dict]]
 Evidence = Literal['login-page', 'cookie-weak', 'cookie', 'url', 'none']
 Failure = Literal['bad_credentials', 'needs_human_verification']
 
 _TAOBAO_LOGIN_HOSTS = frozenset({
-    'loginmyseller.taobao.com',
-    'login.taobao.com',
-    'login.tmall.com',
-    'login.alibaba.com',
-    'login.m.taobao.com',
-    'havanalogin.taobao.com',
+    'loginmyseller.taobao.com', 'login.taobao.com', 'login.tmall.com',
+    'login.alibaba.com', 'login.m.taobao.com', 'havanalogin.taobao.com',
 })
 _BUYER_LOGIN = 'https://login.taobao.com/havanaone/login/login.htm'
-_BUYER_ORDERS = (
-    'https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm'
-)
+_BUYER_ORDERS = 'https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm'
 
 
 @dataclass(frozen=True)
@@ -150,11 +146,8 @@ def looks_like_login_page(url: str, spec: PlatformSpec) -> bool:
 
 def _session_cookie_name(cookie: Cookie, spec: PlatformSpec) -> str | None:
     name, value = cookie.get('name'), cookie.get('value')
-    if (
-        name not in spec.session_cookies
-        or not isinstance(value, str)
-        or not domain_matches(cookie.get('domain'), spec.cookie_domains)
-    ):
+    if (name not in spec.session_cookies or not isinstance(value, str)
+            or not domain_matches(cookie.get('domain'), spec.cookie_domains)):
         return None
     norm = value.strip().lower()
     if name == '__cn_logon__':
@@ -197,9 +190,7 @@ def judge_login(
             return LoginState(True, 'cookie', matched, 'Identity present')
         return LoginState(False, 'none', matched, 'Too few session cookies')
     parts = _web_url(url)
-    if parts is not None and domain_matches(
-        parts.hostname, spec.cookie_domains
-    ):
+    if parts is not None and domain_matches(parts.hostname, spec.cookie_domains):
         return LoginState(True, 'url', (), 'Cookies unreadable; on site URL')
     return LoginState(False, 'none', (), 'No login evidence')
 
@@ -290,8 +281,7 @@ async def settle_page(
                     url, state = href, val.get('readyState', '')
                     quiet = now() - changed_at
                     if (state == 'complete' and quiet >= quiet_period) or (
-                        state == 'interactive' and quiet >= interactive_grace
-                    ):
+                        state == 'interactive' and quiet >= interactive_grace):
                         return SettledPage(url, state, now() - started, False)
                 else:
                     changed_at = now()
@@ -338,16 +328,10 @@ async def wait_for_identity_cookies(
 
 
 _CHALLENGE_SELECTORS = (
-    '#nc_1_n1z',
-    '[id^="nc_"][id$="_n1z"]',
-    '#nc_1_wrapper',
-    '.nc-container',
-    'iframe[src*="punish" i]',
-    'iframe[src*="captcha" i]',
-    'iframe[src*="verify" i]',
-    'img[src*="captcha" i]',
-    'input[autocomplete="one-time-code"]',
-    '[id*="captcha" i]',
+    '#nc_1_n1z', '[id^="nc_"][id$="_n1z"]', '#nc_1_wrapper', '.nc-container',
+    'iframe[src*="punish" i]', 'iframe[src*="captcha" i]',
+    'iframe[src*="verify" i]', 'img[src*="captcha" i]',
+    'input[autocomplete="one-time-code"]', '[id*="captcha" i]',
     '[class*="captcha" i]',
 )
 _CHALLENGE_URL = re.compile(r'(?:punish|captcha|__x5sec|\/verify(?:/|$))', re.I)
@@ -456,13 +440,8 @@ _LOGIN_DOM = r"""opts => {
 }"""
 
 LoginAttemptStatus = Literal[
-    'submitted',
-    'bad_credentials',
-    'needs_human_verification',
-    'not_login_page',
-    'form_unavailable',
-    'terms_required',
-    'unconfirmed',
+    'submitted', 'bad_credentials', 'needs_human_verification',
+    'not_login_page', 'form_unavailable', 'terms_required', 'unconfirmed',
 ]
 
 
@@ -474,6 +453,9 @@ class LoginAttempt:
     frame_origin: str = ''
     selector: str = ''
     submit_method: str = ''
+    logged_in: bool = False
+    hint: str = ''
+    page_error_text: str = ''
 
     @property
     def pause_auto_retry(self) -> bool:
@@ -481,6 +463,8 @@ class LoginAttempt:
 
     @property
     def message(self) -> str:
+        if self.hint:
+            return self.hint
         if self.status == 'needs_human_verification':
             return (
                 'Complete verification in the open browser; '
@@ -659,10 +643,7 @@ async def _inspect_frames(
         except (OSError, PlaywrightError):
             continue
         selector, code = obs.get('selector'), _visible_failure(obs)
-        if (
-            selector in _CHALLENGE_SELECTORS
-            or code == 'needs_human_verification'
-        ):
+        if selector in _CHALLENGE_SELECTORS or code == 'needs_human_verification':
             return _attempt(
                 'needs_human_verification', frame, selector=selector
             ), None
@@ -690,9 +671,7 @@ async def inspect_login_failure(
 
 
 _STOP_STATUSES = frozenset({
-    'needs_human_verification',
-    'terms_required',
-    'not_login_page',
+    'needs_human_verification', 'terms_required', 'not_login_page',
     'form_unavailable',
 })
 
@@ -757,6 +736,21 @@ async def _submit_login(
     return recheck or LoginAttempt('not_login_page')
 
 
+def _failure_of(text: str | None) -> Failure | None:
+    """Classify page text after dropping login-mode labels.
+
+    "扫码登录 / 密码登录 / 短信验证码登录" are tab names, not a challenge, so
+    they are stripped first — the filter in-page inspection has always used.
+    """
+    return classify_login_failure(_LOGIN_MODE_TEXT.sub('', text or ''))
+
+
+def _judge(spec: PlatformSpec) -> Callable[..., LoginState]:
+    return lambda cookies, url, *, cookie_read_ok: judge_login(
+        cookies, url, spec, cookie_read_ok=cookie_read_ok
+    )
+
+
 async def autofill_login(
     page: Page,
     spec: PlatformSpec,
@@ -767,12 +761,20 @@ async def autofill_login(
     timeout: float = 10,
     observe_for: float = 6,
     poll_interval: float = 0.2,
+    solve_slider: bool = True,
+    settle_ms: float | None = None,
+    sleep: login_flow.Sleep | None = None,
 ) -> LoginAttempt:
     """Fill the normal HTTPS login form and try one legitimate submit action.
 
-    Automated slider/CAPTCHA solving is intentionally not implemented. When
-    challenged, the window stays open for the human to complete verification.
-    A submitted result does not imply login success; confirm with judge_login.
+    After submit this runs the reference chain: wait up to 8 times for the
+    ``#nc_1_n1z`` slider, drag it to the end, click login again when a drag
+    was attempted, then judge the session from cookies and tell bad
+    credentials apart from a challenge a human must finish. ``solve_slider``
+    is the owner's switch: ``False`` only detects the slider and hands it
+    over, dispatching no mouse event. Puzzle, click-select and SMS are never
+    answered -- they are reported as ``needs_human_verification`` and the
+    window stays open. A submitted result does not imply login success.
     """
     if not username.strip() or not password:
         return LoginAttempt('form_unavailable')
@@ -781,16 +783,14 @@ async def autofill_login(
     )
     if not result.submitted:
         return result
-    try:
-        async with asyncio.timeout(observe_for):
-            while True:
-                failure = await inspect_login_failure(page, spec)
-                if failure:
-                    return replace(
-                        failure,
-                        submitted=True,
-                        submit_method=result.submit_method,
-                    )
-                await asyncio.sleep(poll_interval)
-    except TimeoutError:
-        return result
+    outcome = await login_flow.complete_login_on_page(
+        page,
+        judge=_judge(spec),
+        classify=_failure_of,
+        recheck=lambda: inspect_login_failure(page, spec),
+        frame_id=result.frame_id,
+        solve_drag=solve_slider,
+        settle_ms=observe_for * 1000.0 if settle_ms is None else settle_ms,
+        sleep=sleep,
+    )
+    return login_flow.merge_attempt(result, outcome)

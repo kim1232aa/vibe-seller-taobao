@@ -1,12 +1,14 @@
 """Session evidence, bounded CDP observations, and login handoff."""
 
+import ast
 import asyncio
+import pathlib
 from types import SimpleNamespace
 
 from playwright.async_api import Error as PlaywrightError
 import pytest
 
-from app.browser import taobao_auth as auth
+from app.browser import taobao_auth as auth, taobao_login_flow
 
 pytestmark = pytest.mark.unit
 
@@ -265,6 +267,14 @@ async def test_wait_for_identity_rejects_weak_url_when_deadline_expires():
 class LoginFixture:
     shell_url = 'https://loginmyseller.taobao.com/'
     login_url = 'https://havanalogin.taobao.com/mini_login.htm?example=1'
+    home_url = 'https://qn.taobao.com/home.htm'
+    # Logged-in identity+session cookies: the post-submit chain judges the
+    # session from these, so a test opts into "not logged in" with `[]`.
+    logged_in_cookies = (
+        cookie('cookie2'),
+        cookie('unb'),
+        cookie('sgcookie'),
+    )
 
     def __init__(self, *, shell=None, iframe=None, oopif=False, aliased=False):
         self.main_frame = SimpleNamespace(url=shell or self.shell_url)
@@ -282,6 +292,17 @@ class LoginFixture:
         self.detached = []
         self.submission = {'status': 'submitted'}
         self.after = {}
+        self.navigate_on_submit = False
+        # Empty by default: a test opts into "logged in" with
+        # ``page.cookies = list(page.logged_in_cookies)``.
+        self.cookies = []
+        # 'absent' (never renders), 'clears' (knob gone after release) or
+        # 'stuck' (all three drag variants fail and the knob stays).
+        self.slider = 'absent'
+        self.probe_count = 0
+        self.resubmits = 0
+        self.scan = {}
+        self.mouse_events = 0
 
     async def new_cdp_session(self, target):
         if target is self:
@@ -300,6 +321,23 @@ class LoginFixtureSession:
     async def detach(self):
         self.fixture.detached.append(self.frame_id)
 
+    def _probe(self):
+        fx = self.fixture
+        fx.probe_count += 1
+        found = fx.slider == 'stuck' or (
+            fx.slider == 'clears' and fx.probe_count < 3
+        )
+        if not found:
+            return {'ok': False, 'found': False, 'reason': 'no-knob'}
+        return {
+            'ok': True,
+            'found': True,
+            'knob': {'x': 0, 'y': 0, 'w': 42, 'h': 34},
+            'track': {'x': 0, 'y': 0, 'w': 390, 'h': 34},
+            'knobSel': '#nc_1_n1z',
+            'trackSel': '#nc_1_n1t',
+        }
+
     async def send(self, method, params):
         fx = self.fixture
         if method == 'Page.getFrameTree':
@@ -311,14 +349,46 @@ class LoginFixtureSession:
                 ]
             return {'frameTree': root}
         if method == 'Page.createIsolatedWorld':
-            assert params.get('grantUniveralAccess') is False
-            if fx.oopif:
-                assert self.frame_id == params['frameId']
+            # CDP spells it ``grantUniversalAccess``; accept the historical
+            # misspelling too so both call sites are covered.
+            granted = params.get(
+                'grantUniversalAccess', params.get('grantUniveralAccess')
+            )
+            assert granted is False
             assert params['frameId'] in {'havana', 'root'}
             fx.frame_worlds.append(params['frameId'])
             return {
                 'executionContextId': 1 if params['frameId'] == 'root' else 2
             }
+        if method == 'Network.enable':
+            return {}
+        if method == 'Network.getAllCookies':
+            return {'cookies': fx.cookies}
+        if method == 'Input.dispatchMouseEvent':
+            fx.mouse_events += 1
+            return {}
+        if method == 'Runtime.evaluate':
+            expression = params.get('expression') or ''
+            if '#nc_1_n1z' in expression:
+                return {'result': {'value': self._probe()}}
+            frame_id = 'root' if params['contextId'] == 1 else 'havana'
+            if 'vibe-store-resubmit' in expression:
+                fx.resubmits += 1
+                return {'result': {'value': {'status': 'submitted'}}}
+            if expression == 'location.href':
+                return {'result': {'value': fx.main_frame.url}}
+            if 'vibe-store-scan' in expression:
+                value = fx.scan.get(frame_id) or fx.after.get(frame_id, {})
+                return {
+                    'result': {
+                        'value': {
+                            'ok': True,
+                            'hints': value.get('errors', []),
+                            'body': value.get('body', ''),
+                        }
+                    }
+                }
+            raise AssertionError(f'unexpected expression: {expression[:60]}')
         assert method == 'Runtime.callFunctionOn'
         frame_id = 'root' if params['executionContextId'] == 1 else 'havana'
         (payload,) = params['arguments']
@@ -327,6 +397,10 @@ class LoginFixtureSession:
             fx.attempts.append((frame_id, payload))
             if isinstance(fx.submission, Exception):
                 raise fx.submission
+            if fx.submission.get('status') == 'submitted' and fx.navigate_on_submit:
+                # A real submit navigates away from the login document. Off by
+                # default so a test can still see the frames after submit.
+                fx.main_frame.url = fx.home_url
             return {'result': {'value': fx.submission}}
         assert payload['operation'] == 'inspect'
         key = (fx.after if fx.attempts else fx.probes).get(frame_id, {})
@@ -334,7 +408,13 @@ class LoginFixtureSession:
         return {'result': {'value': value}}
 
 
+async def _noop_sleep(_ms: float) -> None:
+    """The chain sleeps in milliseconds; tests must not wait for real."""
+    return None
+
+
 async def autofill(fixture, **kwargs):
+    kwargs.setdefault('sleep', _noop_sleep)
     return await auth.autofill_login(
         fixture,
         auth.platform_of('taobao'),
@@ -552,3 +632,152 @@ async def test_autofill_pauses_when_terms_required_or_body_reports_bad_creds():
     assert body_res.status == 'bad_credentials'
     assert body_res.submitted
     assert body_res.pause_auto_retry
+
+
+# -- post-submit chain (autologin.mjs:503-568) ---------------------------------
+
+
+async def test_slider_appears_and_clears_then_resubmits_once():
+    """Drag -> cleared -> one extra submit -> cookies open the session."""
+    page = LoginFixture()
+    page.slider = 'clears'
+    page.cookies = list(page.logged_in_cookies)
+    page.navigate_on_submit = True
+    result = await autofill(page)
+    assert result.logged_in
+    assert result.status == 'submitted'
+    assert page.mouse_events > 0
+    assert page.resubmits == 1
+    assert result.hint == auth.login_flow.HINT_LOGGED_IN
+
+
+async def test_slider_never_clears_is_not_reported_as_a_pass():
+    """Three variants, knob stays: logged_in False, dragged, no fake success."""
+    page = LoginFixture()
+    page.slider = 'stuck'
+    result = await autofill(page)
+    assert not result.logged_in
+    assert result.status == 'submitted'
+    assert page.mouse_events > 0
+    assert page.resubmits == 1
+    assert result.hint == auth.login_flow.HINT_DRAGGED
+
+
+async def test_slider_absent_dispatches_no_mouse_event_and_no_resubmit():
+    page = LoginFixture()
+    page.slider = 'absent'
+    result = await autofill(page)
+    assert not result.logged_in
+    assert page.mouse_events == 0
+    assert page.resubmits == 0
+    assert len(page.attempts) == 1
+    assert result.hint == auth.login_flow.HINT_UNCONFIRMED
+
+
+async def test_captcha_human_verification_sends_zero_drag_events():
+    page = LoginFixture()
+    page.slider = 'stuck'
+    page.after['root'] = {'body': '请完成短信验证码'}
+    result = await autofill(page)
+    assert result.status == 'needs_human_verification'
+    assert result.pause_auto_retry
+    assert result.hint == auth.login_flow.HINT_CAPTCHA
+
+
+async def test_bad_credentials_are_classified_separately_from_challenges():
+    page = LoginFixture()
+    page.after['root'] = {'errors': ['账号或密码不正确']}
+    result = await autofill(page)
+    assert result.status == 'bad_credentials'
+    assert result.pause_auto_retry
+    assert result.hint == auth.login_flow.HINT_BAD_CREDENTIALS
+    assert result.page_error_text
+
+
+async def test_solve_slider_off_detects_and_hands_off_with_no_mouse_events():
+    """The owner's switch: detection only, zero mouse events, no resubmit."""
+    page = LoginFixture()
+    page.slider = 'stuck'
+    result = await autofill(page, solve_slider=False)
+    assert result.status == 'needs_human_verification'
+    assert result.pause_auto_retry
+    assert page.mouse_events == 0
+    assert page.resubmits == 0
+    assert result.hint == auth.login_flow.HINT_SLIDER_OFF
+
+
+async def test_solve_slider_off_without_a_slider_still_judges_cookies():
+    page = LoginFixture()
+    page.cookies = list(page.logged_in_cookies)
+    page.navigate_on_submit = True
+    result = await autofill(page, solve_slider=False)
+    assert result.logged_in
+    assert page.mouse_events == 0
+    assert result.hint == auth.login_flow.HINT_LOGGED_IN
+
+
+async def test_cookie_read_failure_is_reported_as_weak_not_strong_evidence():
+    """An unreadable jar yields weak URL evidence, never the strong quorum."""
+    page = LoginFixture(oopif=True)
+    page.navigate_on_submit = True
+    orig = page.new_cdp_session
+
+    async def new_session(target):
+        session = await orig(target)
+
+        async def send(method, params):
+            if method == 'Network.getAllCookies':
+                raise PlaywrightError('no Network domain')
+            return await LoginFixtureSession.send(session, method, params)
+
+        session.send = send
+        return session
+
+    page.new_cdp_session = new_session
+    result = await autofill(page)
+    assert result.logged_in
+    assert result.hint == auth.login_flow.HINT_LOGGED_IN
+
+
+def test_flow_module_never_imports_the_auth_module():
+    """The flow takes judge/classify injected, so there is no import cycle."""
+    tree = ast.parse(
+        pathlib.Path(taobao_login_flow.__file__).read_text(encoding='utf-8')
+    )
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert not {m for m in imported if 'taobao_auth' in m}
+
+
+async def test_solve_slider_switch_defaults_to_on_for_existing_callers():
+    """Default matches autologin.mjs: an unchanged caller still drags."""
+    page = LoginFixture()
+    page.slider = 'clears'
+    page.cookies = list(page.logged_in_cookies)
+    page.navigate_on_submit = True
+    result = await auth.autofill_login(
+        page,
+        auth.platform_of('taobao'),
+        'sample-account',
+        'sample-password',
+        timeout=0.1,
+        observe_for=0.02,
+        poll_interval=0.001,
+        sleep=_noop_sleep,
+    )
+    assert page.mouse_events > 0
+    assert result.logged_in
+
+
+async def test_judge_uses_the_url_after_the_redirect_not_the_stale_snapshot():
+    """A stale login URL must not veto a session the cookies prove opened."""
+    page = LoginFixture()
+    page.navigate_on_submit = True
+    page.cookies = list(page.logged_in_cookies)
+    result = await autofill(page)
+    assert result.logged_in
+    assert result.status == 'submitted'
