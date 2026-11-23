@@ -59,6 +59,26 @@ logger = logging.getLogger(__name__)
 # whichever backend won the bind.
 _BASE_PROXY_PORT = 9322 if DEMO_MODE else 9222
 
+
+def taobao_platforms(store: Store) -> list[str]:
+    """Store platforms the Chrome backend restores session cookies for.
+
+    Kept local (manager knows the store; chrome knows the restore) so
+    the backend never parses store rows itself.
+    """
+    try:
+        platforms = json.loads(store.platforms) if store.platforms else []
+    except ValueError:
+        return []
+    if not isinstance(platforms, list):
+        return []
+    return [
+        p
+        for p in platforms
+        if isinstance(p, str) and p in ('taobao', 'tmall', 'ali1688')
+    ]
+
+
 # app_settings key holding the orchestrator web browser's proxy port,
 # so it survives server restarts (the store equivalent lives on
 # BrowserSession.proxy_port; the store-less web browser has no such row
@@ -467,6 +487,12 @@ class BrowserManager:
                 row = await db.get(AppSettings, 'browser_headless')
                 browser_config['headless'] = bool(row and row.value == 'true')
 
+        # Taobao-family platforms on this store, for the Chrome
+        # backend's session-cookie gap-fill restore at startup (see
+        # chrome._restore_taobao_cookies). Empty for non-Taobao stores
+        # so the restore is a no-op there.
+        browser_config['taobao_platforms'] = taobao_platforms(store)
+
         backend = self._get_backend(store.id, store.browser_backend)
 
         # Write the wrapper BEFORE backend.start(): the wrapper is the ONLY
@@ -775,6 +801,24 @@ class BrowserManager:
     def get_cdp_port(self, store_id: str) -> int | None:
         info = self._active_sessions.get(store_id)
         return info.cdp_port if info else None
+
+    def is_store_busy(self, store_id: str) -> bool:
+        """True when a browser launch/teardown or live CDP client is active."""
+        if self._lock.holder is not None:
+            return True
+        backend = self._backends.get(store_id)
+        checker = getattr(backend, 'is_busy', None)
+        return bool(checker()) if callable(checker) else False
+
+    async def open_keepalive_tab(self, store_id: str, url: str):
+        """Open a keepalive probe tab on a running store backend, or None."""
+        if store_id not in self._active_sessions:
+            return None
+        backend = self._backends.get(store_id)
+        opener = getattr(backend, 'open_keepalive_tab', None)
+        if not callable(opener):
+            return None
+        return await opener(url)
 
 
 # Singleton

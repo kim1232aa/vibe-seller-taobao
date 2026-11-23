@@ -44,6 +44,9 @@ export function StoreForm({ mode, initialValues, onSubmit, onCancel, ...ziniaoPr
   const { t } = useTranslation()
   const [name, setName] = useState(initialValues?.name || '')
   const [backend] = useState(initialValues?.browser_backend || 'chrome')
+  const [platforms, setPlatforms] = useState<string[]>(
+    initialValues?.platforms || ['amazon']
+  )
   const [showProxy, setShowProxy] = useState(
     !!(initialValues?.browser_config?.proxy_server || initialValues?.browser_config?.proxy_bypass)
   )
@@ -55,17 +58,23 @@ export function StoreForm({ mode, initialValues, onSubmit, onCancel, ...ziniaoPr
   )
 
   const handleSubmit = () => {
-    if (!name.trim()) return
+    if (!name.trim() || platforms.length === 0) return
     const bc: Record<string, string> = {}
     if (backend === 'chrome' && proxyServer.trim()) bc.proxy_server = proxyServer.trim()
     if (backend === 'chrome' && proxyBypass.trim()) bc.proxy_bypass = proxyBypass.trim()
+    const platformCountries: Record<string, string[]> = { ...(initialValues?.platform_countries || {}) }
+    if (platforms.includes('taobao') && !(platformCountries.taobao?.length)) platformCountries.taobao = ['CN']
+    if (platforms.includes('tmall') && !(platformCountries.tmall?.length)) platformCountries.tmall = ['CN']
+    const defaultCountries: string[] = []
+    if (platforms.some(p => p === 'amazon' || p === 'noon')) defaultCountries.push('US')
+    if (platforms.some(p => p === 'taobao' || p === 'tmall')) defaultCountries.push('CN')
     onSubmit({
       name: name.trim(),
       browser_backend: backend,
       browser_config: bc,
-      platforms: initialValues?.platforms || ['amazon'],
-      countries: initialValues?.countries || ['US'],
-      platform_countries: initialValues?.platform_countries || {},
+      platforms,
+      countries: initialValues?.countries?.length ? initialValues.countries : defaultCountries,
+      platform_countries: platformCountries,
       ...(backend === 'ziniao' && ziniaoProps.selectedZiniaoAccountId ? {
         ziniao_account_id: ziniaoProps.selectedZiniaoAccountId,
         browser_oauth: ziniaoProps.selectedBrowserOauth,
@@ -73,7 +82,7 @@ export function StoreForm({ mode, initialValues, onSubmit, onCancel, ...ziniaoPr
     })
   }
 
-  const nameEmpty = !name.trim()
+  const submitDisabled = !name.trim() || platforms.length === 0
 
   // Per-backend label — don't show every anti-detect backend as "Ziniao".
   const backendLabel =
@@ -90,11 +99,36 @@ export function StoreForm({ mode, initialValues, onSubmit, onCancel, ...ziniaoPr
         <input
           value={name}
           onChange={e => setName(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && !nameEmpty && backend === 'chrome' && handleSubmit()}
+          onKeyDown={e => e.key === 'Enter' && !submitDisabled && backend === 'chrome' && handleSubmit()}
           placeholder={t('settings.storeName') + '...'}
           className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
           autoFocus
         />
+      </div>
+
+      <div>
+        <label className="block text-xs font-medium text-gray-600 mb-1">{t('settings.storePlatforms')}</label>
+        <div className="flex flex-wrap gap-2">
+          {(['amazon', 'noon', 'taobao', 'tmall'] as const).map(p => (
+            <button
+              key={p}
+              type="button"
+              onClick={() =>
+                setPlatforms(prev =>
+                  prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p]
+                )
+              }
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+                platforms.includes(p)
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-white text-gray-600 border-gray-300 hover:border-indigo-400'
+              }`}
+            >
+              {t(`settings.platform_${p}`)}
+            </button>
+          ))}
+        </div>
+        <p className="text-[10px] text-gray-400 mt-1">{t('settings.storePlatformsHint')}</p>
       </div>
 
       {mode === 'edit' && (
@@ -170,8 +204,8 @@ export function StoreForm({ mode, initialValues, onSubmit, onCancel, ...ziniaoPr
       <div className="flex gap-2 pt-1">
         <button
           onClick={handleSubmit}
-          disabled={nameEmpty}
-          className={`px-4 py-2 rounded-lg text-sm font-medium ${nameEmpty ? 'bg-gray-300 text-gray-500 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-700'}`}
+          disabled={submitDisabled}
+          className={`px-4 py-2 rounded-lg text-sm font-medium ${submitDisabled ? 'bg-gray-300 text-gray-500 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-700'}`}
         >
           {mode === 'create' ? t('common.create') : t('common.save')}
         </button>

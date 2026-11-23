@@ -22,7 +22,7 @@ import socket
 import aiohttp
 from playwright.async_api import async_playwright
 
-from app.browser import chromium_engine
+from app.browser import chromium_engine, cookie_vault, taobao_auth
 from app.browser.base import BrowserBackend, BrowserSessionInfo
 from app.browser.cdp_mux_proxy import CDPMuxProxy
 from app.browser.downloads import prepare_download_dir
@@ -32,6 +32,114 @@ from app.workspace.manager import VIBE_SELLER_DIR
 logger = logging.getLogger(__name__)
 
 PROFILES_DIR = VIBE_SELLER_DIR / 'browser_profiles'
+
+
+async def restore_taobao_cookies(context, browser_config: dict) -> None:
+    """Gap-fill Taobao-family session cookies from the encrypted vault.
+
+    Runs after the CDP endpoint is up, before the caller navigates.
+    Best-effort: a missing/locked vault (Linux without
+    ``VIBE_COOKIE_VAULT_KEY``, Keychain denied, …) logs once and
+    returns — the browser itself must never fail to start over a
+    backup it cannot read. Only restores for stores whose platforms
+    include a Taobao-family one, and only fills cookies that are
+    MISSING in the live jar (never overwrites a newer value).
+    """
+    platforms = browser_config.get('taobao_platforms')
+    if not isinstance(platforms, list) or not platforms or context is None:
+        return
+    try:
+        session = await context.new_cdp_session(
+            context.pages[0] if context.pages else await context.new_page()
+        )
+    except Exception as e:  # PlaywrightError and friends
+        logger.warning('Taobao cookie restore skipped: no CDP session (%s)', e)
+        return
+    store_slug = browser_config.get('store_slug', 'default')
+    profile_dir = PROFILES_DIR / store_slug
+    vault = cookie_vault.CookieVault(PROFILES_DIR)
+    for platform in platforms:
+        spec = taobao_auth.platform_of(platform)
+        if spec is None:
+            continue
+        try:
+            cookies = await vault.load(profile_dir, spec)
+            if cookies:
+                restored = await cookie_vault.restore_session_cookies(
+                    session.send, cookies, spec
+                )
+                if restored:
+                    logger.info(
+                        'Restored %d %s session cookies for store %s',
+                        restored,
+                        platform,
+                        store_slug,
+                    )
+        except cookie_vault.VaultUnavailableError as e:
+            logger.warning(
+                'Taobao cookie vault unavailable for store %s (%s): %s',
+                store_slug,
+                platform,
+                e,
+            )
+        except Exception as e:  # noqa: BLE001 - never break startup
+            logger.warning(
+                'Taobao cookie restore failed for store %s (%s): %s',
+                store_slug,
+                platform,
+                e,
+            )
+
+
+async def snapshot_taobao_cookies(context, browser_config: dict) -> None:
+    """Snapshot Taobao-family session cookies to the encrypted vault.
+
+    Runs before a clean browser shutdown so session-level cookies such
+    as ``unb`` survive even if Chrome later drops them or restarts
+    uncleanly. Best-effort: vault errors log a warning and never fail
+    shutdown.
+    """
+    platforms = browser_config.get('taobao_platforms')
+    if not isinstance(platforms, list) or not platforms or context is None:
+        return
+    if not context.pages:
+        return
+    try:
+        session = await context.new_cdp_session(context.pages[0])
+        cookies = await cookie_vault.read_session_cookies(session.send)
+    except Exception as e:
+        logger.warning('Taobao cookie snapshot skipped: %s', e)
+        return
+    store_slug = browser_config.get('store_slug', 'default')
+    profile_dir = PROFILES_DIR / store_slug
+    vault = cookie_vault.CookieVault(PROFILES_DIR)
+    for platform in platforms:
+        spec = taobao_auth.platform_of(platform)
+        if spec is None:
+            continue
+        try:
+            saved = await vault.save(profile_dir, spec, cookies)
+            if saved:
+                logger.debug(
+                    'Snapshotted %d %s session cookies for store %s',
+                    saved,
+                    platform,
+                    store_slug,
+                )
+        except cookie_vault.VaultUnavailableError as e:
+            logger.warning(
+                'Taobao cookie snapshot unavailable for store %s (%s): %s',
+                store_slug,
+                platform,
+                e,
+            )
+        except Exception as e:
+            logger.warning(
+                'Taobao cookie snapshot failed for store %s (%s): %s',
+                store_slug,
+                platform,
+                e,
+            )
 
 
 def _clear_singleton_locks(user_data_dir: pathlib.Path) -> None:
@@ -116,8 +224,10 @@ class ChromeBackend(BrowserBackend):
         self._pw = None  # Playwright instance
         self._context = None  # Playwright BrowserContext (persistent)
         self._browser = None  # Playwright Browser object
+        self._last_browser_config: dict = {}
 
     async def start(self, browser_config: dict) -> BrowserSessionInfo:
+        self._last_browser_config = dict(browser_config)
         proxy_port = int(browser_config.get('proxy_port', 9222))
         # `headless` is injected by BrowserManager from the
         # `browser_headless` app_setting before reaching here. The
@@ -272,10 +382,39 @@ class ChromeBackend(BrowserBackend):
         if browser and hasattr(browser, 'process') and browser.process:
             pid = browser.process.pid
 
+        # Restore Taobao-family session cookies the profile lost (a
+        # hard browser kill wipes session-level cookies like ``unb``
+        # even though the profile dir persists). Gap-fill only — never
+        # overwrites a newer live cookie. Vault failures are logged
+        # and swallowed: the browser works without a backup, the login
+        # just won't be revived by it. See app/browser/cookie_vault.py.
+        await restore_taobao_cookies(self._context, browser_config)
+
         return BrowserSessionInfo(
             cdp_port=debug_port,
             pid=pid,
         )
+
+    def is_busy(self) -> bool:
+        """True when a task/client is actively driving this browser."""
+        return bool(self._proxy and self._proxy.has_active_clients())
+
+    async def open_keepalive_tab(self, url: str):
+        """Open a fresh tab on the running context and return (send, close)."""
+        if self._context is None:
+            return None
+        page = await self._context.new_page()
+        try:
+            await page.goto(url, wait_until='domcontentloaded')
+            session = await self._context.new_cdp_session(page)
+        except Exception:
+            await page.close()
+            raise
+
+        async def close() -> None:
+            await page.close()
+
+        return session.send, close
 
     async def stop(self, info: BrowserSessionInfo | None = None) -> None:
         # ``info`` is unused (teardown works off the instance's own
@@ -284,6 +423,8 @@ class ChromeBackend(BrowserBackend):
         # e.g. the aux browser — can call ``stop()`` to release the proxy,
         # context and Playwright driver instead of raising TypeError and
         # leaking a live Chromium.
+        await snapshot_taobao_cookies(self._context, self._last_browser_config)
+        self._last_browser_config = {}
         try:
             if self._proxy:
                 if self._proxy.has_active_clients():
