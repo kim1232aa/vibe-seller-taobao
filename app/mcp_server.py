@@ -30,12 +30,16 @@ import sys
 from urllib.parse import quote, urlencode
 
 import httpx
+from pydantic import ValidationError
 
 from app import vision
 from app.config import BACKEND_PORT, LOCALHOST, VIBE_SELLER_DIR
 from app.mcp_tool_schemas import TOOLS
 from app.notifiers.base import PLATFORMS
 from app.skill_pack import pack_skill_dir
+from app.taobao_publish import pipeline as taobao_publish
+from app.taobao_publish.descriptions import DescBackfillRequest
+from app.taobao_publish.models import PublishDraft
 from app.text_utils import sanitize_json
 
 # ``--tools`` sets a hard allowlist for non-task sessions: the
@@ -370,6 +374,16 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                 f'/api/tasks/{_config["task_id"]}/report-declaration',
                 {'month': arguments.get('month')},
             )
+        elif name == 'vibe_seller_taobao_validate_publish':
+            draft = PublishDraft.model_validate(arguments)
+            result = taobao_publish.validate_publish(draft).model_dump(
+                mode='json'
+            )
+        elif name == 'vibe_seller_taobao_plan_desc_backfill':
+            request = DescBackfillRequest.model_validate(arguments)
+            result = taobao_publish.plan_desc_backfill(request).model_dump(
+                mode='json'
+            )
         elif name == 'vibe_seller_get_schedule_state':
             key = quote(arguments['key'], safe='')
             result = await call_api(
@@ -482,6 +496,22 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
             return json.dumps({'error': f'Unknown tool: {name}'})
 
         return json.dumps(result, ensure_ascii=False, indent=2)
+    except ValidationError as e:
+        return json.dumps({
+            'error': 'Invalid tool arguments',
+            'issues': [
+                {
+                    'path': issue['loc'],
+                    'type': issue['type'],
+                    'message': issue['msg'],
+                }
+                for issue in e.errors(
+                    include_input=False,
+                    include_context=False,
+                    include_url=False,
+                )
+            ],
+        })
     except KeyError as e:
         # ``arguments['path']`` on a call without it: say what is missing
         # (a bare ``"'path'"`` named nothing the model could act on).

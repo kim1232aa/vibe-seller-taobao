@@ -9,6 +9,7 @@ from app import vision
 from app.mcp_ad_tool_schemas import _ALWAYS_LOADED, AD_TOOLS
 from app.mcp_email_tool_schemas import EMAIL_TOOLS
 from app.mcp_report_tool_schemas import REPORT_TOOLS
+from app.mcp_taobao_tool_schemas import TAOBAO_TOOLS
 from app.mcp_workspace_tool_schemas import WORKSPACE_EDIT_TOOLS
 
 # Agent-facing image-model enum + a CONCISE guidance line, both derived
@@ -42,6 +43,7 @@ _IMAGE_MODEL_GUIDE = (
 TOOLS = [
     *AD_TOOLS,
     *REPORT_TOOLS,
+    *TAOBAO_TOOLS,
     *WORKSPACE_EDIT_TOOLS,
     {
         'name': 'vibe_seller_ads_call',
