@@ -170,6 +170,8 @@ interface ConversationStreamProps {
     prompt: string,
     model: string,
     addedReferences: string[],
+    aspectRatio?: string,
+    provider?: string,
   ) => void
   questionBannerRef: React.RefObject<HTMLDivElement | null>
   isActive: boolean
@@ -351,6 +353,8 @@ export function ConversationStream({
                 model={item.imageRequest!.model}
                 models={item.imageRequest!.models}
                 referenceImages={item.imageRequest!.referenceImages}
+                aspectRatio={item.imageRequest!.aspectRatio}
+                provider={item.imageRequest!.provider}
                 kind={item.imageRequest!.kind}
                 resolved={item.imageRequest!.resolved}
                 expired={item.imageRequest!.expired}
