@@ -443,9 +443,10 @@ async def _targets(
     for fid in _candidate_ids(tree, frame_id, hints):
         url = _url_of(tree, fid)
         frame = by_url.get(url) if url else None
-        if frame is None and url:
-            # The candidate's URL is unknown to the root tree (OOPIF or
-            # between navigations): match the frame id directly.
+        if frame is None:
+            # The candidate's URL is unknown to the root tree (an OOPIF runs
+            # in another renderer and is absent there, or the id is stale):
+            # match the Playwright frame object directly.
             for candidate in getattr(page, 'frames', ()) or ():
                 if str(getattr(candidate, 'id', '') or '') == fid:
                     frame = candidate

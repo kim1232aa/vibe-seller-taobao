@@ -299,6 +299,7 @@ class LoginFixture:
         # Empty by default: a test opts into "logged in" with
         # ``page.cookies = list(page.logged_in_cookies)``.
         self.cookies = []
+        self.scan_frames: list[str] = []
         # 'absent' (never renders), 'clears' (knob gone after release) or
         # 'stuck' (all three drag variants fail and the knob stays).
         self.slider = 'absent'
@@ -344,11 +345,12 @@ class LoginFixtureSession:
     async def send(self, method, params):
         fx = self.fixture
         if method == 'Page.getFrameTree':
+            # The root session's frame tree only knows its own process: an
+            # OOPIF runs in another renderer, so it is absent here and only
+            # reachable through page.frames / its own CDP session. That
+            # separation is exactly what the OOPIF tests assert.
             root = {'frame': {'id': self.frame_id, 'url': self.frame.url}}
             if self.frame_id == 'root' and not fx.oopif:
-                # OOPIF frames are owned by their own session: the root
-                # session's frame tree only knows its own process, and the
-                # havana frame is discovered through page.frames instead.
                 child_url = fx.login_url if fx.aliased else fx.child.url
                 root['childFrames'] = [
                     {'frame': {'id': 'havana', 'url': child_url}}
@@ -396,6 +398,7 @@ class LoginFixtureSession:
                 fx.resubmits += 1
                 return {'result': {'value': {'status': 'submitted'}}}
             if 'vibe-store-scan' in expression:
+                fx.scan_frames.append(self.frame_id)
                 value = fx.scan.get(frame_id) or fx.after.get(frame_id, {})
                 return {
                     'result': {
@@ -811,3 +814,24 @@ async def test_judge_uses_the_url_after_the_redirect_not_the_stale_snapshot():
     assert page.main_frame.url != stale, 'redirect must happen after snapshot'
     assert result.logged_in
     assert result.status == 'submitted'
+
+
+async def test_oopif_captcha_scan_uses_the_frames_own_cdp_session():
+    """A challenge rendered inside an OOPIF is read from its own session.
+
+    The scan must not be silently routed from the page session: an OOPIF is
+    a different renderer, and the page session answering for its frameId is
+    exactly the wrong-process addressing this blocks.
+    """
+    page = LoginFixture(oopif=True)
+    page.slider = 'absent'
+    page.after['havana'] = {'body': '请完成短信验证码'}
+    result = await autofill(page)
+    assert result.status == 'needs_human_verification'
+    assert result.hint == auth.login_flow.HINT_CAPTCHA
+    assert page.mouse_events == 0
+    # The scan must be served by the frame's own CDP session, not answered
+    # from the page session after the OOPIF session failed.
+    assert 'havana' in page.scan_frames
+    # A session was opened for the OOPIF and detached with the stack.
+    assert 'havana' in page.detached
