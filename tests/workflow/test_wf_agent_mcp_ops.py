@@ -661,13 +661,15 @@ class TestAppSettings:
     async def test_vision_get_update(self, admin_client, monkeypatch):
         saved = {}
 
-        def fake_save(key: str) -> None:
-            saved['key'] = key
+        def fake_save(**kwargs) -> None:
+            saved.update(kwargs)
+            if 'kie_api_key' in kwargs:
+                saved['key'] = kwargs['kie_api_key']
 
         monkeypatch.setattr('app.vision.save_vision_config', fake_save)
         monkeypatch.setattr(
             'app.vision.get_kie_api_key',
-            lambda: saved.get('key'),
+            lambda: saved.get('kie_api_key'),
         )
         empty, _ = await call_tool(
             admin_client, 'app_settings', {'action': 'vision_get'}
@@ -1739,12 +1741,15 @@ class TestMaskedRoundTripVisionKey:
     ):
         saved = {}
 
-        def fake_save(key: str) -> None:
-            saved['key'] = key
+        def fake_save(**kwargs) -> None:
+            saved.update(kwargs)
+            if 'kie_api_key' in kwargs:
+                saved['key'] = kwargs['kie_api_key']
 
         monkeypatch.setattr('app.vision.save_vision_config', fake_save)
         monkeypatch.setattr(
-            'app.vision.get_kie_api_key', lambda: saved.get('key')
+            'app.vision.get_kie_api_key',
+            lambda: saved.get('kie_api_key'),
         )
         await call_tool(
             admin_client,
@@ -1765,12 +1770,16 @@ class TestMaskedRoundTripVisionKey:
         self, admin_client, monkeypatch
     ):
         saved = {}
+
+        def fake_save(**kwargs) -> None:
+            saved.update(kwargs)
+            if 'kie_api_key' in kwargs:
+                saved['key'] = kwargs['kie_api_key']
+
+        monkeypatch.setattr('app.vision.save_vision_config', fake_save)
         monkeypatch.setattr(
-            'app.vision.save_vision_config',
-            lambda key: saved.__setitem__('key', key),
-        )
-        monkeypatch.setattr(
-            'app.vision.get_kie_api_key', lambda: saved.get('key')
+            'app.vision.get_kie_api_key',
+            lambda: saved.get('kie_api_key'),
         )
         _, envelope = await call_tool(
             admin_client,
