@@ -9,7 +9,7 @@ forms. One endpoint shape covers every secret-bearing resource:
 * ``chat_bot``        — ``webhook_url`` / ``secret``
 * ``email_account``   — ``password`` (decrypted)
 * ``ziniao_account``  — ``password`` (decrypted)
-* ``vision``          — ``kie_api_key``
+* ``vision``          — ``kie_api_key`` / ``magpie_api_key``
 * ``dida365``         — ``client_secret``
 
 Body ``{resource, id, field}`` (``id`` unused for the singleton
@@ -57,7 +57,7 @@ from app.models.ziniao_account import ZiniaoAccount
 from app.rest_secret_guard import mark_secret_disclosure
 from app.routers.dida365_oauth import load_backend_config
 from app.utils.crypto import decrypt_password
-from app.vision import get_kie_api_key
+from app.vision import get_kie_api_key, get_magpie_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -114,10 +114,14 @@ async def _reveal_ziniao_password(resource_id: str, field: str):
 
 
 async def _reveal_vision_key(_resource_id: str, field: str):
-    if field != 'kie_api_key':
+    getters = {
+        'kie_api_key': get_kie_api_key,
+        'magpie_api_key': get_magpie_api_key,
+    }
+    getter = getters.get(field)
+    if getter is None:
         return None
-    key = get_kie_api_key()
-    return key or None
+    return getter() or None
 
 
 async def _reveal_dida_secret(_resource_id: str, field: str):

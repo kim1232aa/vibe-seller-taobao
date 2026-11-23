@@ -63,7 +63,7 @@ def _visible_tools() -> list:
     from the local config — the MCP process is per-session, so the set
     is stable within a session (no ``list_changed`` needed)."""
     tools = TOOLS
-    if not (vision.get_kie_api_key() or vision.is_fake()):
+    if not vision.vision_ready():
         tools = [
             t for t in tools if t.get('name') != 'vibe_seller_generate_image'
         ]
@@ -465,6 +465,8 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                     'reference_images': arguments.get('reference_images', []),
                     'output_name': arguments.get('output_name'),
                     'kind': arguments.get('kind'),
+                    'aspect_ratio': arguments.get('aspect_ratio'),
+                    'provider': arguments.get('provider'),
                 },
                 timeout=None,
             )

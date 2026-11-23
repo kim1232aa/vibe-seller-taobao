@@ -74,7 +74,7 @@ from app.models.email_account import EmailAccount
 from app.models.ziniao_account import ZiniaoAccount
 from app.routers.dida365_oauth import load_backend_config
 from app.utils.crypto import decrypt_password
-from app.vision import get_kie_api_key
+from app.vision import get_kie_api_key, get_magpie_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -208,8 +208,11 @@ async def _stored_chat_bot(match: dict[str, str], body: dict) -> StoredMap:
 
 
 async def _stored_vision_key(match: dict[str, str], body: dict) -> StoredMap:
-    """The stored kie.ai key."""
-    return {'kie_api_key': get_kie_api_key()}
+    """Stored vision secrets (kie.ai and magpie)."""
+    return {
+        'kie_api_key': get_kie_api_key(),
+        'magpie_api_key': get_magpie_api_key(),
+    }
 
 
 async def _stored_email_password(

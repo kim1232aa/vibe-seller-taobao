@@ -8,7 +8,7 @@ import io
 from PIL import Image
 import pytest
 
-from app import vision, vision_catalog, vision_models
+from app import mcp_server, vision, vision_catalog, vision_models
 from app.mcp_tool_schemas import TOOLS
 
 pytestmark = pytest.mark.unit
@@ -420,3 +420,136 @@ def test_slash_model_id_selects_magpie_even_if_provider_says_kie():
     assert vision.resolve_provider(None, 'auto/MiniMax-Image') == 'magpie'
     assert vision.resolve_provider('magpie', 'nano-banana-pro-2k') == 'magpie'
     assert vision.resolve_provider(None, 'nano-banana-pro-2k') == 'kie'
+
+
+def test_magpie_without_model_defaults_to_first_gateway_id():
+    model = vision.resolve_request_model('magpie', None)
+    assert model == vision_models.MAGPIE_MODEL_IDS[0]
+    assert '/' in model
+
+
+def test_magpie_confirm_card_lists_gateway_ids_not_kie_catalog():
+    card = vision.build_confirm_card(
+        prompt='p',
+        model=vision_models.MAGPIE_MODEL_IDS[0],
+        provider='magpie',
+    )
+    ids = {m['id'] for m in card['models']}
+    assert vision_models.MAGPIE_MODEL_IDS[0] in ids
+    assert 'nano-banana-pro-2k' not in ids
+
+
+def test_confirm_kie_model_without_explicit_magpie_routes_to_kie():
+    assert (
+        vision.resolve_confirm_provider(
+            decision_provider=None,
+            request_provider='magpie',
+            model='nano-banana-pro-2k',
+        )
+        == 'kie'
+    )
+    assert (
+        vision.resolve_confirm_provider(
+            decision_provider='magpie',
+            request_provider='magpie',
+            model='nano-banana-pro-2k',
+        )
+        == 'magpie'
+    )
+
+
+async def test_kie_auto_ratio_skips_pixel_check_and_still_sends_auto(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(512, 512))
+    monkeypatch.setattr(vision.httpx, 'AsyncClient', _RecordingClient)
+    monkeypatch.setattr(vision, 'get_kie_api_key', lambda: _PLACEHOLDER_KEY)
+
+    async def _no_sleep(*a, **k):
+        return None
+
+    monkeypatch.setattr(vision.asyncio, 'sleep', _no_sleep)
+    monkeypatch.setenv('VISION_FAKE', '0')
+
+    data = await vision.generate_image(
+        prompt='p',
+        model='nano-banana-pro-2k',
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='auto',
+    )
+    assert data[:8] == b'\x89PNG\r\n\x1a\n'
+    assert _RecordingClient.last_json['input']['aspect_ratio'] == 'auto'
+
+
+async def test_magpie_invalid_ratio_is_400_before_any_network(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+
+    with pytest.raises(vision.RatioUnsupported) as exc:
+        await vision.generate_image(
+            prompt='p',
+            model='auto/MiniMax-Image',
+            reference_images=[],
+            task_dir=tmp_path,
+            aspect_ratio='3/4',
+            provider='magpie',
+        )
+    assert '3/4' in str(exc.value)
+    assert _RecordingClient.created == 0
+    assert _RecordingClient.posts == 0
+
+
+async def test_magpie_auto_ratio_is_400_before_any_network(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+
+    with pytest.raises(vision.RatioUnsupported):
+        await vision.generate_image(
+            prompt='p',
+            model='auto/MiniMax-Image',
+            reference_images=[],
+            task_dir=tmp_path,
+            aspect_ratio='auto',
+            provider='magpie',
+        )
+    assert _RecordingClient.posts == 0
+
+
+async def test_mcp_generate_image_forwards_aspect_ratio_and_provider(
+    monkeypatch,
+):
+    captured = {}
+
+    async def _fake_call(method, path, body=None, timeout=60, **k):
+        captured['method'] = method
+        captured['path'] = path
+        captured['body'] = body
+        captured['timeout'] = timeout
+        return {'status': 'ok'}
+
+    monkeypatch.setattr(mcp_server, 'call_api', _fake_call)
+    mcp_server._config['task_id'] = 'task-unit'
+    await mcp_server.handle_tool_call(
+        'vibe_seller_generate_image',
+        {
+            'prompt': 'main shot',
+            'model': 'gptfree-pool/gpt-image-2.6',
+            'aspect_ratio': '3:4',
+            'provider': 'magpie',
+        },
+    )
+    assert captured['method'] == 'POST'
+    assert captured['path'].endswith('/image/generate')
+    assert captured['body']['aspect_ratio'] == '3:4'
+    assert captured['body']['provider'] == 'magpie'
+    assert captured['body']['model'] == 'gptfree-pool/gpt-image-2.6'
+    assert captured['timeout'] is None

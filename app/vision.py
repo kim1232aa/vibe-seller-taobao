@@ -1,23 +1,4 @@
-"""Vision image-generation config + providers + confirm registry.
-
-Three concerns live here, deliberately together because they are small
-and only ever used as a unit by ``app/routers/vision.py``:
-
-1. **Config** — kie.ai and magpie secrets in ``~/.vibe-seller/vision.json``
-   (mirrors ``profiles.json``: a secret, so NOT the DB), read back masked.
-   Env vars ``KIE_API_KEY`` / ``MAGPIE_API_KEY`` / ``MAGPIE_BASE_URL`` win.
-2. **Providers** — kie.ai (createTask + poll) and magpie (OpenAI-compatible
-   ``POST {base}/v1/images/generations``). Magpie sends ``size`` (WxH,
-   live-verified) and ``aspect_ratio`` (unverified); decoded pixels are
-   the final check. A ``VISION_FAKE`` env switch short-circuits the
-   network so e2e/CI can exercise the confirm→save→display path.
-3. **Confirm registry** — an in-process ``request_id -> asyncio.Future``
-   map. The generate endpoint (called by the MCP tool) parks on the
-   future after emitting an ``image_request`` SSE event; the confirm
-   endpoint (called by the user's browser) resolves it with the possibly
-   edited prompt/model. Both endpoints run in the one backend process,
-   so a module-level dict is the whole mechanism.
-"""
+"""Vision config, kie/magpie providers, and the confirm-card registry."""
 
 from __future__ import annotations
 
@@ -83,18 +64,7 @@ def is_known_model(model_id: str | None) -> bool:
 
 
 def resolve_model_id(model_id: str | None) -> str:
-    """A requested id → the id to use.
-
-    A catalog id is kept as-is, EVEN if the availability check has
-    since hidden it: an id here was already chosen (proposed, confirmed
-    on a card, or named by a resume after a timeout), and silently
-    swapping it would generate — and bill — a different model than the
-    one shown, or orphan an in-flight job. kie.ai rejecting a truly
-    delisted slug is an honest error; a substitution is not. An id that
-    left the catalog maps to its named successor (agents and saved
-    prompts may still say ``gpt-image-2-2k``); anything else is the
-    default.
-    """
+    """A requested id → the id to use (catalog, successor, or default)."""
     if is_known_model(model_id):
         return model_id
     successor = vision_catalog.retired_successor(model_id or '')
@@ -104,14 +74,7 @@ def resolve_model_id(model_id: str | None) -> str:
 
 
 def resolve_proposal_id(model_id: str | None, keep: str | None = None) -> str:
-    """The model a NEW confirm card proposes.
-
-    Only a selectable (visible) model may be proposed: the card lists
-    and prices visible models, and kie.ai rejects a delisted slug. The
-    one exception is ``keep`` — the model of a job already in flight
-    for this task (a 504 resume), which must stay that model or the
-    billed job is orphaned and paid for twice.
-    """
+    """The model a NEW confirm card proposes (visible, or in-flight keep)."""
     ids = model_ids()
     if model_id in ids:
         return model_id
@@ -165,6 +128,52 @@ def resolve_provider(provider: str | None, model: str | None = None) -> str:
     return 'kie'
 
 
+def magpie_catalog_public() -> list[dict]:
+    """Gateway model ids as confirm-card rows (no kie.ai prices)."""
+    ids = vision_models.MAGPIE_MODEL_IDS
+    return [
+        {
+            'id': mid,
+            'provider': 'Magpie',
+            'label': mid,
+            'usd': 0.0,
+            'cny': 0.0,
+            'default': i == 0,
+        }
+        for i, mid in enumerate(ids)
+    ]
+
+
+def resolve_request_model(
+    provider: str | None, model: str | None, keep: str | None = None
+) -> str:
+    """Model id for a new confirm card; magpie defaults to MAGPIE_MODEL_IDS[0]."""
+    if resolve_provider(provider, model) != 'magpie':
+        return resolve_proposal_id(model, keep=keep)
+    wanted = (model or '').strip()
+    if wanted:
+        return wanted
+    ids = vision_models.MAGPIE_MODEL_IDS
+    return keep if keep in ids else ids[0]
+
+
+def resolve_confirm_provider(
+    *,
+    decision_provider: str | None,
+    request_provider: str | None,
+    model: str | None,
+) -> str:
+    """Provider after confirm; a kie catalog id is not sent to magpie."""
+    explicit = (decision_provider or '').strip().lower()
+    if explicit in ('kie', 'magpie'):
+        return resolve_provider(explicit, model)
+    if model and '/' in model:
+        return 'magpie'
+    if is_known_model(model):
+        return 'kie'
+    return resolve_provider(request_provider, model)
+
+
 def build_confirm_card(
     *,
     prompt: str,
@@ -177,9 +186,15 @@ def build_confirm_card(
 ) -> dict:
     """Confirm-card payload: prompt/model/catalog plus ratio and provider."""
     backend = resolve_provider(provider, model)
-    models = catalog_public(include=model)
+    models = (
+        magpie_catalog_public()
+        if backend == 'magpie'
+        else catalog_public(include=model)
+    )
     if backend == 'magpie' and model not in {m['id'] for m in models}:
-        models = models + [
+        models = magpie_catalog_public()
+        models.insert(
+            0,
             {
                 'id': model,
                 'provider': 'Magpie',
@@ -187,8 +202,8 @@ def build_confirm_card(
                 'usd': 0.0,
                 'cny': 0.0,
                 'default': False,
-            }
-        ]
+            },
+        )
     return {
         'prompt': prompt,
         'model': model,
@@ -199,6 +214,17 @@ def build_confirm_card(
         'aspect_ratio': aspect_ratio or '',
         'provider': backend,
     }
+
+
+def config_update_kwargs(body: dict) -> dict:
+    """Fields present on a config PUT; omitted keys stay stored."""
+    keys = ('kie_api_key', 'magpie_api_key', 'magpie_base_url')
+    return {k: body.get(k) or '' for k in keys if k in body}
+
+
+def vision_ready() -> bool:
+    """True when any image backend can run (or VISION_FAKE)."""
+    return is_fake() or bool(get_kie_api_key()) or backend_configured('magpie')
 
 
 # ─────────────────────────── config ───────────────────────────
@@ -308,24 +334,13 @@ def backend_configured(provider: str | None) -> bool:
 
 _pending_confirms: dict[str, asyncio.Future] = {}
 _pending_by_task: dict[str, str] = {}  # task_id -> request_id
-# request_id -> card payload (prompt/model/models/reference_images/…), so
-# the confirm card can be re-served when a client opens the task AFTER the
-# image_request SSE already fired (the tool blocks on the future until the
-# user confirms; without this the card is unrecoverable on reconnect).
-_pending_payload: dict[str, dict] = {}
+_pending_payload: dict[str, dict] = {}  # card payload for reconnect
 
 
 def create_confirm(
     request_id: str, task_id: str, payload: dict | None = None
 ) -> asyncio.Future:
-    """Register a pending confirmation and return its future.
-
-    ``payload`` is the card data (prompt/model/models/reference_images/
-    output_name/kind) kept so ``get_pending_request`` can re-serve the
-    card on reconnect. Returns the request_id of a superseded prior
-    request via ``supersede_pending`` — call that first (it needs the
-    event loop running) if you want to notify the frontend.
-    """
+    """Register a pending confirmation and return its future."""
     fut: asyncio.Future = asyncio.get_event_loop().create_future()
     _pending_confirms[request_id] = fut
     _pending_by_task[task_id] = request_id
@@ -334,9 +349,7 @@ def create_confirm(
 
 
 def get_pending_request(task_id: str) -> dict | None:
-    """The still-pending confirm card for ``task_id`` (payload + id), or
-    None. Lets a client that connected after the ``image_request`` event
-    recover the card instead of the task blocking forever."""
+    """Still-pending confirm card for ``task_id``, or None."""
     req_id = _pending_by_task.get(task_id)
     if not req_id:
         return None
@@ -378,14 +391,7 @@ def discard_confirm(request_id: str, task_id: str | None = None) -> None:
 
 
 async def interrupt_pending_confirm(task_id: str) -> bool:
-    """Retire a pending confirm card when the user replies instead of
-    confirming. Resolves the parked future as ``interrupted`` (so the
-    blocked ``generate`` tool returns at once, telling the agent to read
-    the user's message rather than generate the proposal) and emits
-    ``image_request_interrupted`` so the card shows a truthful, retired
-    footer — distinct from ``image_request_expired`` (replaced by a newer
-    request). No-op (returns False) if nothing is pending, i.e. the image
-    is already generating or there was never a card."""
+    """Retire a pending confirm as ``interrupted`` when the user chats."""
     pending = get_pending_request(task_id)
     if not pending:
         return False
@@ -437,35 +443,14 @@ async def _resolve_reference(
     return await _upload_local_file(client, local, api_key)
 
 
-# ── Poll budget ───────────────────────────────────────────────────
-#
-# kie.ai generation is async: createTask returns a taskId, then we poll
-# recordInfo until ``success``. The budget below is how long we are
-# willing to poll, and it is per RESOLUTION TIER because generation time
-# scales with output pixels — a flat budget sized for 2K kills 4K jobs.
-#
-# Measured against the live endpoint (2026-07, nano-banana-pro, same
-# prompt + reference): 2K lands in ~60s; 4K took 147s on one run and blew
-# past 240s on another (a real user generation, which the flat 60x4s
-# budget then killed at 4m17s). So 4K's tail is what needs covering, not
-# its median — hence 600s, ~4x the measured median.
-#
-# Giving up does NOT cancel the kie.ai job: it finishes and is billed.
-# That is why exhaustion raises :class:`GenerationTimeout` carrying the
-# taskId instead of a bare RuntimeError — see that class.
+# kie.ai poll budget is per resolution tier (4K tails past 240s).
 _POLL_EVERY_S = 4
 _POLL_BUDGET_S = {'1K': 240, '2K': 240, '4K': 600}
 _POLL_BUDGET_DEFAULT_S = 240
 
 
 def poll_budget_s(m: ImageModel) -> int:
-    """Seconds we are willing to poll for *m*'s tier.
-
-    Tier comes from the model's own ``extra['resolution']`` (the param
-    the tier injects). Models whose tier is quality- or speed-based
-    rather than resolution-based (``quality`` / ``rendering_speed``) get
-    the default.
-    """
+    """Seconds we are willing to poll for *m*'s resolution tier."""
     return _POLL_BUDGET_S.get(
         str(m.extra.get('resolution') or ''), _POLL_BUDGET_DEFAULT_S
     )
@@ -507,11 +492,15 @@ def apply_kie_ratio(image_input: dict, family_id: str, ratio: str) -> dict:
 
 def _parse_ratio(ratio: str) -> tuple[int, int]:
     parts = (ratio or '').strip().split(':')
+    msg = f'invalid aspect ratio {ratio!r} (unsupported-for-ratio)'
     if len(parts) != 2:
-        raise ValueError(f'invalid aspect ratio {ratio!r}')
-    w, h = int(parts[0]), int(parts[1])
+        raise RatioUnsupported(msg)
+    try:
+        w, h = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise RatioUnsupported(msg)
     if w <= 0 or h <= 0:
-        raise ValueError(f'invalid aspect ratio {ratio!r}')
+        raise RatioUnsupported(msg)
     return w, h
 
 
@@ -565,14 +554,7 @@ def assert_image_aspect(data: bytes, ratio: str, model: str) -> None:
 
 
 class GenerationTimeout(RuntimeError):
-    """Our poll budget ran out while the kie.ai job was still running.
-
-    Carries ``kie_task_id`` because giving up on our side does NOT cancel
-    the job — it completes on kie.ai and is billed either way. Dropping
-    the id orphans an image the user paid for and makes a retry pay a
-    second time, so callers must keep it and resume polling instead
-    (``generate_image(resume_task_id=...)``).
-    """
+    """Poll budget ran out; ``kie_task_id`` must be resumed, not recreated."""
 
     def __init__(self, kie_task_id: str, waited_s: int, model_id: str):
         self.kie_task_id = kie_task_id
@@ -594,19 +576,15 @@ async def generate_image(
     aspect_ratio: str | None = None,
     provider: str | None = None,
 ) -> bytes:
-    """Generate one image and return the bytes.
-
-    ``provider`` is ``kie`` (default) or ``magpie``. kie.ai behaviour is
-    unchanged when no ratio is asked. Magpie sends both ``size`` (WxH,
-    live-verified) and ``aspect_ratio`` (unverified); decoded pixels are
-    the final check — a 1:1 image is never accepted as 3:4. Honours
-    ``VISION_FAKE``.
-    """
+    """Generate one image. Magpie sends size+aspect_ratio; pixels are checked."""
     ratio = (aspect_ratio or '').strip() or None
     backend = resolve_provider(provider, model)
+    check_pixels = bool(ratio) and ratio.lower() != 'auto'
+    if check_pixels:
+        magpie_size(ratio) if backend == 'magpie' else _parse_ratio(ratio)
     if is_fake():
-        png = _fake_png(prompt, model, ratio)
-        if ratio:
+        png = _fake_png(prompt, model, ratio if check_pixels else None)
+        if check_pixels:
             assert_image_aspect(png, ratio, model)
         return png
     if backend == 'magpie':
@@ -624,7 +602,7 @@ async def generate_image(
             resume_task_id=resume_task_id,
             aspect_ratio=ratio,
         )
-    if ratio:
+    if check_pixels:
         assert_image_aspect(png, ratio, model)
     return png
 
@@ -640,6 +618,11 @@ async def _generate_magpie(
         raise VisionConfigError('magpie base URL not configured')
     body: dict = {'model': model, 'prompt': prompt}
     if aspect_ratio:
+        if aspect_ratio.lower() == 'auto':
+            raise RatioUnsupported(
+                'magpie does not accept aspect ratio '
+                f'{aspect_ratio!r} (unsupported-for-ratio)'
+            )
         body['size'] = magpie_size(aspect_ratio)
         body['aspect_ratio'] = aspect_ratio
     logger.info('magpie generate model=%s key=%s', model, mask_key(api_key))
@@ -756,11 +739,7 @@ async def _generate_kie(
 def _fake_png(
     prompt: str, model: str, aspect_ratio: str | None = None
 ) -> bytes:
-    """A deterministic placeholder PNG for VISION_FAKE mode.
-
-    Uses Pillow when present for a legible tile; otherwise a bundled
-    1x1 PNG so the display path still renders an ``<img>``.
-    """
+    """Deterministic placeholder PNG for VISION_FAKE (Pillow if present)."""
     try:
         from PIL import Image, ImageDraw  # noqa: PLC0415
 

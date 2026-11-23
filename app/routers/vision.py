@@ -158,12 +158,7 @@ async def put_vision_config(
     if current_user.role != 'admin':
         raise HTTPException(status_code=403, detail='Admin access required')
     body = sanitize_json(body)
-    magpie_kw = {}
-    if 'magpie_api_key' in body:
-        magpie_kw['magpie_api_key'] = body.get('magpie_api_key') or ''
-    if 'magpie_base_url' in body:
-        magpie_kw['magpie_base_url'] = body.get('magpie_base_url') or ''
-    vision.save_vision_config(body.get('kie_api_key', ''), **magpie_kw)
+    vision.save_vision_config(**vision.config_update_kwargs(body))
     key = vision.get_kie_api_key()
     telemetry.send(TelemetryEvent.VISION_KEY_SAVED, {'key_set': bool(key)})
     catalog_job = sync_scheduler.jobs.get(VISION_JOB)
@@ -236,12 +231,11 @@ async def generate_task_image(
     # A fresh proposal may only name a selectable model; the model of a
     # job still in flight for this task (a 504 resume) is kept.
     inflight = _INFLIGHT.get(task_id)
-    if provider == 'magpie' and requested_model:
-        model = requested_model
-    else:
-        model = vision.resolve_proposal_id(
-            requested_model, keep=inflight[1] if inflight else None
-        )
+    model = vision.resolve_request_model(
+        provider,
+        requested_model,
+        keep=inflight[1] if inflight else None,
+    )
     reference_images = body.get('reference_images') or []
     output_name = _safe_name(body.get('output_name') or 'image.png')
     kind = body.get('kind') or ''  # optional label e.g. "main"/"infographic"
@@ -315,13 +309,16 @@ async def generate_task_image(
     # The user picks from the card's list, so an id outside the catalog
     # means a stale or forged card: keep the agent's (resolved) choice.
     final_model = decision.get('model') or model
-    if provider != 'magpie' and not vision.is_known_model(final_model):
+    offered = {m.get('id') for m in card.get('models') or []}
+    if final_model not in offered:
         final_model = model
     final_ratio = (
         decision.get('aspect_ratio') or aspect_ratio or ''
     ).strip() or None
-    final_provider = vision.resolve_provider(
-        decision.get('provider') or provider, final_model
+    final_provider = vision.resolve_confirm_provider(
+        decision_provider=decision.get('provider'),
+        request_provider=provider,
+        model=final_model,
     )
     # References the user added in the confirm card (uploaded files →
     # workspace-relative paths, or pasted URLs) are appended.

@@ -62,6 +62,35 @@ def test_magpie_file_and_env_config(tmp_path, monkeypatch):
     assert 'sk-env' not in masked
 
 
+def test_config_update_omitting_kie_key_does_not_clear_it(
+    tmp_path, monkeypatch
+):
+    """PUT that only sets magpie must not wipe a stored kie key."""
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('KIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    vision.save_vision_config(kie_api_key='sk-kie-keep')
+    vision.save_vision_config(
+        **vision.config_update_kwargs({
+            'magpie_api_key': 'sk-test-0000',
+            'magpie_base_url': 'https://magpie.test',
+        })
+    )
+    assert vision.get_kie_api_key() == 'sk-kie-keep'
+    assert vision.get_magpie_api_key() == 'sk-test-0000'
+
+
+def test_config_update_explicit_empty_kie_key_clears_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('KIE_API_KEY', raising=False)
+    vision.save_vision_config(kie_api_key='sk-kie-keep')
+    vision.save_vision_config(
+        **vision.config_update_kwargs({'kie_api_key': ''})
+    )
+    assert vision.get_kie_api_key() is None
+
+
 def test_is_fake(monkeypatch):
     monkeypatch.setenv('VISION_FAKE', '1')
     assert vision.is_fake() is True
