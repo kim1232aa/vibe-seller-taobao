@@ -605,3 +605,148 @@ async def test_injected_client_factory_matches_vision_transport(tmp_path):
     out = await reviewer.inspect(_vin(tmp_path))
     assert out.verdict is AV.PASS
     assert inner.calls
+
+
+_TOWER_IDENTITY_REJECT_RAW = (
+    'Gemini is developed by Google.\n\n'
+    '{"verdict":"reject","text_seen":["清新萌趣印花","纯棉面料，柔软舒适",'
+    '"4条","婴幼儿品质"],"product":"children\'s underwear","reasons":'
+    '["The image contains prominent Chinese marketing text overlays and '
+    'badges that are prohibited on main product images.",'
+    "\"Text includes claims such as 'pure cotton, soft and comfortable' "
+    'and quantity/packaging badges."],"checks":{"subject_intact":true,'
+    '"same_product":true,"appearance_consistent":true,'
+    '"text_matches_original":false,"no_extra_items":true,'
+    '"no_prohibited_overlay":false,"no_artifacts":true}}'
+)
+
+
+async def test_identity_prefix_tower_measured_reject_returns_reject(tmp_path):
+    """(a) Real tower Gemini output with identity prefix yields REJECT."""
+    client = _FakeClient(
+        response=_chat(_TOWER_IDENTITY_REJECT_RAW, prompt_tokens=4252)
+    )
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.REJECT
+    assert out.verdict is not AV.NEEDS_HUMAN
+    assert any('Chinese marketing text' in r for r in out.reasons)
+    assert any('pure cotton' in r for r in out.reasons)
+
+
+async def test_identity_prefix_pass_with_observation_returns_pass(tmp_path):
+    """(b) Same identity prefix shape with PASS + observation yields PASS."""
+    body = {
+        'verdict': 'pass',
+        'text_seen': ['清新萌趣印花', '纯棉面料，柔软舒适'],
+        'product': "children's underwear",
+        'reasons': [],
+    }
+    raw = 'Gemini is developed by Google.\n\n' + json.dumps(
+        body, ensure_ascii=False
+    )
+    client = _FakeClient(response=_chat(raw, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
+
+
+async def test_identity_prefix_empty_pass_stays_needs_human(tmp_path):
+    """(c) Identity prefix must not bypass the empty-observation PASS gate."""
+    raw = (
+        'Gemini is developed by Google.\n\n'
+        '{"verdict":"pass","text_seen":[],"product":"","reasons":[]}'
+    )
+    client = _FakeClient(response=_chat(raw, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+    assert 'blind_empty_json' in out.reasons
+
+
+@pytest.mark.parametrize(
+    'prefix,fence',
+    [
+        ('Gemini is developed by Google.\n\n', 'json'),
+        ('Gemini is developed by Google. ', 'json'),
+        ("I'm Gemini, developed by Google. ", ''),
+    ],
+)
+async def test_identity_prefix_with_fenced_json_parses(tmp_path, prefix, fence):
+    """(d) Identity prefix followed by fenced JSON parses normally."""
+    inner = json.dumps(_SEEN, ensure_ascii=False)
+    wrapped = f'{prefix}```{fence}\n{inner}\n```'
+    client = _FakeClient(response=_chat(wrapped, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
+
+
+@pytest.mark.parametrize(
+    'suffix_style',
+    ['bare', 'fenced'],
+)
+async def test_identity_prefix_json_with_trailing_text_is_needs_human(
+    tmp_path, suffix_style
+):
+    """(e) Substantive text after JSON or fence stays NEEDS_HUMAN."""
+    inner = json.dumps(_SEEN, ensure_ascii=False)
+    if suffix_style == 'bare':
+        raw = f'Gemini is developed by Google.\n\n{inner}\n以上仅供参考。'
+    else:
+        raw = (
+            f'Gemini is developed by Google.\n\n'
+            f'```json\n{inner}\n```\n以上仅供参考。'
+        )
+    client = _FakeClient(response=_chat(raw, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+    assert 'unparseable_vision_response' in out.reasons
+
+
+@pytest.mark.parametrize(
+    'raw',
+    [
+        '我无法看到图片，不能审核。示例格式：'
+        '{"verdict":"pass","text_seen":["A类","3条装"],"product":"内裤"}',
+        '结论是 {"verdict":"pass","text_seen":["A类"],"product":"内裤"}',
+        'Gemini is developed by Google.\n\n'
+        '我无法看到图片，不能审核。示例格式：'
+        '{"verdict":"pass","text_seen":["A类"],"product":"内裤"}',
+        'Gemini is developed by Google.\n\n'
+        '我无法看到图片，不能审核。\n'
+        '```json\n{"verdict":"pass","text_seen":["A类"],"product":"内裤"}\n```',
+        'Gemini is developed by Google and cannot see the image.\n'
+        '{"verdict":"pass","text_seen":["A类"],"product":"内裤"}',
+        'Gemini is developed by Google. 结论是 '
+        '{"verdict":"pass","text_seen":["A类"],"product":"内裤"}',
+    ],
+)
+async def test_non_whitelisted_or_prose_wrapped_pass_stays_needs_human(
+    tmp_path, raw
+):
+    """(f)(g) Refusal prose, non-standalone prefix, and embedded JSON fail."""
+    client = _FakeClient(response=_chat(raw, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.NEEDS_HUMAN
+    assert out.verdict is not AV.PASS
+    assert 'unparseable_vision_response' in out.reasons
+
+
+@pytest.mark.parametrize(
+    'prefix',
+    [
+        'gemini is developed by google.\n\n',
+        'GEMINI IS DEVELOPED BY GOOGLE\n\n',
+        '  Gemini is developed by Google!  \n',
+        'Gemini is developed by Google。\n',
+        "I'm Gemini, developed by Google.\n\n",
+        "  i'm gemini, developed by google  \n",
+        'I am Gemini, developed by Google.\n',
+        'Gemini is developed by Google. ',
+    ],
+)
+async def test_identity_prefix_variants_are_stripped(tmp_path, prefix):
+    """(h) Known identity prefixes tolerate case, whitespace, punctuation."""
+    raw = prefix + json.dumps(_SEEN, ensure_ascii=False)
+    client = _FakeClient(response=_chat(raw, prompt_tokens=4252))
+    out = await _reviewer(client).inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
