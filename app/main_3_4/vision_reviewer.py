@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import httpx
@@ -35,6 +36,12 @@ KNOWN_NON_VISION_MODELS = frozenset({
     'auto/glm-5.3',
     'auto/deepseek-v4.1-flash',
 })
+KNOWN_IDENTITY_PREFIXES: tuple[str, ...] = (
+    'Gemini is developed by Google.',
+    "I'm Gemini, developed by Google.",
+    'I am Gemini, developed by Google.',
+)
+_IDENTITY_TRAILING_PUNCT = '.!?:。！？：'
 _DEFAULT_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -193,14 +200,58 @@ def _fenced_json_body(raw: str) -> str | None:
     return '\n'.join(lines[open_idx + 1 : close_idx]).strip() or None
 
 
+def _build_identity_prefix_regex() -> re.Pattern[str]:
+    patterns: list[str] = []
+    for item in KNOWN_IDENTITY_PREFIXES:
+        stem = item.strip().rstrip(_IDENTITY_TRAILING_PUNCT).strip()
+        if not stem:
+            continue
+        words = r'[ \t]+'.join(
+            re.escape(part).replace("'", "['’]") for part in stem.split()
+        )
+        patterns.append(words)
+    joined = '|'.join(patterns)
+    punct = re.escape(_IDENTITY_TRAILING_PUNCT)
+    return re.compile(
+        r'^(?:' + joined + r')[' + punct + r']?(?=\s|$|\{|```)',
+        re.IGNORECASE,
+    )
+
+
+_IDENTITY_PREFIX_RE = _build_identity_prefix_regex()
+
+
+def _strip_known_identity_prefix(raw: str) -> str | None:
+    """Strip one standalone known model identity prefix before JSON/fence.
+
+    Returns ``raw`` unchanged when no whitelisted identity declaration is
+    present. Returns ``None`` when a declaration is followed by non-JSON /
+    non-fenced prose so extra prose after the disclaimer cannot smuggle
+    an embedded example through.
+    """
+    stripped = raw.lstrip()
+    match = _IDENTITY_PREFIX_RE.match(stripped)
+    if match is None:
+        return raw
+    rest = stripped[match.end() :].lstrip()
+    if rest.startswith(('{', '```')):
+        return rest
+    return None
+
+
 def _json_candidate(raw: str) -> str | None:
     """Accept a JSON-only reply, optionally wrapped in a markdown fence.
 
+    A single standalone whitelisted model identity prefix is stripped
+    first when followed directly by a JSON object or markdown fence.
     Embedded JSON inside a refusal or other prose is not a candidate:
     digging it out would turn "I cannot see the image" plus an example
     object into a fake PASS.
     """
-    stripped = raw.strip()
+    unprefixed = _strip_known_identity_prefix(raw)
+    if unprefixed is None:
+        return None
+    stripped = unprefixed.strip()
     if not stripped:
         return None
     if stripped[0] in '{[':
