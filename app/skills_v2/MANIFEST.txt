@@ -82,6 +82,7 @@ noon-ads/references/campaign-editor.md
 noon-ads/references/data-contract.md
 noon-ads/references/exports.md
 qianniu-shared/SKILL.md
+qianniu-shared/scripts/qianniu_cdp.py
 qianniu-listing/SKILL.md
 qianniu-listing/scripts/listing_bulk.py
 qianniu-listing/requirements.txt
