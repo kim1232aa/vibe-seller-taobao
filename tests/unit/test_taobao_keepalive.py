@@ -1,0 +1,527 @@
+"""Unit tests for the Taobao keepalive scheduler (offline, injected time)."""
+
+import asyncio
+from datetime import UTC, datetime
+import json
+import os
+import sys
+
+import pytest
+
+from app.browser import (
+    chrome as chrome_mod,
+    cookie_vault,
+    manager as manager_mod,
+    taobao_auth,
+)
+from app.scheduler import cron, taobao_keepalive as tk
+
+pytestmark = pytest.mark.unit
+
+
+class _Store:
+    def __init__(
+        self,
+        store_id: str,
+        platforms: list[str] | str | None,
+        name: str = 'demo-shop',
+    ):
+        self.id = store_id
+        self.name = name
+        self.platforms = (
+            json.dumps(platforms) if isinstance(platforms, list) else platforms
+        )
+
+
+def _spec() -> taobao_auth.PlatformSpec:
+    spec = taobao_auth.platform_of('taobao')
+    assert spec is not None
+    return spec
+
+
+def _taobao_cookie(
+    name: str, value: str = 'x' * 12, expires: float = -1
+) -> dict:
+    return {
+        'name': name,
+        'value': value,
+        'domain': '.taobao.com',
+        'path': '/',
+        'expires': expires,
+    }
+
+
+@pytest.fixture(autouse=True)
+def state_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(tk, '_KEEPALIVE_DIR', tmp_path / 'ka')
+    return tmp_path / 'ka'
+
+
+class TestSlotDue:
+    def test_slot_fires_inside_grace_window(self):
+        state = tk.CheckState('s1', 'taobao')
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, now, state) is True
+
+    def test_slot_before_time_not_due(self):
+        state = tk.CheckState('s1', 'taobao')
+        now = datetime(2026, 11, 23, 9, 59, 0, tzinfo=UTC)
+        assert tk.slot_due(0, now, state) is False
+
+    def test_slot_past_grace_dropped_not_caught_up(self):
+        state = tk.CheckState('s1', 'taobao')
+        now = datetime(2026, 11, 23, 11, 30, 0, tzinfo=UTC)
+        assert tk.slot_due(0, now, state) is False
+
+    def test_same_day_fires_once(self):
+        state = tk.CheckState('s1', 'taobao', last_slot_day='2026-11-23')
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, now, state) is False
+
+    def test_next_day_fires_again(self):
+        state = tk.CheckState('s1', 'taobao', last_slot_day='2026-11-23')
+        now = datetime(2026, 11, 24, 10, 0, 30, tzinfo=UTC)
+        assert tk.slot_due(0, now, state) is True
+
+    def test_staggered_slot_follows_index(self):
+        state = tk.CheckState('s2', 'taobao')
+        now = datetime(2026, 11, 23, 10, 30, 30, tzinfo=UTC)
+        assert tk.slot_due(1, now, state) is True
+        assert tk.slot_due(0, now, state) is False
+
+
+class TestMarkRanBeforeExec:
+    def test_mark_ran_records_slot_before_execution(self):
+        state = tk.CheckState('s1', 'taobao')
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        marked = tk.mark_ran(state, now)
+        assert marked.last_slot_day == '2026-11-23'
+        assert marked.last_slot_hhmm == '10:00'
+        tk.save_state(marked)
+        assert tk.load_state('s1', 'taobao').last_slot_day == '2026-11-23'
+
+    def test_crash_after_mark_does_not_refire(self):
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        state = tk.mark_ran(tk.CheckState('s1', 'taobao'), now)
+        tk.save_state(state)
+        assert tk.slot_due(0, now, tk.load_state('s1', 'taobao')) is False
+
+
+class TestNonClobberingCheckPatch:
+    def test_probe_failure_preserves_last_login_at(self):
+        state = tk.CheckState(
+            's1',
+            'taobao',
+            last_login_at='2026-11-22T02:00:00+00:00',
+        )
+        after = tk.apply_check_result(state, None, 'probe failed')
+        assert after.last_login_at == '2026-11-22T02:00:00+00:00'
+        assert after.last_check_error == 'probe failed'
+
+    def test_success_updates_login_and_clears_error(self):
+        state = tk.CheckState('s1', 'taobao', last_check_error='old')
+        after = tk.apply_check_result(state, True, None)
+        assert after.last_login_at is not None
+        assert after.last_check_error is None
+
+    def test_logged_out_is_a_real_result_not_an_error(self):
+        state = tk.CheckState('s1', 'taobao', last_login_at='old')
+        after = tk.apply_check_result(state, False, None)
+        assert after.last_login_at is None
+        assert after.last_check_error is None
+
+
+class TestStoreLockSkipping:
+    async def test_busy_store_is_skipped_not_queued(self):
+        lock = tk.store_lock('s-busy')
+        async with lock:
+            ran = asyncio.Event()
+
+            async def open_tab(url):
+                ran.set()
+                raise AssertionError('must not open a tab when busy')
+
+            state = await tk.run_keepalive_once(
+                _Store('s-busy', ['taobao']),
+                _spec(),
+                open_tab,
+                busy=lock,
+            )
+            assert not ran.is_set()
+            assert state == tk.load_state('s-busy', 'taobao')
+
+    async def test_free_store_runs_the_check(self):
+        calls = []
+
+        async def open_tab(url):
+            calls.append(url)
+
+            async def send(method, params):
+                if method == 'Runtime.evaluate':
+                    return {
+                        'result': {
+                            'value': {
+                                'href': 'https://qn.taobao.com/home.htm',
+                                'readyState': 'complete',
+                            }
+                        }
+                    }
+                if method == 'Storage.getCookies':
+                    return {
+                        'cookies': [
+                            _taobao_cookie('unb'),
+                            _taobao_cookie('sgcookie'),
+                            _taobao_cookie('cookie2'),
+                            _taobao_cookie('_tb_token_'),
+                        ]
+                    }
+                return {}
+
+            return send
+
+        async def fast_sleep(seconds):
+            pass
+
+        state = await tk.run_keepalive_once(
+            _Store('s-free', ['taobao']),
+            _spec(),
+            open_tab,
+            busy=asyncio.Lock(),
+            sleep=fast_sleep,
+        )
+        assert calls == ['https://qn.taobao.com/home.htm']
+        assert state.last_login_at is not None
+        assert state.last_check_error is None
+
+    async def test_sweep_snapshots_using_store_slug_path(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(tk, 'PROFILES_DIR', tmp_path)
+        monkeypatch.setattr(sys, 'platform', 'linux', raising=False)
+        monkeypatch.setenv('VIBE_COOKIE_VAULT_KEY', ('cd' * 32))
+        profile = tmp_path / 'my-tb-shop'
+        profile.mkdir()
+        store = _Store('id-99', ['taobao'], name='My TB Shop')
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+        vault = cookie_vault.CookieVault(tmp_path)
+
+        async def open_tab(url):
+            async def send(method, params):
+                if method == 'Runtime.evaluate':
+                    return {
+                        'result': {
+                            'value': {
+                                'href': 'https://qn.taobao.com/home.htm',
+                                'readyState': 'complete',
+                            }
+                        }
+                    }
+                if method == 'Storage.getCookies':
+                    return {
+                        'cookies': [
+                            _taobao_cookie('unb', value='u123456'),
+                            _taobao_cookie('sgcookie', value='s123456'),
+                        ]
+                    }
+                return {}
+
+            return send
+
+        async def open_tab_for(s, platform):
+            return open_tab
+
+        async def fast_sleep(seconds):
+            pass
+
+        orig = tk.run_keepalive_once
+
+        async def fast_once(*args, **kwargs):
+            kwargs['sleep'] = fast_sleep
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(tk, 'run_keepalive_once', fast_once)
+        await tk.sweep_due_stores([store], open_tab_for, now=now, vault=vault)
+        loaded = await vault.load(profile, _spec())
+        assert {c['name'] for c in loaded} == {'unb', 'sgcookie'}
+
+
+class TestCheckStoreLogin:
+    async def test_login_page_judged_logged_out(self):
+        async def send(method, params):
+            if method == 'Runtime.evaluate':
+                return {
+                    'result': {
+                        'value': {
+                            'href': 'https://loginmyseller.taobao.com/x',
+                            'readyState': 'complete',
+                        }
+                    }
+                }
+            return {'cookies': []}
+
+        result = await tk.check_store_login(
+            send, 'https://qn.taobao.com/home.htm', _spec(), sleep=None
+        )
+        assert result is False
+
+    async def test_probe_failure_returns_none_not_false(self):
+        async def send(method, params):
+            raise OSError('cdp port dead')
+
+        result = await tk.check_store_login(
+            send, 'https://qn.taobao.com/home.htm', _spec(), sleep=None
+        )
+        assert result is None
+
+    async def test_logged_in_dwells_and_rechecks(self):
+        sleeps = []
+
+        async def send(method, params):
+            if method == 'Runtime.evaluate':
+                return {
+                    'result': {
+                        'value': {
+                            'href': 'https://qn.taobao.com/home.htm',
+                            'readyState': 'complete',
+                        }
+                    }
+                }
+            if method == 'Storage.getCookies':
+                return {
+                    'cookies': [
+                        _taobao_cookie('unb'),
+                        _taobao_cookie('sgcookie'),
+                        _taobao_cookie('cookie2'),
+                    ]
+                }
+            return {}
+
+        async def record_sleep(seconds):
+            sleeps.append(seconds)
+
+        result = await tk.check_store_login(
+            send,
+            'https://qn.taobao.com/home.htm',
+            _spec(),
+            dwell_seconds=8,
+            sleep=record_sleep,
+        )
+        assert result is True
+        assert sleeps == [8]
+
+
+class TestSweep:
+    async def test_sweep_skips_not_running_browsers(self):
+        store = _Store('s-off', ['taobao'])
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+
+        async def open_tab_for(store, platform):
+            return None
+
+        results = await tk.sweep_due_stores([store], open_tab_for, now=now)
+        assert len(results) == 1
+        assert results[0].last_slot_day == '2026-11-23'
+        assert results[0].last_check_error is None
+
+    async def test_sweep_marks_slot_even_if_check_crashes(self):
+        store = _Store('s-crash', ['taobao'])
+        now = datetime(2026, 11, 23, 10, 0, 30, tzinfo=UTC)
+
+        async def open_tab(url):
+            raise OSError('boom')
+
+        async def open_tab_for(store, platform):
+            return open_tab
+
+        with pytest.raises(OSError):
+            await tk.sweep_due_stores([store], open_tab_for, now=now)
+        state = tk.load_state('s-crash', 'taobao')
+        assert state.last_slot_day == '2026-11-23'
+        assert state.last_login_at is None
+
+    async def test_managed_platforms_filters_non_taobao(self):
+        assert tk.managed_platforms(_Store('s', ['amazon'])) == []
+        assert tk.managed_platforms(_Store('s', ['taobao'])) == ['taobao']
+        assert tk.managed_platforms(_Store('s', ['amazon', 'tmall'])) == [
+            'tmall'
+        ]
+        assert tk.managed_platforms(_Store('s', [])) == []
+
+
+class TestStateRoundTrip:
+    def test_state_round_trip(self, state_dir):
+        state = tk.CheckState(
+            's1',
+            'taobao',
+            last_check_at='2026-11-23T02:00:00+00:00',
+            last_login_at='2026-11-23T02:00:00+00:00',
+            last_slot_day='2026-11-23',
+            last_slot_hhmm='10:00',
+        )
+        tk.save_state(state)
+        assert tk.load_state('s1', 'taobao') == state
+
+    def test_missing_state_is_default(self, state_dir):
+        state = tk.load_state('nope', 'taobao')
+        assert state.last_login_at is None
+        assert state.last_slot_day is None
+
+
+class TestChromeLifecycleHooks:
+    async def test_restore_no_op_without_taobao_platforms(self):
+        calls = []
+
+        class _Ctx:
+            async def new_cdp_session(self, page):
+                calls.append('session')
+                raise AssertionError('should not open a session')
+
+        await chrome_mod.restore_taobao_cookies(_Ctx(), {})
+        await chrome_mod.restore_taobao_cookies(
+            _Ctx(), {'taobao_platforms': []}
+        )
+        assert calls == []
+
+    async def test_restore_warns_not_crashes_when_vault_fails(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(chrome_mod, 'PROFILES_DIR', tmp_path)
+        opened = []
+
+        class _Page:
+            pass
+
+        class _Session:
+            async def send(self, method, params):
+                if method == 'Storage.getCookies':
+                    return {'cookies': []}
+                return {}
+
+        class _Ctx:
+            pages = [_Page()]
+
+            async def new_cdp_session(self, page):
+                opened.append('session')
+                return _Session()
+
+        monkeypatch.setattr(sys, 'platform', 'linux', raising=False)
+        monkeypatch.delenv('VIBE_COOKIE_VAULT_KEY', raising=False)
+        vault = cookie_vault.CookieVault(tmp_path)
+        (tmp_path / 's1').mkdir()
+        # Even if a vault error occurs during load, restore returns safely.
+        with pytest.raises(cookie_vault.VaultUnavailableError):
+            await vault.save(tmp_path / 's1', _spec(), [_taobao_cookie('unb')])
+        await chrome_mod.restore_taobao_cookies(
+            _Ctx(),
+            {'taobao_platforms': ['taobao'], 'store_slug': 's1'},
+        )
+        assert opened == ['session']
+
+    async def test_snapshot_and_restore_gap_fill_round_trip(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(chrome_mod, 'PROFILES_DIR', tmp_path)
+        # Deterministic cross-platform master key on simulated Linux
+        # so the test doesn't depend on host DPAPI/Keychain.
+        monkeypatch.setattr(sys, 'platform', 'linux', raising=False)
+        monkeypatch.setenv('VIBE_COOKIE_VAULT_KEY', ('ab' * 32))
+        profile = tmp_path / 's-round'
+        profile.mkdir()
+
+        # Live browser at stop has cookie2 + unb (session cookie).
+        stop_jar = [
+            _taobao_cookie('cookie2', value='old-cookie2'),
+            _taobao_cookie('unb', value='saved-unb'),
+        ]
+        # Next launch lost session cookie `unb` and already has a NEW
+        # `cookie2` — restore must inject ONLY `unb` without overwriting.
+        launch_jar = [
+            _taobao_cookie('cookie2', value='newer-cookie2'),
+        ]
+        set_calls = []
+
+        class _Page:
+            pass
+
+        class _StopSession:
+            async def send(self, method, params):
+                if method == 'Storage.getCookies':
+                    return {'cookies': stop_jar}
+                return {}
+
+        class _StartSession:
+            async def send(self, method, params):
+                if method == 'Storage.getCookies':
+                    return {'cookies': launch_jar}
+                if method == 'Storage.setCookies':
+                    set_calls.append(params['cookies'])
+                    return {}
+                return {}
+
+        class _StopCtx:
+            pages = [_Page()]
+
+            async def new_cdp_session(self, page):
+                return _StopSession()
+
+        class _StartCtx:
+            pages = [_Page()]
+
+            async def new_cdp_session(self, page):
+                return _StartSession()
+
+        cfg = {'taobao_platforms': ['taobao'], 'store_slug': 's-round'}
+        await chrome_mod.snapshot_taobao_cookies(_StopCtx(), cfg)
+        await chrome_mod.restore_taobao_cookies(_StartCtx(), cfg)
+
+        assert len(set_calls) == 1
+        restored = set_calls[0]
+        assert [c['name'] for c in restored] == ['unb']
+        assert restored[0]['value'] == 'saved-unb'
+        assert 'expires' not in restored[0]
+        # Non-empty check so env cleanup doesn't hide anything.
+        assert os.environ.get('VIBE_COOKIE_VAULT_KEY')
+
+
+class TestKeepaliveTickRegistration:
+    def test_cron_registers_taobao_keepalive(self, monkeypatch):
+        added = []
+
+        class _Scheduler:
+            running = True
+
+            def add_job(self, func, trigger, **kwargs):
+                added.append((func, trigger, kwargs))
+
+        monkeypatch.setattr(cron, 'scheduler', _Scheduler())
+        monkeypatch.setattr(cron, '_register_waiting_checker', lambda: None)
+        monkeypatch.setattr(cron, '_register_plan_reaper', lambda: None)
+        monkeypatch.setattr(cron, '_register_stall_reaper', lambda: None)
+        monkeypatch.setattr(cron, 'register_queue_reconciler', lambda s: None)
+        monkeypatch.setattr(
+            cron, '_register_idle_browser_sweeper', lambda: None
+        )
+        monkeypatch.setattr(cron, '_register_finalize_reaper', lambda: None)
+        monkeypatch.setattr(cron, '_register_task_cleanup', lambda: None)
+        monkeypatch.setattr(cron, 'register_install_heartbeat', lambda s: None)
+        monkeypatch.setattr(cron, 'register_ai_setup_check', lambda s: None)
+
+        cron.start_scheduler()
+        ids = [kw.get('id') for _, _, kw in added]
+        assert 'taobao_keepalive' in ids
+        idx = ids.index('taobao_keepalive')
+        assert added[idx][2]['max_instances'] == 1
+        assert added[idx][2]['coalesce'] is True
+
+
+class TestManagerTaobaoPlatforms:
+    def test_taobao_platforms_from_store(self):
+        assert manager_mod.taobao_platforms(
+            _Store('s', ['amazon', 'taobao', 'tmall'])
+        ) == ['taobao', 'tmall']
+
+    def test_invalid_json_yields_empty(self):
+        assert manager_mod.taobao_platforms(_Store('s', '{broken')) == []
+
+    def test_no_platforms_yields_empty(self):
+        assert manager_mod.taobao_platforms(_Store('s', None)) == []

@@ -59,6 +59,26 @@ logger = logging.getLogger(__name__)
 # whichever backend won the bind.
 _BASE_PROXY_PORT = 9322 if DEMO_MODE else 9222
 
+
+def taobao_platforms(store: Store) -> list[str]:
+    """Store platforms the Chrome backend restores session cookies for.
+
+    Kept local (manager knows the store; chrome knows the restore) so
+    the backend never parses store rows itself.
+    """
+    try:
+        platforms = json.loads(store.platforms) if store.platforms else []
+    except ValueError:
+        return []
+    if not isinstance(platforms, list):
+        return []
+    return [
+        p
+        for p in platforms
+        if isinstance(p, str) and p in ('taobao', 'tmall', 'ali1688')
+    ]
+
+
 # app_settings key holding the orchestrator web browser's proxy port,
 # so it survives server restarts (the store equivalent lives on
 # BrowserSession.proxy_port; the store-less web browser has no such row
@@ -466,6 +486,12 @@ class BrowserManager:
             else:
                 row = await db.get(AppSettings, 'browser_headless')
                 browser_config['headless'] = bool(row and row.value == 'true')
+
+        # Taobao-family platforms on this store, for the Chrome
+        # backend's session-cookie gap-fill restore at startup (see
+        # chrome._restore_taobao_cookies). Empty for non-Taobao stores
+        # so the restore is a no-op there.
+        browser_config['taobao_platforms'] = taobao_platforms(store)
 
         backend = self._get_backend(store.id, store.browser_backend)
 
