@@ -248,11 +248,15 @@ export function MainImageWorkbench({
       case 'writing_back':
         return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">{t('mainImageWorkbench.status.writing_back', '补图中')}</span>
       case 'staged_pending_publish':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-cyan-100 text-cyan-800">{t('mainImageWorkbench.status.staged_pending_publish', '已落位，待发布')}</span>
+      case 'pending_publish':
+      case 'PENDING_PUBLISH':
+        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-cyan-100 text-cyan-800">{t('mainImageWorkbench.status.staged_pending_publish', '已落位（未发布，刷新即丢）')}</span>
       case 'reading_back':
         return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-indigo-100 text-indigo-800">{t('mainImageWorkbench.status.reading_back', '回读中')}</span>
       case 'completed':
-        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800">{t('mainImageWorkbench.status.completed', '已完成')}</span>
+      case 'published':
+      case 'PUBLISHED':
+        return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800">{t('mainImageWorkbench.status.completed', '已发布生效')}</span>
       case 'readback_failed':
         return <span data-testid="item-status-badge" className="px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">{t('mainImageWorkbench.status.readback_failed', '回读失败')}</span>
       default:
@@ -359,14 +363,14 @@ export function MainImageWorkbench({
           </>
         )}
 
-        {item.status === 'staged_pending_publish' && (
+        {(item.status === 'staged_pending_publish' || item.status === 'pending_publish' || item.status === 'PENDING_PUBLISH') && (
           <button
             data-testid="action-publish-btn"
             onClick={() => handleReadback(item)}
             disabled={isBusy}
             className="px-2.5 py-1 text-xs font-medium bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50"
           >
-            {isBusy ? t('mainImageWorkbench.actions.publishing', '正在发布…') : t('mainImageWorkbench.actions.publishAndReadback', '发布并回读')}
+            {isBusy ? t('mainImageWorkbench.actions.publishing', '正在发布…') : t('mainImageWorkbench.actions.publishAndReadback', '发布生效并回读')}
           </button>
         )}
 
@@ -692,24 +696,31 @@ export function MainImageWorkbench({
             {/* Body */}
             <div className="p-4 overflow-y-auto space-y-4 flex-1 text-xs">
               {/* Submission constraint banner */}
-              <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex items-center gap-1.5">
-                <span>ℹ</span>
-                <span>{t('mainImageWorkbench.humanReview.constraintNotice', '提交约束：比例为 3:4，图片大小不超过 20MB')}</span>
+              <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <span>ℹ</span>
+                  <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，尺寸 ≥ 200px')}</span>
+                </div>
+                <div className="text-amber-700 text-[10px]">
+                  {t('mainImageWorkbench.status.staged_pending_publish', '注意：选图落位后必须点击发布，未发布的落位刷新页面即丢失！')}
+                </div>
               </div>
 
               {/* Images comparison: 1:1 original vs 3:4 candidate */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
                 <div>
-                  <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.originalSection', '原 1:1 主图')}</div>
+                  <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.originalSection', '原 1:1 主图（最多 5 张）')}</div>
                   <div className="flex flex-wrap gap-2">
                     {reviewItem.source_images && reviewItem.source_images.length > 0 ? (
-                      reviewItem.source_images.map((img, idx) => (
-                        <img
-                          key={idx}
-                          src={img}
-                          alt={`orig-${idx}`}
-                          className="w-20 h-20 object-cover rounded border border-gray-200 bg-white"
-                        />
+                      reviewItem.source_images.slice(0, 5).map((img, idx) => (
+                        <div key={idx} className="flex flex-col items-center">
+                          <img
+                            src={img}
+                            alt={`orig-${idx + 1}`}
+                            className="w-16 h-16 object-cover rounded border border-gray-200 bg-white"
+                          />
+                          <span className="text-[9px] text-gray-400 mt-0.5">#{idx + 1}</span>
+                        </div>
                       ))
                     ) : (
                       <div className="text-gray-400">{t('mainImageWorkbench.table.noOriginalImages', '暂无原图')}</div>
@@ -718,14 +729,28 @@ export function MainImageWorkbench({
                 </div>
 
                 <div>
-                  <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.candidateSection', '候选 3:4')}</div>
-                  {reviewItem.current_candidate?.image_url || reviewItem.current_candidate?.image_path ? (
-                    <div className="w-32 h-44 rounded border border-gray-300 overflow-hidden bg-white shadow-sm">
+                  <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.candidateSection', '候选 3:4（对应顺序，最多 5 张）')}</div>
+                  {reviewItem.candidates && reviewItem.candidates.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {reviewItem.candidates.slice(0, 5).map((cand, idx) => (
+                        <div key={cand.id || idx} className="w-16 h-22 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col shrink-0">
+                          <img
+                            src={cand.image_url || cand.image_path}
+                            alt={`3:4-${idx + 1}`}
+                            className="w-full h-full object-cover flex-1"
+                          />
+                          <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#{idx + 1}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : reviewItem.current_candidate?.image_url || reviewItem.current_candidate?.image_path ? (
+                    <div className="w-28 h-38 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col">
                       <img
                         src={reviewItem.current_candidate.image_url || reviewItem.current_candidate.image_path}
                         alt="Candidate 3:4"
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover flex-1"
                       />
+                      <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#1</span>
                     </div>
                   ) : (
                     <div className="text-gray-400">{t('mainImageWorkbench.table.noCandidateImage', '暂无候选图')}</div>
@@ -741,6 +766,7 @@ export function MainImageWorkbench({
                 </div>
                 <ul className="space-y-1 text-purple-800 list-disc list-inside">
                   <li>{t('mainImageWorkbench.humanReview.aiCheck1', '商品主体完整')}</li>
+                  <li>{t('mainImageWorkbench.humanReview.aiCheckTextMatch', '画面内文字与原图严格一致（严防错别字/乱码）')}</li>
                   <li>{t('mainImageWorkbench.humanReview.aiCheckText', '画面中文文字无乱码或形变')}</li>
                   <li>{t('mainImageWorkbench.humanReview.aiCheck2', '未出现价格、联系方式、二维码')}</li>
                   <li>{t('mainImageWorkbench.humanReview.aiCheck3', '未出现额外商品')}</li>

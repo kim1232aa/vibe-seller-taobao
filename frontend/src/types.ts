@@ -440,8 +440,12 @@ export type Main34ItemStatus =
   | 'pending_writeback'
   | 'writing_back'
   | 'staged_pending_publish'
+  | 'pending_publish'
+  | 'PENDING_PUBLISH'
   | 'reading_back'
   | 'completed'
+  | 'published'
+  | 'PUBLISHED'
   | 'readback_failed'
 
 export interface Main34AiReview {
@@ -461,8 +465,10 @@ export interface Main34Candidate {
   id: string
   item_id: string
   task_id?: string
+  slot_index?: number // 0..4 (corresponding to up to 5 main images)
   image_path?: string
   image_url?: string
+  image_urls?: string[]
   prompt_version?: string
   model?: string
   reference_images?: string[]
@@ -475,7 +481,17 @@ export interface Main34Writeback {
   id: string
   candidate_id: string
   item_id: string
-  status: 'pending_writeback' | 'writing_back' | 'staged_pending_publish' | 'completed' | 'readback_failed' | 'HUMAN_REQUIRED'
+  status:
+    | 'pending_writeback'
+    | 'writing_back'
+    | 'staged_pending_publish'
+    | 'pending_publish'
+    | 'PENDING_PUBLISH'
+    | 'completed'
+    | 'published'
+    | 'PUBLISHED'
+    | 'readback_failed'
+    | 'HUMAN_REQUIRED'
   before_snapshot?: string | null
   after_snapshot?: string | null
   error?: string | null

@@ -212,6 +212,11 @@ export const main34Api = {
     candidateId: string,
   ): Promise<Main34WritebackResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/candidates/${candidateId}/writeback`),
+  publish: (
+    storeId: string,
+    writebackId: string,
+  ): Promise<Main34ReadbackResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/writebacks/${writebackId}/publish`),
   readback: (
     storeId: string,
     writebackId: string,
