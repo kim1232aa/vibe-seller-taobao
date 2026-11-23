@@ -70,8 +70,12 @@ HINT_DRAGGED = (
     '滑块已自动滑到底并重新提交，但登录态还没建立 —— '
     '请在窗口里看一下是否有其它验证（短信/点选）'
 )
-HINT_SLIDER_OFF = '检测到滑块验证，自动拖拽已关闭 —— 请在弹出的窗口里手动完成验证'
-HINT_CAPTCHA = '账号密码已填好并提交，但页面有验证码/风控 —— 请在弹出的窗口里手动完成验证'
+HINT_SLIDER_OFF = (
+    '检测到滑块验证，自动拖拽已关闭 —— 请在弹出的窗口里手动完成验证'
+)
+HINT_CAPTCHA = (
+    '账号密码已填好并提交，但页面有验证码/风控 —— 请在弹出的窗口里手动完成验证'
+)
 HINT_UNCONFIRMED = '账号密码已填入并尝试提交，但登录态还没建立 —— 请在那个窗口里确认（可能要滑块/短信）'
 
 
@@ -104,18 +108,6 @@ class LoginOutcome:
     failure: str | None
     page_text: str
     hint: str
-
-    def attempt_fields(self) -> dict[str, Any]:
-        """Fields to merge into the caller's ``LoginAttempt``."""
-        return {
-            'status': self.failure or 'submitted',
-            'logged_in': self.logged_in,
-            'needs_user': not self.logged_in,
-            'slider': self.slider,
-            'hint': self.hint,
-            'page_error_text': self.page_text[:500],
-            'selector': self.slider.selector,
-        }
 
 
 # autologin.mjs:271-321 (``buildSubmitExpression``): submit only, never touch
@@ -164,6 +156,106 @@ _SCAN_JS = r"""(() => { /* vibe-store-scan */
 })()"""
 
 
+LOGIN_DOM = r"""opts => {
+  const vis = el => { const s = getComputedStyle(el);
+    return el.getClientRects().length > 0 && s.visibility === 'visible' &&
+      !el.closest('[hidden],[inert],[aria-hidden="true"]'); };
+  const all = sel => [...document.querySelectorAll(sel)].filter(vis);
+  const state = () => ({ selector: opts.selectors.find(s => all(s).length) || '',
+    errors: all('[role="alert"],.login-error,#error,[class*="error"],'
+      + '[class*="err-"],[class*="tips"],[class*="msg"]')
+      .slice(0, 20).map(n => n.innerText?.trim().slice(0, 160) || ''),
+    body: (document.body?.innerText || '').slice(0, 4000) });
+  const inputs = sel => all(sel).filter(el =>
+    el instanceof HTMLInputElement && !el.matches(':disabled,[readonly]'));
+  const findUser = () => inputs('#fm-login-id,input[name="fm-login-id"],'
+    + 'input[name="loginId"],input[id*="login"],input[autocomplete="username"]')
+    .find(el => ['text','email','tel'].includes(el.type))
+    || inputs('input').find(el => ['text','email','tel'].includes(el.type)
+      && el.autocomplete !== 'one-time-code'
+      && !/captcha|verify|sms|code|search/i.test(el.name + ' ' + el.id));
+  const findPass = () => inputs('#fm-login-password,'
+    + 'input[name="fm-login-password"],input[type="password"]')
+    .find(el => el.type === 'password');
+  const tabNames = ['密码登录', '账号登录', '账号密码登录', '账户登录'];
+  const findTab = () => all('a,button,div,span,[role="tab"],[role="button"]')
+    .find(el => tabNames.includes((el.innerText || '').trim()));
+  let user = findUser(), pass = findPass();
+  if (opts.operation === 'inspect') {
+    const ok = !!(user && pass && user.form === pass.form);
+    return {...state(), form: ok, switchable: !ok && !!findTab()}; }
+  if (location.origin !== opts.origin || location.pathname !== opts.path)
+    return {status: 'not_login_page'};
+  if (!user || !pass) { const tab = findTab();
+    if (tab) { tab.click(); user = findUser(); pass = findPass();
+      if (!user || !pass) return {status: 'tab_switched'}; } }
+  const form = pass?.form;
+  if (!user || !pass || user.form !== pass.form) return {status: 'form_unavailable'};
+  const challenge = state().selector;
+  if (challenge) return {status: 'needs_human_verification', selector: challenge};
+  const safeTarget = (action, method) => { if (!form) return true;
+    const u = new URL(action || form.action, document.baseURI);
+    const m = (method || form.getAttribute('method') || '').toLowerCase();
+    return opts.origins.includes(u.origin) && !u.username && !u.password && m !== 'get'; };
+  if (form && !safeTarget()) return {status: 'form_unavailable'};
+  const area = form || pass.closest('.login-form,.fm-login,#login-form') || document;
+  const terms = [...area.querySelectorAll('input[type="checkbox"]')].filter(box => {
+    const labels = [...(box.labels || [])].filter(vis);
+    if (!vis(box) && !labels.length) return false;
+    const txt = labels.map(e => e.innerText).join(' ') + ' ' +
+      (box.getAttribute('aria-label') || '') + ' ' + (box.parentElement?.innerText || '');
+    return /协议|条款|隐私|守则|terms|privacy/i.test(txt) &&
+      !/记住我|营销|remember me|marketing/i.test(txt); });
+  for (const box of terms) { if (box.checked) continue;
+    if (!opts.acceptTerms || box.matches(':disabled')) return {status: 'terms_required'};
+    if (vis(box)) box.click(); else if (box.labels?.length) box.labels[0].click();
+    if (!box.checked) return {status: 'terms_required'}; }
+  const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  for (const [el, val] of [[user, opts.username], [pass, opts.password]]) {
+    setVal.call(el, val);
+    el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true, key: 'a'})); }
+  const afterFill = state().selector;
+  if (afterFill) return {status: 'needs_human_verification', selector: afterFill};
+  if (user.value !== opts.username || pass.value !== opts.password ||
+    !user.isConnected || !pass.isConnected) return {status: 'form_unavailable'};
+  const cand = el => vis(el) && (!el.form || el.form === form) &&
+    !el.closest('a[href]:not([href="#"]):not([href^="javascript:"]),button:disabled,[aria-disabled="true"]');
+  const cssBtn = [...area.querySelectorAll('button.fm-button,button[type="submit"],'
+    + 'input[type="submit"],.fm-btn button')].find(cand);
+  const txtBtn = [...area.querySelectorAll('button,input[type="button"],'
+    + '[role="button"],a:not([href]),a[href="#"],a[href^="javascript:"],div,span')]
+    .find(el => cand(el) && (!/^(A|DIV|SPAN)$/.test(el.tagName) || !el.children.length)
+      && /^(登录|立即登录|登 录|马上登录|提交|sign in|log in)$/i
+        .test((el.value || el.innerText || '').trim()));
+  const btn = cssBtn || txtBtn;
+  const blockPlainGet = () => window.addEventListener('submit', e => {
+    if (!e.defaultPrevented) e.preventDefault(); }, {once: true});
+  if (btn) {
+    const act = btn.getAttribute('formaction'), met = btn.getAttribute('formmethod');
+    if (!safeTarget(act, met)) return {status: 'form_unavailable'};
+    if (form && btn.matches('button[type="submit"],button:not([type]),input[type="submit"]')
+      && (met || form.method).toLowerCase() !== 'post') blockPlainGet();
+    btn.click(); return {status: 'submitted', submit_method: cssBtn ? 'css' : 'text'}; }
+  if (form?.querySelector('button:not([type]),button[type="submit"],input[type="submit"]'))
+    return {status: 'form_unavailable'};
+  if (form && form.method.toLowerCase() === 'post' &&
+    typeof HTMLFormElement.prototype.requestSubmit === 'function') {
+    if (!safeTarget() || !form.checkValidity()) return {status: 'form_unavailable'};
+    HTMLFormElement.prototype.requestSubmit.call(form);
+    return {status: 'submitted', submit_method: 'request_submit'}; }
+  if (area.querySelector('button:disabled,[aria-disabled="true"]'))
+    return {status: 'form_unavailable'};
+  pass.focus(); if (document.activeElement !== pass) return {status: 'form_unavailable'};
+  if (form && form.method.toLowerCase() !== 'post') blockPlainGet();
+  for (const type of ['keydown', 'keypress', 'keyup']) pass.dispatchEvent(
+    new KeyboardEvent(type, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+      bubbles: true, cancelable: true}));
+  return {status: 'submitted', submit_method: 'enter'};
+}"""
+
+
 def submit_expression() -> str:
     """The submit-only script (exposed so tests assert it never refills)."""
     return _SUBMIT_JS
@@ -174,9 +266,7 @@ def scan_expression() -> str:
     return _SCAN_JS
 
 
-def _frames_in_order(
-    tree: Any, hints: Iterable[str]
-) -> list[dict[str, Any]]:
+def _frames_in_order(tree: Any, hints: Iterable[str]) -> list[dict[str, Any]]:
     """Frame-chain order for the extra submit and the text scan.
 
     Mirrors ``frameOrder``: frames whose URL matches the login hints first,
@@ -218,9 +308,7 @@ async def _evaluate(send: CdpSend, frame_id: str, expression: str) -> Any:
     return ((reply or {}).get('result') or {}).get('value')
 
 
-def _candidate_ids(
-    tree: Any, frame_id: str, hints: Iterable[str]
-) -> list[str]:
+def _candidate_ids(tree: Any, frame_id: str, hints: Iterable[str]) -> list[str]:
     ids = [frame_id, *(f['id'] for f in _frames_in_order(tree, hints))]
     return list(dict.fromkeys(fid for fid in ids if fid))
 
@@ -247,12 +335,12 @@ async def _resubmit(
 
 
 async def _scan_page_text(
-    send: CdpSend, *, frame_id: str, hints: Iterable[str]
+    targets: Iterable[_FrameTarget],
 ) -> str:
     """First candidate frame that reports text wins, as ``evaluateInFrames``."""
-    for fid in _candidate_ids(await _tree(send), frame_id, hints):
+    for target in targets:
         try:
-            value = await _evaluate(send, fid, _SCAN_JS)
+            value = await _evaluate(target.send, target.frame_id, _SCAN_JS)
         except Exception:
             continue
         if not isinstance(value, dict):
@@ -306,6 +394,99 @@ async def _current_url(send: CdpSend, fallback: str) -> str:
         return fallback
     value = ((reply or {}).get('result') or {}).get('value')
     return value if isinstance(value, str) and value else fallback
+
+
+@dataclass(frozen=True)
+class _FrameTarget:
+    """A frame plus the CDP session that can actually address it.
+
+    An out-of-process iframe (1688's login page embedding
+    ``havanalogin.taobao.com``) has its own renderer, so its ``frameId`` must
+    go to *its* session — sending it to the page's session addresses the
+    wrong process and CDP answers for a frame the session does not own.
+    """
+
+    frame_id: str
+    url: str
+    send: CdpSend
+
+
+async def _targets(
+    page: Any,
+    stack: AsyncExitStack,
+    *,
+    root_send: CdpSend,
+    frame_id: str,
+    hints: Iterable[str],
+) -> list[_FrameTarget]:
+    """Ordered candidate frames, each paired with a session that owns it.
+
+    A frame that the page's own CDP session can address (the main frame and
+    same-process children) reuses it, so behaviour is unchanged for the
+    common case. Any other candidate — an out-of-process iframe like the
+    havana window on 1688's login page — lives in a renderer the page
+    session does not own, so it gets a session of its own, detached with
+    ``stack``. When no Playwright ``frame`` object exists for a candidate
+    (stale id between navigations) it keeps the root session and the CDP
+    call fails on its own instead of silently addressing the wrong process.
+    """
+    tree = await _tree(root_send)
+    node = tree.get('frameTree') if isinstance(tree, dict) else None
+    root_id = str((node or {}).get('frame', {}).get('id') or '')
+    main_id = str(getattr(getattr(page, 'main_frame', None), 'id', '') or '')
+    by_url: dict[str, Any] = {}
+    for frame in getattr(page, 'frames', ()) or ():
+        url = str(getattr(frame, 'url', '') or '')
+        if url:
+            by_url.setdefault(url, frame)
+    targets: list[_FrameTarget] = []
+    for fid in _candidate_ids(tree, frame_id, hints):
+        url = _url_of(tree, fid)
+        frame = by_url.get(url) if url else None
+        if frame is None and url:
+            # The candidate's URL is unknown to the root tree (OOPIF or
+            # between navigations): match the frame id directly.
+            for candidate in getattr(page, 'frames', ()) or ():
+                if str(getattr(candidate, 'id', '') or '') == fid:
+                    frame = candidate
+                    break
+        if fid in {root_id, main_id}:
+            targets.append(_FrameTarget(fid, url, root_send))
+            continue
+        if frame is None:
+            # Stale candidate: keep root so the call fails loudly, but only
+            # after the tree is reached (the pre-fix behaviour).
+            targets.append(_FrameTarget(fid, url, root_send))
+            continue
+        try:
+            session = await page.context.new_cdp_session(frame)
+        except (OSError, PlaywrightError):
+            session = None
+        if session is None:
+            targets.append(_FrameTarget(fid, url, root_send))
+            continue
+        stack.push_async_callback(_detach, session)
+        targets.append(_FrameTarget(fid, url, session.send))
+    return targets
+
+
+def _url_of(tree: Any, frame_id: str) -> str:
+    node = tree.get('frameTree') if isinstance(tree, dict) else None
+    for frame in flatten_frame_tree_with_parents(node):
+        if frame['id'] == frame_id:
+            return str(frame.get('url') or '')
+    return ''
+
+
+async def _resubmit_targets(targets: Iterable[_FrameTarget]) -> bool:
+    for target in targets:
+        try:
+            value = await _evaluate(target.send, target.frame_id, _SUBMIT_JS)
+        except Exception:  # a frame can vanish between submit and drag
+            continue
+        if isinstance(value, dict) and value.get('status') == 'submitted':
+            return True
+    return False
 
 
 async def _await_slider(
@@ -365,6 +546,8 @@ async def complete_login(
     settle_ms: float = SETTLE_MS,
     sleep: Sleep | None = None,
     recheck: Callable[[], Awaitable[Any]] | None = None,
+    resubmit_fn: Callable[[], Awaitable[bool]] | None = None,
+    scan_fn: Callable[[], Awaitable[str]] | None = None,
 ) -> LoginOutcome:
     """Run the post-submit chain and report what the site actually shows.
 
@@ -392,7 +575,10 @@ async def complete_login(
         )
     if slider.dragged:
         await pause(RESUBMIT_MS)
-        await _resubmit(send, frame_id=frame_id, hints=hints)
+        if resubmit_fn is not None:
+            await resubmit_fn()
+        else:
+            await _resubmit(send, frame_id=frame_id, hints=hints)
         await pause(AFTER_RESUBMIT_MS)
     await pause(settle_ms)
     cookies, read_ok = await _read_cookies(send)
@@ -410,7 +596,14 @@ async def complete_login(
             page_text='',
             hint=HINT_LOGGED_IN,
         )
-    page_text = await _scan_page_text(send, frame_id=frame_id, hints=hints)
+    page_text = (
+        await scan_fn()
+        if scan_fn is not None
+        else await _scan_page_text([
+            _FrameTarget(fid, '', send)
+            for fid in _candidate_ids(await _tree(send), frame_id, hints)
+        ])
+    )
     failure = classify(page_text)
     selector = ''
     if recheck is not None:
@@ -479,7 +672,9 @@ async def complete_login_on_page(
     ``None`` means the session could not be opened or the chain timed out;
     the caller then reports ``unconfirmed`` rather than a guess. The page is
     never navigated and the window is never closed, so a human can finish a
-    challenge and the tab keeps its session.
+    challenge and the tab keeps its session. Frames that live in another
+    renderer (OOPIF) get their own CDP session, so the isolated world for
+    the havana iframe is always created in the process that owns it.
     """
     try:
         async with (
@@ -488,6 +683,13 @@ async def complete_login_on_page(
         ):
             session = await page.context.new_cdp_session(page)
             stack.push_async_callback(_detach, session)
+            targets = await _targets(
+                page,
+                stack,
+                root_send=session.send,
+                frame_id=frame_id,
+                hints=LOGIN_FRAME_HINTS,
+            )
             return await complete_login(
                 send=session.send,
                 url=page.main_frame.url,
@@ -499,6 +701,8 @@ async def complete_login_on_page(
                 settle_ms=settle_ms,
                 sleep=sleep,
                 recheck=recheck,
+                resubmit_fn=lambda: _resubmit_targets(targets),
+                scan_fn=lambda: _scan_page_text(targets),
             )
     except (OSError, PlaywrightError, TimeoutError):
         return None

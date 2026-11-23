@@ -277,10 +277,13 @@ class LoginFixture:
     )
 
     def __init__(self, *, shell=None, iframe=None, oopif=False, aliased=False):
-        self.main_frame = SimpleNamespace(url=shell or self.shell_url)
+        self.main_frame = SimpleNamespace(
+            url=shell or self.shell_url, id='root'
+        )
         self.child = SimpleNamespace(
             url=iframe or self.login_url,
             parent_frame=self.main_frame,
+            id='havana',
         )
         self.frames = [self.main_frame, self.child]
         self.context = self
@@ -292,7 +295,7 @@ class LoginFixture:
         self.detached = []
         self.submission = {'status': 'submitted'}
         self.after = {}
-        self.navigate_on_submit = False
+        self.redirect_on_cookies = False
         # Empty by default: a test opts into "logged in" with
         # ``page.cookies = list(page.logged_in_cookies)``.
         self.cookies = []
@@ -343,18 +346,27 @@ class LoginFixtureSession:
         if method == 'Page.getFrameTree':
             root = {'frame': {'id': self.frame_id, 'url': self.frame.url}}
             if self.frame_id == 'root' and not fx.oopif:
+                # OOPIF frames are owned by their own session: the root
+                # session's frame tree only knows its own process, and the
+                # havana frame is discovered through page.frames instead.
                 child_url = fx.login_url if fx.aliased else fx.child.url
                 root['childFrames'] = [
                     {'frame': {'id': 'havana', 'url': child_url}}
                 ]
             return {'frameTree': root}
         if method == 'Page.createIsolatedWorld':
-            # CDP spells it ``grantUniversalAccess``; accept the historical
-            # misspelling too so both call sites are covered.
-            granted = params.get(
-                'grantUniversalAccess', params.get('grantUniveralAccess')
-            )
-            assert granted is False
+            assert params.get('grantUniversalAccess') is False
+            # A same-process child shares the page session, but an OOPIF
+            # (havana) lives in another renderer: the page session creating a
+            # world for it addresses the wrong process, so that must fail.
+            if (
+                fx.oopif
+                and self.frame_id == 'root'
+                and (params['frameId'] == 'havana')
+            ):
+                raise PlaywrightError(
+                    'cross-process: root session cannot address OOPIF havana'
+                )
             assert params['frameId'] in {'havana', 'root'}
             fx.frame_worlds.append(params['frameId'])
             return {
@@ -363,6 +375,11 @@ class LoginFixtureSession:
         if method == 'Network.enable':
             return {}
         if method == 'Network.getAllCookies':
+            if fx.redirect_on_cookies:
+                # The site redirects during the settle window, i.e. *after*
+                # complete_login_on_page captured url=page.main_frame.url.
+                # Only reading location.href live can see the new document.
+                fx.main_frame.url = fx.home_url
             return {'cookies': fx.cookies}
         if method == 'Input.dispatchMouseEvent':
             fx.mouse_events += 1
@@ -371,12 +388,13 @@ class LoginFixtureSession:
             expression = params.get('expression') or ''
             if '#nc_1_n1z' in expression:
                 return {'result': {'value': self._probe()}}
+            if expression == 'location.href':
+                # Checked before contextId: _current_url sends no contextId.
+                return {'result': {'value': fx.main_frame.url}}
             frame_id = 'root' if params['contextId'] == 1 else 'havana'
             if 'vibe-store-resubmit' in expression:
                 fx.resubmits += 1
                 return {'result': {'value': {'status': 'submitted'}}}
-            if expression == 'location.href':
-                return {'result': {'value': fx.main_frame.url}}
             if 'vibe-store-scan' in expression:
                 value = fx.scan.get(frame_id) or fx.after.get(frame_id, {})
                 return {
@@ -397,10 +415,6 @@ class LoginFixtureSession:
             fx.attempts.append((frame_id, payload))
             if isinstance(fx.submission, Exception):
                 raise fx.submission
-            if fx.submission.get('status') == 'submitted' and fx.navigate_on_submit:
-                # A real submit navigates away from the login document. Off by
-                # default so a test can still see the frames after submit.
-                fx.main_frame.url = fx.home_url
             return {'result': {'value': fx.submission}}
         assert payload['operation'] == 'inspect'
         key = (fx.after if fx.attempts else fx.probes).get(frame_id, {})
@@ -567,6 +581,7 @@ async def test_autofill_supports_1688_and_buyer_login_pages():
         timeout=0.1,
         observe_for=0.02,
         poll_interval=0.001,
+        sleep=_noop_sleep,
     )
     assert res_1688.status == 'submitted'
     assert res_1688.frame_id == 'havana'
@@ -586,6 +601,7 @@ async def test_autofill_supports_1688_and_buyer_login_pages():
         timeout=0.1,
         observe_for=0.02,
         poll_interval=0.001,
+        sleep=_noop_sleep,
     )
     assert res_buyer.status == 'submitted'
 
@@ -642,7 +658,7 @@ async def test_slider_appears_and_clears_then_resubmits_once():
     page = LoginFixture()
     page.slider = 'clears'
     page.cookies = list(page.logged_in_cookies)
-    page.navigate_on_submit = True
+    page.redirect_on_cookies = True
     result = await autofill(page)
     assert result.logged_in
     assert result.status == 'submitted'
@@ -675,12 +691,16 @@ async def test_slider_absent_dispatches_no_mouse_event_and_no_resubmit():
 
 
 async def test_captcha_human_verification_sends_zero_drag_events():
+    """A non-slider captcha is detected after submit with no drag at all."""
     page = LoginFixture()
-    page.slider = 'stuck'
-    page.after['root'] = {'body': '请完成短信验证码'}
+    page.slider = 'absent'
+    page.after['havana'] = {'selector': 'iframe[src*="captcha" i]'}
     result = await autofill(page)
+    assert result.submitted
     assert result.status == 'needs_human_verification'
     assert result.pause_auto_retry
+    assert page.mouse_events == 0
+    assert page.resubmits == 0
     assert result.hint == auth.login_flow.HINT_CAPTCHA
 
 
@@ -709,34 +729,38 @@ async def test_solve_slider_off_detects_and_hands_off_with_no_mouse_events():
 async def test_solve_slider_off_without_a_slider_still_judges_cookies():
     page = LoginFixture()
     page.cookies = list(page.logged_in_cookies)
-    page.navigate_on_submit = True
+    page.redirect_on_cookies = True
     result = await autofill(page, solve_slider=False)
     assert result.logged_in
     assert page.mouse_events == 0
     assert result.hint == auth.login_flow.HINT_LOGGED_IN
 
 
-async def test_cookie_read_failure_is_reported_as_weak_not_strong_evidence():
-    """An unreadable jar yields weak URL evidence, never the strong quorum."""
+async def test_cookie_read_failure_yields_weak_url_evidence_not_quorum():
+    """An unreadable jar falls back to weak URL evidence, never the quorum."""
     page = LoginFixture(oopif=True)
-    page.navigate_on_submit = True
-    orig = page.new_cdp_session
+    page.main_frame.url = 'https://qn.taobao.com/home.htm'
+    page.cookies = list(page.logged_in_cookies)
+    session = await page.new_cdp_session(page)
+    orig = session.send
 
-    async def new_session(target):
-        session = await orig(target)
+    async def send(method, params):
+        if method == 'Network.getAllCookies':
+            raise PlaywrightError('no Network domain')
+        return await orig(method, params)
 
-        async def send(method, params):
-            if method == 'Network.getAllCookies':
-                raise PlaywrightError('no Network domain')
-            return await LoginFixtureSession.send(session, method, params)
-
-        session.send = send
-        return session
-
-    page.new_cdp_session = new_session
-    result = await autofill(page)
-    assert result.logged_in
-    assert result.hint == auth.login_flow.HINT_LOGGED_IN
+    session.send = send
+    outcome = await taobao_login_flow.complete_login(
+        send=send,
+        url=page.main_frame.url,
+        judge=auth._judge(auth.platform_of('taobao')),
+        classify=auth._failure_of,
+        hints=taobao_login_flow.LOGIN_FRAME_HINTS,
+        sleep=_noop_sleep,
+    )
+    assert outcome.logged_in is True
+    assert outcome.evidence == 'url'
+    assert outcome.matched == ()
 
 
 def test_flow_module_never_imports_the_auth_module():
@@ -758,7 +782,7 @@ async def test_solve_slider_switch_defaults_to_on_for_existing_callers():
     page = LoginFixture()
     page.slider = 'clears'
     page.cookies = list(page.logged_in_cookies)
-    page.navigate_on_submit = True
+    page.redirect_on_cookies = True
     result = await auth.autofill_login(
         page,
         auth.platform_of('taobao'),
@@ -774,10 +798,16 @@ async def test_solve_slider_switch_defaults_to_on_for_existing_callers():
 
 
 async def test_judge_uses_the_url_after_the_redirect_not_the_stale_snapshot():
-    """A stale login URL must not veto a session the cookies prove opened."""
+    """The redirect lands during settle, after the URL snapshot is captured.
+
+    The fixture only rewrites ``main_frame.url`` when cookies are read, so a
+    passing result can only come from reading ``location.href`` live.
+    """
     page = LoginFixture()
-    page.navigate_on_submit = True
+    page.redirect_on_cookies = True
     page.cookies = list(page.logged_in_cookies)
+    stale = page.main_frame.url
     result = await autofill(page)
+    assert page.main_frame.url != stale, 'redirect must happen after snapshot'
     assert result.logged_in
     assert result.status == 'submitted'

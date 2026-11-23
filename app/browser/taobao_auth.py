@@ -24,11 +24,17 @@ Evidence = Literal['login-page', 'cookie-weak', 'cookie', 'url', 'none']
 Failure = Literal['bad_credentials', 'needs_human_verification']
 
 _TAOBAO_LOGIN_HOSTS = frozenset({
-    'loginmyseller.taobao.com', 'login.taobao.com', 'login.tmall.com',
-    'login.alibaba.com', 'login.m.taobao.com', 'havanalogin.taobao.com',
+    'loginmyseller.taobao.com',
+    'login.taobao.com',
+    'login.tmall.com',
+    'login.alibaba.com',
+    'login.m.taobao.com',
+    'havanalogin.taobao.com',
 })
 _BUYER_LOGIN = 'https://login.taobao.com/havanaone/login/login.htm'
-_BUYER_ORDERS = 'https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm'
+_BUYER_ORDERS = (
+    'https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm'
+)
 
 
 @dataclass(frozen=True)
@@ -146,8 +152,11 @@ def looks_like_login_page(url: str, spec: PlatformSpec) -> bool:
 
 def _session_cookie_name(cookie: Cookie, spec: PlatformSpec) -> str | None:
     name, value = cookie.get('name'), cookie.get('value')
-    if (name not in spec.session_cookies or not isinstance(value, str)
-            or not domain_matches(cookie.get('domain'), spec.cookie_domains)):
+    if (
+        name not in spec.session_cookies
+        or not isinstance(value, str)
+        or not domain_matches(cookie.get('domain'), spec.cookie_domains)
+    ):
         return None
     norm = value.strip().lower()
     if name == '__cn_logon__':
@@ -190,7 +199,9 @@ def judge_login(
             return LoginState(True, 'cookie', matched, 'Identity present')
         return LoginState(False, 'none', matched, 'Too few session cookies')
     parts = _web_url(url)
-    if parts is not None and domain_matches(parts.hostname, spec.cookie_domains):
+    if parts is not None and domain_matches(
+        parts.hostname, spec.cookie_domains
+    ):
         return LoginState(True, 'url', (), 'Cookies unreadable; on site URL')
     return LoginState(False, 'none', (), 'No login evidence')
 
@@ -281,7 +292,8 @@ async def settle_page(
                     url, state = href, val.get('readyState', '')
                     quiet = now() - changed_at
                     if (state == 'complete' and quiet >= quiet_period) or (
-                        state == 'interactive' and quiet >= interactive_grace):
+                        state == 'interactive' and quiet >= interactive_grace
+                    ):
                         return SettledPage(url, state, now() - started, False)
                 else:
                     changed_at = now()
@@ -328,10 +340,16 @@ async def wait_for_identity_cookies(
 
 
 _CHALLENGE_SELECTORS = (
-    '#nc_1_n1z', '[id^="nc_"][id$="_n1z"]', '#nc_1_wrapper', '.nc-container',
-    'iframe[src*="punish" i]', 'iframe[src*="captcha" i]',
-    'iframe[src*="verify" i]', 'img[src*="captcha" i]',
-    'input[autocomplete="one-time-code"]', '[id*="captcha" i]',
+    '#nc_1_n1z',
+    '[id^="nc_"][id$="_n1z"]',
+    '#nc_1_wrapper',
+    '.nc-container',
+    'iframe[src*="punish" i]',
+    'iframe[src*="captcha" i]',
+    'iframe[src*="verify" i]',
+    'img[src*="captcha" i]',
+    'input[autocomplete="one-time-code"]',
+    '[id*="captcha" i]',
     '[class*="captcha" i]',
 )
 _CHALLENGE_URL = re.compile(r'(?:punish|captcha|__x5sec|\/verify(?:/|$))', re.I)
@@ -340,108 +358,15 @@ _LOGIN_MODE_TEXT = re.compile(
     r'(?:sms|verification code|qr code|password) (?:sign[- ]in|log[- ]?in)',
     re.I,
 )
-_LOGIN_DOM = r"""opts => {
-  const vis = el => { const s = getComputedStyle(el);
-    return el.getClientRects().length > 0 && s.visibility === 'visible' &&
-      !el.closest('[hidden],[inert],[aria-hidden="true"]'); };
-  const all = sel => [...document.querySelectorAll(sel)].filter(vis);
-  const state = () => ({ selector: opts.selectors.find(s => all(s).length) || '',
-    errors: all('[role="alert"],.login-error,#error,[class*="error"],'
-      + '[class*="err-"],[class*="tips"],[class*="msg"]')
-      .slice(0, 20).map(n => n.innerText?.trim().slice(0, 160) || ''),
-    body: (document.body?.innerText || '').slice(0, 4000) });
-  const inputs = sel => all(sel).filter(el =>
-    el instanceof HTMLInputElement && !el.matches(':disabled,[readonly]'));
-  const findUser = () => inputs('#fm-login-id,input[name="fm-login-id"],'
-    + 'input[name="loginId"],input[id*="login"],input[autocomplete="username"]')
-    .find(el => ['text','email','tel'].includes(el.type))
-    || inputs('input').find(el => ['text','email','tel'].includes(el.type)
-      && el.autocomplete !== 'one-time-code'
-      && !/captcha|verify|sms|code|search/i.test(el.name + ' ' + el.id));
-  const findPass = () => inputs('#fm-login-password,'
-    + 'input[name="fm-login-password"],input[type="password"]')
-    .find(el => el.type === 'password');
-  const tabNames = ['密码登录', '账号登录', '账号密码登录', '账户登录'];
-  const findTab = () => all('a,button,div,span,[role="tab"],[role="button"]')
-    .find(el => tabNames.includes((el.innerText || '').trim()));
-  let user = findUser(), pass = findPass();
-  if (opts.operation === 'inspect') {
-    const ok = !!(user && pass && user.form === pass.form);
-    return {...state(), form: ok, switchable: !ok && !!findTab()}; }
-  if (location.origin !== opts.origin || location.pathname !== opts.path)
-    return {status: 'not_login_page'};
-  if (!user || !pass) { const tab = findTab();
-    if (tab) { tab.click(); user = findUser(); pass = findPass();
-      if (!user || !pass) return {status: 'tab_switched'}; } }
-  const form = pass?.form;
-  if (!user || !pass || user.form !== pass.form) return {status: 'form_unavailable'};
-  const challenge = state().selector;
-  if (challenge) return {status: 'needs_human_verification', selector: challenge};
-  const safeTarget = (action, method) => { if (!form) return true;
-    const u = new URL(action || form.action, document.baseURI);
-    const m = (method || form.getAttribute('method') || '').toLowerCase();
-    return opts.origins.includes(u.origin) && !u.username && !u.password && m !== 'get'; };
-  if (form && !safeTarget()) return {status: 'form_unavailable'};
-  const area = form || pass.closest('.login-form,.fm-login,#login-form') || document;
-  const terms = [...area.querySelectorAll('input[type="checkbox"]')].filter(box => {
-    const labels = [...(box.labels || [])].filter(vis);
-    if (!vis(box) && !labels.length) return false;
-    const txt = labels.map(e => e.innerText).join(' ') + ' ' +
-      (box.getAttribute('aria-label') || '') + ' ' + (box.parentElement?.innerText || '');
-    return /协议|条款|隐私|守则|terms|privacy/i.test(txt) &&
-      !/记住我|营销|remember me|marketing/i.test(txt); });
-  for (const box of terms) { if (box.checked) continue;
-    if (!opts.acceptTerms || box.matches(':disabled')) return {status: 'terms_required'};
-    if (vis(box)) box.click(); else if (box.labels?.length) box.labels[0].click();
-    if (!box.checked) return {status: 'terms_required'}; }
-  const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  for (const [el, val] of [[user, opts.username], [pass, opts.password]]) {
-    setVal.call(el, val);
-    el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
-    el.dispatchEvent(new Event('change', {bubbles: true}));
-    el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true, key: 'a'})); }
-  const afterFill = state().selector;
-  if (afterFill) return {status: 'needs_human_verification', selector: afterFill};
-  if (user.value !== opts.username || pass.value !== opts.password ||
-    !user.isConnected || !pass.isConnected) return {status: 'form_unavailable'};
-  const cand = el => vis(el) && (!el.form || el.form === form) &&
-    !el.closest('a[href]:not([href="#"]):not([href^="javascript:"]),button:disabled,[aria-disabled="true"]');
-  const cssBtn = [...area.querySelectorAll('button.fm-button,button[type="submit"],'
-    + 'input[type="submit"],.fm-btn button')].find(cand);
-  const txtBtn = [...area.querySelectorAll('button,input[type="button"],'
-    + '[role="button"],a:not([href]),a[href="#"],a[href^="javascript:"],div,span')]
-    .find(el => cand(el) && (!/^(A|DIV|SPAN)$/.test(el.tagName) || !el.children.length)
-      && /^(登录|立即登录|登 录|马上登录|提交|sign in|log in)$/i
-        .test((el.value || el.innerText || '').trim()));
-  const btn = cssBtn || txtBtn;
-  const blockPlainGet = () => window.addEventListener('submit', e => {
-    if (!e.defaultPrevented) e.preventDefault(); }, {once: true});
-  if (btn) {
-    const act = btn.getAttribute('formaction'), met = btn.getAttribute('formmethod');
-    if (!safeTarget(act, met)) return {status: 'form_unavailable'};
-    if (form && btn.matches('button[type="submit"],button:not([type]),input[type="submit"]')
-      && (met || form.method).toLowerCase() !== 'post') blockPlainGet();
-    btn.click(); return {status: 'submitted', submit_method: cssBtn ? 'css' : 'text'}; }
-  if (form?.querySelector('button:not([type]),button[type="submit"],input[type="submit"]'))
-    return {status: 'form_unavailable'};
-  if (form && form.method.toLowerCase() === 'post' &&
-    typeof HTMLFormElement.prototype.requestSubmit === 'function') {
-    if (!safeTarget() || !form.checkValidity()) return {status: 'form_unavailable'};
-    HTMLFormElement.prototype.requestSubmit.call(form);
-    return {status: 'submitted', submit_method: 'request_submit'}; }
-  if (area.querySelector('button:disabled,[aria-disabled="true"]'))
-    return {status: 'form_unavailable'};
-  pass.focus(); if (document.activeElement !== pass) return {status: 'form_unavailable'};
-  if (form && form.method.toLowerCase() !== 'post') blockPlainGet();
-  for (const type of ['keydown', 'keypress', 'keyup']) pass.dispatchEvent(
-    new KeyboardEvent(type, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
-      bubbles: true, cancelable: true}));
-  return {status: 'submitted', submit_method: 'enter'};
-}"""
 
 LoginAttemptStatus = Literal[
-    'submitted', 'bad_credentials', 'needs_human_verification',
-    'not_login_page', 'form_unavailable', 'terms_required', 'unconfirmed',
+    'submitted',
+    'bad_credentials',
+    'needs_human_verification',
+    'not_login_page',
+    'form_unavailable',
+    'terms_required',
+    'unconfirmed',
 ]
 
 
@@ -576,12 +501,9 @@ async def _login_frames(
 
 
 async def _frame_call(frame: _LoginFrame, op: str, **arguments) -> dict:
-    world_args = {
-        'frameId': frame.id,
-        'worldName': 'vibe-store-login',
-        'grantUniveralAccess': False,
-    }
-    world = await frame.session.send('Page.createIsolatedWorld', world_args)
+    world = await frame.session.send(
+        'Page.createIsolatedWorld', _world_args(frame)
+    )
     ctx = world.get('executionContextId')
     if type(ctx) is not int:
         raise PlaywrightError('No login document execution context')
@@ -591,7 +513,7 @@ async def _frame_call(frame: _LoginFrame, op: str, **arguments) -> dict:
         **arguments,
     }
     eval_args = {
-        'functionDeclaration': _LOGIN_DOM,
+        'functionDeclaration': login_flow.LOGIN_DOM,
         'executionContextId': ctx,
         'arguments': [{'value': arg}],
         'returnByValue': True,
@@ -601,6 +523,14 @@ async def _frame_call(frame: _LoginFrame, op: str, **arguments) -> dict:
     if 'exceptionDetails' in reply or not isinstance(result, dict):
         raise PlaywrightError('Login document could not be inspected')
     return result
+
+
+def _world_args(frame: _LoginFrame) -> dict:
+    return {
+        'frameId': frame.id,
+        'worldName': 'vibe-store-login',
+        'grantUniversalAccess': False,
+    }
 
 
 def _attempt(
@@ -643,7 +573,10 @@ async def _inspect_frames(
         except (OSError, PlaywrightError):
             continue
         selector, code = obs.get('selector'), _visible_failure(obs)
-        if selector in _CHALLENGE_SELECTORS or code == 'needs_human_verification':
+        if (
+            selector in _CHALLENGE_SELECTORS
+            or code == 'needs_human_verification'
+        ):
             return _attempt(
                 'needs_human_verification', frame, selector=selector
             ), None
@@ -671,7 +604,9 @@ async def inspect_login_failure(
 
 
 _STOP_STATUSES = frozenset({
-    'needs_human_verification', 'terms_required', 'not_login_page',
+    'needs_human_verification',
+    'terms_required',
+    'not_login_page',
     'form_unavailable',
 })
 
@@ -790,7 +725,7 @@ async def autofill_login(
         recheck=lambda: inspect_login_failure(page, spec),
         frame_id=result.frame_id,
         solve_drag=solve_slider,
-        settle_ms=observe_for * 1000.0 if settle_ms is None else settle_ms,
+        settle_ms=login_flow.SETTLE_MS if settle_ms is None else settle_ms,
         sleep=sleep,
     )
     return login_flow.merge_attempt(result, outcome)
