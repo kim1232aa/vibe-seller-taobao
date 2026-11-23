@@ -657,8 +657,10 @@ class TestModelsAndRouterAPI:
         async def ip(ep: str, body=None):
             return await _post(c, sid, f'items/widget-006/{ep}', body)
 
-        assert (await ip('generate')).json()['status'] == 'generating'
-        assert (await ip('generate')).status_code == 409
+        # 预期随 M25 接线变更：没源图时不再停在 generating
+        gen_empty = (await ip('generate')).json()
+        assert gen_empty['status'] == 'missing_3_4'
+        assert 'no_source_images' in (gen_empty['last_error'] or '')
 
         bad = ws_dir / 'main_3_4' / 'bad.png'
         good = ws_dir / 'main_3_4' / 'good.png'

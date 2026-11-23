@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 
@@ -63,20 +62,7 @@ _REVIEW_PROMPT = (
 )
 
 
-def require_https_base_url(url: str) -> str:
-    """Reject a non-https Magpie origin before any HTTP request."""
-    for name in ('require_https_base_url', 'require_https_magpie_base'):
-        helper = getattr(vision, name, None)
-        if callable(helper) and helper is not require_https_base_url:
-            return helper(url)
-    raw = (url or '').strip()
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() != 'https' or not parsed.netloc:
-        scheme = parsed.scheme or 'missing'
-        raise vision.VisionConfigError(
-            f'magpie base URL must use https:// (got {scheme}://); use https://'
-        )
-    return raw.rstrip('/')
+require_https_base_url = vision.validate_magpie_base_url
 
 
 def _reject_non_vision(model_id: str) -> None:

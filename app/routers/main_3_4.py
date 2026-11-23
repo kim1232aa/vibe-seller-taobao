@@ -10,37 +10,29 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
-from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
-from app.main_3_4.review import VisionReviewer, run_ai_review
 from app.main_3_4.schemas import (
-    AIReviewRequest,
-    AIReviewResponse,
     AttachCandidateRequest,
-    HumanReviewRequest,
     ReadbackRequestBody,
-    RetryRequest,
-    ScanRequest,
-    ScanResponse,
     WorkbenchItemOut,
     WorkbenchListResponse,
     WritebackActionResponse,
     WritebackRequestBody,
 )
 from app.main_3_4.state import (
-    DEFAULT_MAX_AUTO_RETRIES,
-    HumanDecision,
     RetryLimitExceededError,
     StateTransitionError,
     WorkbenchItemStatus,
-    apply_ai_review,
-    apply_human_review,
-    can_auto_retry,
-    handle_ai_rejection_retry,
     start_generation,
     submit_for_ai_review,
-    transition,
+)
+from app.main_3_4.wiring import (
+    get_candidate_generator as get_candidate_generator,
+    get_scan_driver as get_scan_driver,
+    get_source_fetcher as get_source_fetcher,
+    get_vision_reviewer as get_vision_reviewer,
+    get_writeback_contract as get_writeback_contract,
 )
 from app.main_3_4.writeback import (
     AutomaticReuploadForbiddenError,
@@ -56,34 +48,14 @@ from app.models.main_3_4 import (
     Main34Writeback,
 )
 from app.models.user import User
-from app.taobao_publish.submit_contract import GateResolution
+from app.routers.main_3_4_actions import actions_router
 from app.uploads import serve_file
 
 router = APIRouter(
     prefix='/api/stores/{store_id}/main-3-4',
     tags=['main-3-4'],
 )
-
-
-def _refuse_task_agent(user: User) -> None:
-    if user.role == AI_BOT_ROLE:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                'Only a human user in the web UI can confirm or reject '
-                'a 3:4 candidate image'
-            ),
-        )
-
-
-def get_vision_reviewer() -> VisionReviewer | None:
-    """Dependency hook for injecting a vision reviewer; defaults to None."""
-    return None
-
-
-def get_writeback_contract() -> WritebackContract:
-    """Dependency hook for verified writeback route + session; fail-closed."""
-    return WritebackContract()
+router.include_router(actions_router)
 
 
 @router.get('/items', response_model=WorkbenchListResponse)
@@ -150,137 +122,6 @@ async def list_workbench_items(
     )
 
 
-@router.post('/scan', response_model=ScanResponse)
-async def trigger_scan(
-    store_id: str,
-    body: ScanRequest = Body(default_factory=ScanRequest),
-    db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-):
-    """Persist scanned item inventory or surface a human-required scan gate."""
-    await repo.require_taobao_store(db, store_id)
-    now = repo.now_iso()
-    if not body.items:
-        return ScanResponse(
-            ok=True,
-            store_id=store_id,
-            scanned_count=0,
-            gate_resolution=GateResolution.HUMAN_REQUIRED.value,
-            detail=(
-                'No verified Qianniu scanner injected; provide scanned item '
-                'records to inventory'
-            ),
-            counts=await repo.build_counts(db, store_id),
-            items=[],
-        )
-
-    touched: list[Main34Item] = []
-    for entry in body.items:
-        item_id = entry.item_id.strip()
-        if not item_id:
-            raise HTTPException(
-                status_code=400, detail='item_id cannot be blank'
-            )
-        has_3_4 = repo.has_valid_3_4_image(entry.current_3_4_images)
-        scanned_status = (
-            WorkbenchItemStatus.DONE.value
-            if has_3_4
-            else WorkbenchItemStatus.MISSING_3_4.value
-        )
-        existing = (
-            await db.execute(
-                select(Main34Item).where(
-                    Main34Item.store_id == store_id,
-                    Main34Item.item_id == item_id,
-                )
-            )
-        ).scalar_one_or_none()
-
-        src_json = json.dumps(entry.source_images, ensure_ascii=False)
-        cur_json = json.dumps(entry.current_3_4_images, ensure_ascii=False)
-        if existing is None:
-            row = Main34Item(
-                store_id=store_id,
-                item_id=item_id,
-                title=entry.title,
-                source_images=src_json,
-                current_3_4_images=cur_json,
-                status=scanned_status,
-                last_scanned_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(row)
-            touched.append(row)
-        else:
-            existing.title = entry.title or existing.title
-            existing.source_images = src_json
-            existing.current_3_4_images = cur_json
-            existing.last_scanned_at = now
-            existing.updated_at = now
-            if existing.status in (
-                WorkbenchItemStatus.UNSCANNED.value,
-                WorkbenchItemStatus.MISSING_3_4.value,
-                WorkbenchItemStatus.DONE.value,
-            ):
-                existing.status = scanned_status
-            touched.append(existing)
-
-    await db.commit()
-    for row in touched:
-        await db.refresh(row)
-
-    return ScanResponse(
-        ok=True,
-        store_id=store_id,
-        scanned_count=len(touched),
-        gate_resolution=GateResolution.RESOLVED.value,
-        last_scanned_at=now,
-        counts=await repo.build_counts(db, store_id),
-        items=await repo.hydrate_items(db, touched),
-    )
-
-
-@router.post('/items/{item_id}/generate', response_model=WorkbenchItemOut)
-async def start_item_generation(
-    store_id: str,
-    item_id: str,
-    db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-):
-    """Transition an unscanned or missing_3_4 item into GENERATING."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.latest_candidate(db, item.id)
-    snap = repo.snapshot_from_records(item, candidate)
-    if snap.status == WorkbenchItemStatus.GENERATING:
-        raise HTTPException(
-            status_code=409, detail='Item generation is already in progress'
-        )
-    if snap.status not in (
-        WorkbenchItemStatus.UNSCANNED,
-        WorkbenchItemStatus.MISSING_3_4,
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                'Start generation is only allowed from unscanned or '
-                f'missing_3_4 status; got {snap.status.value}'
-            ),
-        )
-    next_snap = start_generation(snap, automatic=False)
-    item.status = next_snap.status.value
-    item.last_error = None
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-    return repo.item_to_out(
-        item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
-    )
-
-
 @router.post('/items/{item_id}/candidates', response_model=WorkbenchItemOut)
 async def attach_candidate(
     store_id: str,
@@ -332,209 +173,6 @@ async def attach_candidate(
     item.status = next_snap.status.value
     item.auto_retry_count = next_snap.auto_retry_count
     item.last_error = None
-    item.updated_at = now
-    await db.commit()
-    await db.refresh(item)
-    await db.refresh(candidate)
-
-    return repo.item_to_out(
-        item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
-    )
-
-
-@router.post('/items/{item_id}/ai-review', response_model=AIReviewResponse)
-async def trigger_ai_review(
-    store_id: str,
-    item_id: str,
-    body: AIReviewRequest = Body(default_factory=AIReviewRequest),
-    db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-    reviewer: VisionReviewer | None = Depends(get_vision_reviewer),
-):
-    """Run deterministic + vision AI review on an item's candidate image."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.target_candidate(db, item, body.candidate_id)
-
-    snap = repo.snapshot_from_records(item, candidate)
-    try:
-        if snap.status == WorkbenchItemStatus.GENERATING:
-            snap = submit_for_ai_review(snap)
-        elif snap.status != WorkbenchItemStatus.AI_REVIEWING:
-            raise StateTransitionError(
-                'AI review requires generating or ai_reviewing status; '
-                f'got {snap.status.value}'
-            )
-    except StateTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    resolved_path = await asyncio.to_thread(
-        repo.resolve_candidate_path, candidate
-    )
-    review_result = await run_ai_review(
-        resolved_path,
-        item_id=item.item_id,
-        title=item.title,
-        reference_images=repo.parse_json_list(candidate.reference_images),
-        reviewer=reviewer,
-    )
-
-    candidate.ai_review = json.dumps(
-        review_result.model_dump(mode='json'), ensure_ascii=False
-    )
-    next_snap = apply_ai_review(snap, review_result.verdict)
-    auto_retried = False
-    parked = False
-
-    if next_snap.status == WorkbenchItemStatus.AI_REJECTED:
-        item.last_error = '; '.join(review_result.reasons) or 'ai_rejected'
-        if body.auto_retry:
-            decision = handle_ai_rejection_retry(next_snap, automatic=True)
-            next_snap = decision.snapshot
-            auto_retried = decision.auto_retried
-            parked = decision.parked
-        else:
-            parked = not can_auto_retry(
-                next_snap.auto_retry_count, next_snap.max_auto_retries
-            )
-    else:
-        item.last_error = None
-
-    item.status = next_snap.status.value
-    item.auto_retry_count = next_snap.auto_retry_count
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-    await db.refresh(candidate)
-
-    item_out = repo.item_to_out(
-        item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
-    )
-    return AIReviewResponse(
-        item=item_out,
-        candidate=repo.candidate_to_out(store_id, candidate),
-        review=review_result,
-        auto_retry_eligible=can_auto_retry(
-            item.auto_retry_count, DEFAULT_MAX_AUTO_RETRIES
-        ),
-        auto_retried=auto_retried,
-        parked=parked,
-    )
-
-
-@router.post('/items/{item_id}/retry', response_model=WorkbenchItemOut)
-async def retry_item_generation(
-    store_id: str,
-    item_id: str,
-    body: RetryRequest = Body(default_factory=RetryRequest),
-    db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-):
-    """Move an AI- or human-rejected item back to GENERATING (capped if auto)."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.latest_candidate(db, item.id)
-    snap = repo.snapshot_from_records(item, candidate)
-    try:
-        if snap.status == WorkbenchItemStatus.AI_REJECTED:
-            next_snap = start_generation(snap, automatic=body.automatic)
-        elif not body.automatic and snap.status in (
-            WorkbenchItemStatus.HUMAN_REJECTED,
-            WorkbenchItemStatus.SKIPPED,
-        ):
-            next_snap = start_generation(snap, automatic=False)
-        else:
-            raise StateTransitionError(
-                f'Retry not allowed from status {snap.status.value}'
-            )
-    except RetryLimitExceededError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    except StateTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    item.status = next_snap.status.value
-    item.auto_retry_count = next_snap.auto_retry_count
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-
-    return repo.item_to_out(
-        item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
-    )
-
-
-@router.post('/items/{item_id}/skip', response_model=WorkbenchItemOut)
-async def skip_item(
-    store_id: str,
-    item_id: str,
-    db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-):
-    """Mark a missing, rejected, or readback-failed item as skipped."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.latest_candidate(db, item.id)
-    snap = repo.snapshot_from_records(item, candidate)
-    try:
-        next_snap = transition(snap, WorkbenchItemStatus.SKIPPED)
-    except StateTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    item.status = next_snap.status.value
-    item.updated_at = repo.now_iso()
-    await db.commit()
-    await db.refresh(item)
-    return repo.item_to_out(
-        item,
-        latest_candidate=candidate,
-        latest_writeback=await repo.latest_writeback(db, item.id),
-    )
-
-
-@router.post('/items/{item_id}/human-review', response_model=WorkbenchItemOut)
-async def record_human_review(
-    store_id: str,
-    item_id: str,
-    body: HumanReviewRequest,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Record explicit human approval or rejection with note (never writes)."""
-    _refuse_task_agent(user)
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    candidate = await repo.target_candidate(db, item, body.candidate_id)
-
-    snap = repo.snapshot_from_records(item, candidate)
-    try:
-        next_snap = apply_human_review(snap, HumanDecision(body.decision))
-    except StateTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    now = repo.now_iso()
-    note = body.note.strip()
-    candidate.human_review = json.dumps(
-        {
-            'decision': body.decision,
-            'note': note,
-            'checklist': body.checklist or {},
-            'reviewer_id': user.id,
-            'reviewed_at': now,
-        },
-        ensure_ascii=False,
-    )
-    item.status = next_snap.status.value
-    item.last_error = (
-        None
-        if body.decision == 'approve'
-        else (note or 'Rejected during human review')
-    )
     item.updated_at = now
     await db.commit()
     await db.refresh(item)
