@@ -7,6 +7,8 @@ import { initReactI18next } from 'react-i18next'
 import zhTranslation from '../i18n/locales/zh/translation.json'
 import enTranslation from '../i18n/locales/en/translation.json'
 import { main34Api } from '../api'
+import { MainImageWorkbench } from '../views/MainImageWorkbench'
+import { makeStore } from '../test/factories'
 import { WorkbenchRow } from '../components/mainImageWorkbench/WorkbenchRow'
 import { SlotStrip } from '../components/mainImageWorkbench/SlotStrip'
 import {
@@ -15,7 +17,7 @@ import {
   type LocalPrecheckResult,
 } from '../components/mainImageWorkbench/slotUploadHelpers'
 import { resolveItemSlots } from '../components/mainImageWorkbench/statusConfig'
-import type { CandidateOut, Main34Item } from '../types'
+import type { CandidateOut, Main34Item, WorkbenchListResponse } from '../types'
 
 function createTestI18n(lng: 'zh' | 'en' = 'zh') {
   const inst = i18n.createInstance()
@@ -447,5 +449,125 @@ describe('Main 3:4 Per-Slot Local Image Upload (M39)', () => {
     fireEvent.click(screen.getByTestId('slot-34-1-trigger'))
     expect(screen.getByText('Upload Local Image')).toBeInTheDocument()
     expect(screen.getByText('Generate from Original #1')).toBeInTheDocument()
+  })
+
+  it('P1-1: confirming slot #1 in HumanReviewModal sends slot #1 candidate_id, NOT latest_candidate (last slot)', async () => {
+    const store = makeStore({ id: 'tb-store-1', name: 'TB Multi', platforms: ['taobao'] })
+    const cand1 = makeUploadedCandidate(1, { candidate_id: 'cand-slot-1' })
+    const cand2 = makeUploadedCandidate(2, { candidate_id: 'cand-slot-2' })
+    const multiItem = makeItem({
+      status: 'pending_human_review',
+      // Intentionally set latest_candidate to slot #2 (the last uploaded slot)
+      latest_candidate: cand2,
+      candidates: [cand1, cand2],
+    })
+
+    const listResp: WorkbenchListResponse = {
+      store_id: 'tb-store-1',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { missing_3_4: 0, pending_human_review: 1, pending_writeback: 0 },
+      items: [multiItem],
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(listResp)
+    const reviewSpy = vi.spyOn(main34Api, 'submitHumanReview').mockResolvedValue({
+      ...multiItem,
+      candidates: [{ ...cand1, human_review: { decision: 'approve' } }, cand2],
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => {
+      expect(screen.getByTestId('action-review-btn')).toBeInTheDocument()
+    })
+
+    // P2-3 check: user-uploaded pending_human_review row shows "用户上传", NOT "AI：需要人工检查"
+    expect(screen.getByText('用户上传')).toBeInTheDocument()
+    expect(screen.queryByText('AI：需要人工检查')).toBeNull()
+
+    // Open review modal, select slot #1 tab explicitly, click that slot's own confirm button
+    fireEvent.click(screen.getByTestId('action-review-btn'))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByTestId('review-slot-tab-1'))
+    fireEvent.click(within(dialog).getByTestId('slot-approve-btn'))
+
+    await waitFor(() => {
+      expect(reviewSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(reviewSpy).toHaveBeenCalledWith(
+      'tb-store-1',
+      'widget-006',
+      expect.objectContaining({
+        decision: 'approve',
+        candidate_id: 'cand-slot-1',
+        candidate_ids: ['cand-slot-1'],
+      }),
+    )
+    // Never the last-uploaded slot's candidate.
+    const sent = reviewSpy.mock.calls[0][2] as { candidate_ids?: string[]; candidate_id?: string }
+    expect(sent.candidate_ids).not.toContain('cand-slot-2')
+    expect(sent.candidate_id).not.toBe('cand-slot-2')
+  })
+
+  it('P2-1: uploading a slot refreshes top stat cards immediately via onItemUpdated + loadData', async () => {
+    const store = makeStore({ id: 'tb-store-1', name: 'TB Stats', platforms: ['taobao'] })
+    const initialItem = makeItem({ status: 'missing_3_4' })
+    const uploadedCand = makeUploadedCandidate(1)
+    const afterUploadItem = makeItem({
+      status: 'pending_human_review',
+      latest_candidate: uploadedCand,
+      candidates: [uploadedCand],
+    })
+
+    let serverResp: WorkbenchListResponse = {
+      store_id: 'tb-store-1',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { missing_3_4: 1, pending_human_review: 0, pending_writeback: 0 },
+      items: [initialItem],
+    }
+
+    const getItemsSpy = vi
+      .spyOn(main34Api, 'getItems')
+      .mockImplementation(async () => serverResp)
+    vi.spyOn(main34Api, 'uploadSlotImage').mockImplementation(async () => {
+      serverResp = {
+        ...serverResp,
+        counts: { missing_3_4: 0, pending_human_review: 1, pending_writeback: 0 },
+        items: [afterUploadItem],
+      }
+      return uploadedCand
+    })
+
+    const origBitmap = globalThis.createImageBitmap
+    globalThis.createImageBitmap = vi.fn(async () => ({
+      width: 900,
+      height: 1200,
+      close: vi.fn(),
+    })) as typeof globalThis.createImageBitmap
+
+    try {
+      render(wrap(<MainImageWorkbench store={store} />))
+      await waitFor(() => {
+        expect(screen.getByTestId('stat-card-missing_3_4')).toHaveTextContent('1')
+        expect(screen.getByTestId('stat-card-pending_human_review')).toHaveTextContent('0')
+      })
+
+      fireEvent.click(screen.getByTestId('slot-34-1-trigger'))
+      fireEvent.click(screen.getByTestId('slot-menu-upload-1'))
+      const fileInput = screen.getByTestId(`slot-file-input-${initialItem.id}`)
+      const file = new File([new Uint8Array([1, 2, 3])], 'good.jpg', { type: 'image/jpeg' })
+      fireEvent.change(fileInput, { target: { files: [file] } })
+
+      await waitFor(() => {
+        expect(screen.getByTestId('stat-card-missing_3_4')).toHaveTextContent('0')
+        expect(screen.getByTestId('stat-card-pending_human_review')).toHaveTextContent('1')
+        expect(getItemsSpy).toHaveBeenCalledTimes(2)
+      })
+    } finally {
+      globalThis.createImageBitmap = origBitmap
+    }
   })
 })

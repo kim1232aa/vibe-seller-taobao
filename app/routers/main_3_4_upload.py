@@ -25,7 +25,13 @@ from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.review import VisionReviewer, run_ai_review
 from app.main_3_4.schemas import CandidateOut, WorkbenchItemOut
-from app.main_3_4.state import AIOutcome, WorkbenchItemStatus
+from app.main_3_4.state import (
+    AIOutcome,
+    StateTransitionError,
+    WorkbenchItemStatus,
+    apply_candidate_withdraw,
+    apply_user_upload,
+)
 from app.main_3_4.upload_intake import (
     MAX_UPLOAD_BYTES,
     UPLOAD_GENERATION_METHOD,
@@ -46,13 +52,6 @@ from app.models.main_3_4 import Main34Candidate
 from app.models.user import User
 
 upload_router = APIRouter()
-
-_LOCKED_ITEM_STATUSES = frozenset({
-    WorkbenchItemStatus.GENERATING.value,
-    WorkbenchItemStatus.WRITING.value,
-    WorkbenchItemStatus.PENDING_PUBLISH.value,
-    WorkbenchItemStatus.READBACK_CHECKING.value,
-})
 
 
 def _refuse_ai_bot(user: User, action: str) -> None:
@@ -162,19 +161,21 @@ def _build_candidate_record(
     return Main34Candidate(**kwargs)
 
 
-def _status_after_withdraw(remaining: list[Main34Candidate]) -> str:
+def _status_after_withdraw(
+    remaining: list[Main34Candidate],
+) -> WorkbenchItemStatus:
     if not remaining:
-        return WorkbenchItemStatus.MISSING_3_4.value
+        return WorkbenchItemStatus.MISSING_3_4
     for cand in remaining:
         ai_data = repo.parse_json_dict(cand.ai_review) or {}
         if ai_data.get('verdict') == AIOutcome.REJECT.value:
-            return WorkbenchItemStatus.AI_REJECTED.value
+            return WorkbenchItemStatus.AI_REJECTED
     if all(
         (repo.parse_json_dict(c.human_review) or {}).get('decision') == 'reject'
         for c in remaining
     ):
-        return WorkbenchItemStatus.HUMAN_REJECTED.value
-    return WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+        return WorkbenchItemStatus.HUMAN_REJECTED
+    return WorkbenchItemStatus.PENDING_HUMAN_REVIEW
 
 
 @upload_router.post(
@@ -209,14 +210,13 @@ async def upload_slot_image(
     except UploadValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
-    if item.status in _LOCKED_ITEM_STATUSES:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f'Cannot upload slot image while item is in {item.status} '
-                'status'
-            ),
-        )
+    snap = repo.snapshot_from_records(
+        item, await repo.latest_candidate(db, item.id)
+    )
+    try:
+        apply_user_upload(snap)
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
     try:
         raw_bytes = await read_upload_bytes_bounded(
@@ -248,7 +248,7 @@ async def upload_slot_image(
 
     effective_auto_review = await _parse_auto_review_flag(request, auto_review)
     ai_review_json: str | None = None
-    next_status = WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+    ai_outcome: AIOutcome | None = None
     next_error: str | None = None
 
     if effective_auto_review:
@@ -263,9 +263,14 @@ async def upload_slot_image(
         ai_review_json = json.dumps(
             review_result.model_dump(mode='json'), ensure_ascii=False
         )
+        ai_outcome = review_result.verdict
         if review_result.verdict == AIOutcome.REJECT:
-            next_status = WorkbenchItemStatus.AI_REJECTED.value
             next_error = '; '.join(review_result.reasons) or 'ai_rejected'
+
+    try:
+        next_snap = apply_user_upload(snap, ai_outcome=ai_outcome)
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
     existing_latest = (
         await db.execute(
@@ -291,7 +296,8 @@ async def upload_slot_image(
         created_at=now,
     )
     db.add(candidate)
-    item.status = next_status
+    item.status = next_snap.status.value
+    item.auto_retry_count = next_snap.auto_retry_count
     item.last_error = next_error
     item.updated_at = now
     await db.commit()
@@ -328,15 +334,9 @@ async def withdraw_slot_candidate(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
     item = await repo.find_item(db, store_id, item_id)
-    if item.status in _LOCKED_ITEM_STATUSES:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f'Cannot withdraw slot candidate while item is in '
-                f'{item.status} status'
-            ),
-        )
-
+    snap = repo.snapshot_from_records(
+        item, await repo.latest_candidate(db, item.id)
+    )
     all_cands = list(
         (
             await db.execute(
@@ -356,13 +356,19 @@ async def withdraw_slot_candidate(
         )
 
     remove_ids = {c.candidate_id for c in to_remove}
-    for cand in to_remove:
-        await db.delete(cand)
-
     remaining = select_active_candidates_by_slot([
         c for c in all_cands if c.candidate_id not in remove_ids
     ])
-    item.status = _status_after_withdraw(remaining)
+    target_status = _status_after_withdraw(remaining)
+    try:
+        next_snap = apply_candidate_withdraw(snap, target_status)
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    for cand in to_remove:
+        await db.delete(cand)
+
+    item.status = next_snap.status.value
     item.last_error = None
     item.updated_at = repo.now_iso()
     await db.commit()

@@ -236,17 +236,47 @@ class TestSlotUploadSuccessAndStorage:
         assert slot2['candidate']['width'] == 900
         assert slot2['candidate']['height'] == 1200
 
-        # Human confirmation still required before pending_writeback.
-        hr = await authenticated_client.post(
+        # Human confirmation of slot #2 alone respects M34 completeness
+        # (slots #1 and #3 still unconfirmed -> stays pending_human_review).
+        hr_partial = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/human-review',
             json={
                 'decision': 'approve',
                 'candidate_id': body['candidate_id'],
             },
         )
-        assert hr.status_code == 200
+        assert hr_partial.status_code == 200
+        partial_body = hr_partial.json()
         assert (
-            hr.json()['status'] == WorkbenchItemStatus.PENDING_WRITEBACK.value
+            partial_body['status']
+            == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+        )
+        assert '#1' in (partial_body['last_error'] or '')
+
+        # Uploading and approving remaining slots #1 & #3 reaches pending_writeback.
+        r_s1 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/1/upload',
+            files={'file': ('s1.jpg', raw, 'image/jpeg')},
+        )
+        r_s3 = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/3/upload',
+            files={'file': ('s3.jpg', raw, 'image/jpeg')},
+        )
+        assert r_s1.status_code == 200 and r_s3.status_code == 200
+        hr_all = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/human-review',
+            json={
+                'decision': 'approve',
+                'candidate_ids': [
+                    r_s1.json()['candidate_id'],
+                    r_s3.json()['candidate_id'],
+                ],
+            },
+        )
+        assert hr_all.status_code == 200
+        assert (
+            hr_all.json()['status']
+            == WorkbenchItemStatus.PENDING_WRITEBACK.value
         )
 
     async def test_upload_valid_png_preserves_png_bytes_without_reencoding(
@@ -677,3 +707,47 @@ class TestOptionalAutoReviewAndWithdraw:
             headers=bot_headers,
         )
         assert bot_del.status_code == 403
+
+    async def test_upload_and_withdraw_enforce_state_machine_guards(
+        self,
+        authenticated_client: AsyncClient,
+        async_db_session: AsyncSession,
+        ws_dir: Path,
+    ):
+        store = await _seed_store(async_db_session)
+        raw = _make_rich_image_bytes(900, 1200, fmt='JPEG')
+
+        # Active in-flight statuses must return 409 via state.transition().
+        for locked in (
+            WorkbenchItemStatus.GENERATING.value,
+            WorkbenchItemStatus.WRITING.value,
+            WorkbenchItemStatus.PENDING_PUBLISH.value,
+            WorkbenchItemStatus.READBACK_CHECKING.value,
+        ):
+            locked_item = await _seed_item(
+                async_db_session,
+                store.id,
+                item_id=f'locked-{locked}',
+                status=locked,
+            )
+            r_locked = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/{locked_item.item_id}/slots/1/upload',
+                files={'file': ('ok.jpg', raw, 'image/jpeg')},
+            )
+            assert r_locked.status_code == 409
+
+        # Replacing an ai_rejected item with a fresh user upload advances
+        # through state.apply_user_upload to pending_human_review.
+        rej_item = await _seed_item(
+            async_db_session,
+            store.id,
+            item_id='widget-ai-rej',
+            status=WorkbenchItemStatus.AI_REJECTED.value,
+        )
+        r_replace = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{rej_item.item_id}/slots/1/upload',
+            files={'file': ('fresh.jpg', raw, 'image/jpeg')},
+        )
+        assert r_replace.status_code == 200
+        await async_db_session.refresh(rej_item)
+        assert rej_item.status == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value

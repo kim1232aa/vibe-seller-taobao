@@ -503,8 +503,7 @@ export function MainImageWorkbench({
       await loadData()
     } catch (err: unknown) {
       console.error('Failed to submit human review:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
+      setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
     } finally {
       setSubmittingReview(false)
     }

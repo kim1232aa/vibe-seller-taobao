@@ -74,10 +74,12 @@ ALLOWED_TRANSITIONS: dict[
     WorkbenchItemStatus.UNSCANNED: frozenset({
         WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
         WorkbenchItemStatus.DONE,
     }),
     WorkbenchItemStatus.MISSING_3_4: frozenset({
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
         WorkbenchItemStatus.SKIPPED,
         WorkbenchItemStatus.DONE,
     }),
@@ -92,21 +94,27 @@ ALLOWED_TRANSITIONS: dict[
     }),
     WorkbenchItemStatus.AI_REJECTED: frozenset({
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.SKIPPED,
     }),
     WorkbenchItemStatus.PENDING_HUMAN_REVIEW: frozenset({
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
         WorkbenchItemStatus.PENDING_WRITEBACK,
         WorkbenchItemStatus.HUMAN_REJECTED,
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.MISSING_3_4,
     }),
     WorkbenchItemStatus.HUMAN_REJECTED: frozenset({
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.SKIPPED,
     }),
     WorkbenchItemStatus.PENDING_WRITEBACK: frozenset({
         WorkbenchItemStatus.WRITING,
         WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        WorkbenchItemStatus.MISSING_3_4,
     }),
     WorkbenchItemStatus.WRITING: frozenset({
         WorkbenchItemStatus.PENDING_PUBLISH,
@@ -126,15 +134,18 @@ ALLOWED_TRANSITIONS: dict[
     WorkbenchItemStatus.READBACK_FAILED: frozenset({
         WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.SKIPPED,
     }),
     WorkbenchItemStatus.DONE: frozenset({
         WorkbenchItemStatus.MISSING_3_4,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
         WorkbenchItemStatus.DONE,
     }),
     WorkbenchItemStatus.SKIPPED: frozenset({
         WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
     }),
 }
 
@@ -405,6 +416,97 @@ def enter_readback(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:
             'Cannot verify writeback readback without human approval'
         )
     return transition(snapshot, WorkbenchItemStatus.READBACK_CHECKING)
+
+
+def apply_user_upload(
+    snapshot: ItemStateSnapshot,
+    *,
+    ai_outcome: AIOutcome | None = None,
+) -> ItemStateSnapshot:
+    """Transition an item after a validated user slot upload via ``transition()``.
+
+    Preserves the hard invariant that ``AI_REJECTED -> PENDING_HUMAN_REVIEW``
+    is forbidden on ``transition()``: replacing an ``AI_REJECTED`` item with a
+    new upload steps through ``GENERATING -> AI_REVIEWING -> apply_ai_review``.
+    """
+    if ai_outcome is not None:
+        if snapshot.status == WorkbenchItemStatus.AI_REVIEWING:
+            reviewing = snapshot
+        else:
+            step = snapshot
+            if step.status in (
+                WorkbenchItemStatus.PENDING_WRITEBACK,
+                WorkbenchItemStatus.READBACK_FAILED,
+            ):
+                step = transition(
+                    step, WorkbenchItemStatus.PENDING_HUMAN_REVIEW
+                )
+            elif step.status == WorkbenchItemStatus.DONE:
+                step = transition(step, WorkbenchItemStatus.MISSING_3_4)
+            gen = start_generation(step, automatic=False)
+            reviewing = submit_for_ai_review(gen)
+        return apply_ai_review(reviewing, ai_outcome)
+
+    if snapshot.status == WorkbenchItemStatus.AI_REJECTED:
+        gen = start_generation(snapshot, automatic=False)
+        reviewing = submit_for_ai_review(gen)
+        return apply_ai_review(reviewing, AIOutcome.NEEDS_HUMAN)
+    if snapshot.status == WorkbenchItemStatus.AI_REVIEWING:
+        return apply_ai_review(snapshot, AIOutcome.NEEDS_HUMAN)
+    return replace(
+        transition(snapshot, WorkbenchItemStatus.PENDING_HUMAN_REVIEW),
+        ai_outcome=None,
+        human_decision=None,
+        readback_outcome=None,
+    )
+
+
+def apply_candidate_withdraw(
+    snapshot: ItemStateSnapshot,
+    target: WorkbenchItemStatus,
+) -> ItemStateSnapshot:
+    """Transition an item after withdrawing a workbench slot candidate."""
+    if target not in (
+        WorkbenchItemStatus.MISSING_3_4,
+        WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        WorkbenchItemStatus.HUMAN_REJECTED,
+        WorkbenchItemStatus.AI_REJECTED,
+    ):
+        raise StateTransitionError(
+            f'Withdraw cannot transition to {target.value}'
+        )
+    if snapshot.status in (
+        WorkbenchItemStatus.GENERATING,
+        WorkbenchItemStatus.WRITING,
+        WorkbenchItemStatus.PENDING_PUBLISH,
+        WorkbenchItemStatus.READBACK_CHECKING,
+    ):
+        raise StateTransitionError(
+            f'Cannot withdraw candidate from active status {snapshot.status.value}'
+        )
+    if snapshot.status == target:
+        return snapshot
+    if (
+        snapshot.status == WorkbenchItemStatus.AI_REJECTED
+        and target == WorkbenchItemStatus.PENDING_HUMAN_REVIEW
+    ):
+        cleared = transition(snapshot, WorkbenchItemStatus.MISSING_3_4)
+        return transition(cleared, WorkbenchItemStatus.PENDING_HUMAN_REVIEW)
+    if (
+        snapshot.status == WorkbenchItemStatus.PENDING_WRITEBACK
+        and target == WorkbenchItemStatus.HUMAN_REJECTED
+    ):
+        back = transition(snapshot, WorkbenchItemStatus.PENDING_HUMAN_REVIEW)
+        return transition(back, WorkbenchItemStatus.HUMAN_REJECTED)
+    if (
+        snapshot.status == WorkbenchItemStatus.PENDING_WRITEBACK
+        and target == WorkbenchItemStatus.AI_REJECTED
+    ):
+        cleared = transition(snapshot, WorkbenchItemStatus.MISSING_3_4)
+        gen = start_generation(cleared, automatic=False)
+        rev = submit_for_ai_review(gen)
+        return apply_ai_review(rev, AIOutcome.REJECT)
+    return transition(snapshot, target)
 
 
 def apply_readback(
