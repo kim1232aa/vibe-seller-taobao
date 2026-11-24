@@ -1,3 +1,5 @@
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -32,5 +34,7 @@ class StoreResponse(BaseModel):
     platforms: list[str]
     countries: list[str]
     platform_countries: dict[str, list[str]]
+    external_cdp_port: int | None = None
+    external_cdp_meta: dict[str, Any] | None = None
     created_at: str
     updated_at: str

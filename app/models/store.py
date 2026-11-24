@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 import uuid
 
-from sqlalchemy import Boolean, String, Text
+from sqlalchemy import Boolean, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -58,6 +58,10 @@ class Store(Base):
     ads_authorized: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
     )
+    external_cdp_port: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    external_cdp_meta: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String, default=lambda: datetime.now(UTC).isoformat()
     )

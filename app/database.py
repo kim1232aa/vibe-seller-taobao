@@ -80,6 +80,9 @@ def _ensure_added_columns(conn) -> None:
         # Binding to an external Amazon Ads service. See app/ads_client.py.
         ('stores', 'ads_store_keys', "TEXT NOT NULL DEFAULT '{}'"),
         ('stores', 'ads_authorized', 'BOOLEAN NOT NULL DEFAULT 0'),
+        # External running browser CDP attachment (127.0.0.1 loopback only).
+        ('stores', 'external_cdp_port', 'INTEGER'),
+        ('stores', 'external_cdp_meta', 'TEXT'),
         # Chat bots grew from WeCom-only to four platforms. The table
         # keeps its original name (`wecom_bots`) — see
         # app/models/chat_bot.py — so the platform of every existing row

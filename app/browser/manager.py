@@ -18,6 +18,7 @@ from app.browser.bh_daemons import LEGACY_DAEMON_PATTERN, kill_bh_daemons
 from app.browser.cdp_probe import cdp_proxy_alive
 from app.browser.cookie_vault import store_taobao_platforms
 from app.browser.daemon_reaper import reap_orphaned_daemons
+from app.browser.external_cdp import ExternalBrowserMixin
 from app.browser.launch_guards import (
     GlobalLaunchLock,
     RelaunchBudget,
@@ -34,11 +35,7 @@ from app.browser.ziniao_startup import (
     ZiniaoAccountConflictError,
     ensure_ziniao_for_account,
 )
-from app.config import (
-    AI_BOT_USER_ID,
-    DEMO_MODE,
-    WEB_BROWSER_SLUG,
-)
+from app.config import AI_BOT_USER_ID, DEMO_MODE, WEB_BROWSER_SLUG
 from app.database import async_session
 from app.env_options import Options
 from app.models.app_settings import AppSettings
@@ -174,7 +171,7 @@ def read_mcp_config():
     return {'mcpServers': {}}
 
 
-class BrowserManager:
+class BrowserManager(ExternalBrowserMixin):
     """Manages browser sessions for all stores.
 
     Each store gets its own backend instance, proxy port, and
@@ -183,26 +180,15 @@ class BrowserManager:
     """
 
     def __init__(self):
-        # Per-store backend instances (keyed by store_id)
         self._backends: dict[str, BrowserBackend] = {}
         self._active_sessions: dict[str, BrowserSessionInfo] = {}
-        # Track proxy port allocations: store_id -> proxy_port
         self._proxy_ports: dict[str, int] = {}
         self._next_proxy_port = _BASE_PROXY_PORT
-        # Serialize start/stop to avoid races
-        # Bounded on purpose — a wedged holder must not turn every
-        # later caller into a request that never answers.
         self._lock = GlobalLaunchLock()
-        # Track the active Ziniao account (only one can run
-        # per machine).
         self._active_ziniao_account_id: str | None = None
-        # store_id -> store_name for active ziniao stores
         self._ziniao_stores: dict[str, str] = {}
-        # Circuit breaker for the dead-mux relaunch path — every
-        # browser-use call can reach it via the wrapper, so without a
-        # budget a wedged Ziniao client becomes a restart storm that
-        # deepens the wedge and wipes agent tabs mid-task.
         self._relaunches = RelaunchBudget()
+        self._init_external_sessions()
 
     @staticmethod
     async def _cdp_alive(port: int, timeout: float = 2.0) -> bool:
@@ -274,9 +260,9 @@ class BrowserManager:
             if stale:
                 await db.commit()
                 logger.info(
-                    'Cleaned up %d stale browser session(s)',
-                    len(stale),
+                    'Cleaned up %d stale browser session(s)', len(stale)
                 )
+            await self.load_persisted_external_sessions(db)
             return len(stale)
 
     def _get_backend(self, store_id: str, backend_type: str) -> BrowserBackend:
@@ -506,6 +492,7 @@ class BrowserManager:
             self._backends.pop(store.id, None)
             raise
         self._active_sessions[store.id] = info
+        self.detach_external_session(store.id)
         # A healthy launch clears the relaunch budget — the breaker
         # should only trip on a *run* of failures, not on occasional
         # recoveries spread over a long session.
@@ -540,9 +527,9 @@ class BrowserManager:
         await db.refresh(session)
         return session
 
-    async def stop_session(self, store: Store, db: AsyncSession) -> None:
+    async def stop_session(self, store: Store, db: AsyncSession):
         async with self._lock.hold(f'stop_session({store.name})'):
-            await self._stop_session_locked(store, db)
+            return await self._stop_session_locked(store, db)
 
     def remove_browser_entry(
         self,
@@ -553,9 +540,10 @@ class BrowserManager:
         """Remove a store's browser-use wrapper."""
         remove_browser_use_wrapper(store_name, store_id)
 
-    async def _stop_session_locked(
-        self, store: Store, db: AsyncSession
-    ) -> None:
+    async def _stop_session_locked(self, store: Store, db: AsyncSession):
+        ext_guard = self._guard_stop_external(store)
+        if ext_guard is not None:
+            return ext_guard
         info = self._active_sessions.pop(store.id, None)
         if info:
             backend = self._backends.get(store.id)
@@ -779,7 +767,9 @@ class BrowserManager:
 
     def get_cdp_port(self, store_id: str) -> int | None:
         info = self._active_sessions.get(store_id)
-        return info.cdp_port if info else None
+        if info is not None:
+            return info.cdp_port
+        return self._get_external_cdp_port(store_id)
 
     def is_store_busy(self, store_id: str) -> bool:
         """True when a launch lock or live CDP client is active."""

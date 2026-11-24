@@ -94,11 +94,18 @@ export interface UpdateStatus {
   ready_since: number | null
   last_update: LastUpdate | null
 }
+export type ExternalBrowserOwnership = 'mine' | 'other' | 'unknown'
+export interface ExternalBrowserMeta {
+  pid: number | null; user_data_dir: string | null;
+  bound_at: string | null; ownership: ExternalBrowserOwnership;
+}
 export interface Store {
   id: string; name: string; browser_backend: string; browser_config: Record<string, unknown>;
   ziniao_account_id: string | null; browser_oauth: string | null;
   platforms: string[]; countries: string[];
   platform_countries: Record<string, string[]>;
+  external_cdp_port?: number | null;
+  external_cdp_meta?: ExternalBrowserMeta | null;
   created_at: string; updated_at: string;
 }
 export interface Task extends TaskUsage {

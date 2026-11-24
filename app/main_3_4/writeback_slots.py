@@ -175,6 +175,7 @@ class VerifiedSession:
     store_name: str
     is_logged_in: bool = False
     verified_route: str | None = None
+    external: bool = False
 
 
 @dataclass(frozen=True)

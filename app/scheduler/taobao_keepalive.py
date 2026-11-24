@@ -451,6 +451,14 @@ async def keepalive_tick(*, timezone: str | tzinfo | None = None) -> int:
     closers = []
 
     async def open_tab_for(store, platform):
+        # Keepalive only probes product-managed browsers; externally attached
+        # user browsers never get background tabs or cookie-vault backups.
+        is_ext = getattr(browser_manager, 'is_external_session', None)
+        if callable(is_ext) and is_ext(store.id):
+            return None
+        source_fn = getattr(browser_manager, 'active_session_source', None)
+        if callable(source_fn) and source_fn(store.id) != 'managed':
+            return None
         if browser_manager.get_cdp_port(store.id) is None:
             return None
 

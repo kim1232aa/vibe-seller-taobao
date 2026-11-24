@@ -48,7 +48,6 @@ from app.main_3_4.session_provider import (
 from app.main_3_4.source_fetcher import HttpSourceImageFetcher
 from app.main_3_4.state import HumanDecision, ItemStateSnapshot
 from app.main_3_4.sucai_readback import normalize_image_url
-from app.main_3_4.sucai_transport import SucaiWritebackTransport
 from app.main_3_4.vision_reviewer import MagpieVisionReviewer
 from app.main_3_4.writeback import (
     ExpectedSlotImage,
@@ -184,8 +183,16 @@ async def get_writeback_contract(
     if isinstance(_closers, list) and cleanup is not None:
         _closers.append(cleanup)
 
+    from app.browser.external_writeback import (  # noqa: PLC0415
+        build_writeback_transport,
+    )
+
+    transport = build_writeback_transport(opened, store_name=store.name)
+    if transport is None:
+        return WritebackContract()
+
     return WritebackContract(
-        transport=SucaiWritebackTransport(opened.driver, store_name=store.name),
+        transport=transport,
         verified_route=VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=make_session_provider(
             opened, manager=resolved_manager, platform_id=platform_id
@@ -220,6 +227,12 @@ async def get_scan_driver(
         return None
     if isinstance(_closers, list) and cleanup is not None:
         _closers.append(cleanup)
+    if opened.session.external:
+        from app.browser.external_cdp import (  # noqa: PLC0415
+            assert_external_action_allowed,
+        )
+
+        assert_external_action_allowed(opened.session, 'open_tab')
     return opened.driver
 
 

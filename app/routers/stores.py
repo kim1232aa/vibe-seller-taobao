@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import telemetry
 from app.auth import get_current_user
 from app.browser.bookmarks import read_bookmarks, read_ziniao_bookmarks
+from app.browser.external_cdp import (
+    is_taobao_store,
+    sanitize_external_cdp_meta,
+)
 from app.browser.launch_guards import BrowserBusyError
 from app.browser.manager import (
     browser_manager,
@@ -25,6 +29,7 @@ from app.models.store import Store
 from app.models.store_email_link import StoreEmailLink
 from app.models.task import Task
 from app.models.user import User
+from app.routers.external_browser import router as external_browser_router
 from app.scheduler.cron import remove_schedule_job
 from app.schemas.store import StoreCreate, StoreResponse, StoreUpdate
 from app.task_states import ACTIVE
@@ -34,6 +39,7 @@ from app.workspace.manager import VIBE_SELLER_DIR, workspace_manager
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix='/api/stores', tags=['stores'])
+router.include_router(external_browser_router)
 
 # Statuses that block rename/delete
 _BLOCKING_STATUSES = {s.value for s in ACTIVE} | {'queued'}
@@ -285,6 +291,10 @@ async def _update_store(
         store.countries = json.dumps(data.countries)
     if data.platform_countries is not None:
         store.platform_countries = json.dumps(data.platform_countries)
+    if store.external_cdp_port is not None and not is_taobao_store(store):
+        store.external_cdp_port = None
+        store.external_cdp_meta = None
+        browser_manager.detach_external_session(store.id)
 
     store.updated_at = datetime.now(UTC).isoformat()
     await db.commit()
@@ -343,8 +353,10 @@ async def delete_store(
         )
     ).scalar_one()
 
-    # Stop browser session and remove .mcp.json entry
+    # Stop browser session and remove .mcp.json entry (external browsers
+    # are detached only, never closed or killed).
     await browser_manager.stop_session(store, db)
+    browser_manager.detach_external_session(store.id)
 
     # Clean up referencing tables (no cascade in SQLite)
     await db.execute(
@@ -484,6 +496,10 @@ def _to_response(store: Store) -> dict:
         'platforms': platforms,
         'countries': countries,
         'platform_countries': pc,
+        'external_cdp_port': store.external_cdp_port,
+        'external_cdp_meta': sanitize_external_cdp_meta(
+            store.external_cdp_meta
+        ),
         'created_at': store.created_at,
         'updated_at': store.updated_at,
     }
