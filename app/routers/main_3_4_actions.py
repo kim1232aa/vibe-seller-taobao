@@ -14,6 +14,12 @@ from app.auth import get_current_user
 from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
+from app.main_3_4.ai_generator import extract_generation_request_kwargs
+from app.main_3_4.ai_orchestration import (
+    merge_retry_generation_kwargs,
+    resolve_candidate_generation_method,
+    run_orchestrator_with_ai,
+)
 from app.main_3_4.orchestrator import (
     FetcherLike,
     OrchestrationConflictError,
@@ -29,6 +35,7 @@ from app.main_3_4.scanner import QianniuScanTransport, ScannedWorkbenchItem
 from app.main_3_4.schemas import (
     AIReviewRequest,
     AIReviewResponse,
+    GenerateRequest,
     HumanReviewRequest,
     RetryRequest,
     ScanItemInput,
@@ -53,7 +60,6 @@ from app.main_3_4.slot_utils import (
     build_slot_retry_plan,
     collect_active_ai_review_summary,
     effective_slot_index,
-    filter_supported_kwargs,
     format_ai_reject_reason,
     reference_images_for_candidate,
     select_primary_ai_review_candidate,
@@ -125,20 +131,24 @@ async def _call_orchestrator(
     automatic: bool,
     after_iso: str | None,
     slot_opts: Mapping[str, Any] | None = None,
+    extra_kwargs: Mapping[str, Any] | None = None,
 ):
     optional: dict[str, Any] = {'clock': monotonic_iso_clock(after_iso)}
     if slot_opts:
         optional.update(slot_opts)
-    kwargs = filter_supported_kwargs(
+    return await run_orchestrator_with_ai(
         orchestrate,
-        {
+        db,
+        store_id,
+        item_id,
+        base_kwargs={
             'fetcher': fetcher,
             'allow_retry': allow_retry,
             'automatic': automatic,
         },
-        optional,
+        optional_kwargs=optional,
+        generation_kwargs=extra_kwargs,
     )
-    return await orchestrate(db, store_id, item_id, **kwargs)
 
 
 async def _revert_failed_generation(
@@ -178,6 +188,7 @@ async def _run_generation_step(
     allow_retry: bool,
     automatic: bool,
     slot_opts: Mapping[str, Any] | None = None,
+    generation_kwargs: Mapping[str, Any] | None = None,
 ) -> WorkbenchItemOut:
     item.status = next_snap.status.value
     item.auto_retry_count = next_snap.auto_retry_count
@@ -196,6 +207,7 @@ async def _run_generation_step(
             automatic=automatic,
             after_iso=after_iso,
             slot_opts=slot_opts,
+            extra_kwargs=generation_kwargs,
         )
     except OrchestrationConflictError as exc:
         await _revert_failed_generation(db, item, fallback_status, str(exc))
@@ -294,6 +306,7 @@ async def trigger_scan(
 async def start_item_generation(
     store_id: str,
     item_id: str,
+    body: GenerateRequest = Body(default_factory=GenerateRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     fetcher: FetcherLike = Depends(get_source_fetcher),
@@ -326,6 +339,7 @@ async def start_item_generation(
             orchestrate=orchestrate,
             allow_retry=False,
             automatic=False,
+            generation_kwargs=extract_generation_request_kwargs(body),
         )
     if snap.status in (
         WorkbenchItemStatus.AI_REVIEWING,
@@ -352,6 +366,7 @@ async def start_item_generation(
                     'target_slots': missing,
                     'resume_missing_slots': True,
                 },
+                generation_kwargs=extract_generation_request_kwargs(body),
             )
     raise HTTPException(
         status_code=409,
@@ -447,6 +462,7 @@ async def _handle_ai_rejected_outcome(
             slot_opts=_merge_retry_plan(
                 all_cands, retry_slots, increment_retry=True
             ),
+            extra_kwargs=merge_retry_generation_kwargs(None, all_cands),
         )
         return True, False
     except OrchestrationError as exc:
@@ -508,7 +524,10 @@ async def trigger_ai_review(
         refs = reference_images_for_candidate(
             cand, sources, repo.parse_json_list
         )
-        strict = (cand.generation_method or '').strip().lower() == 'ai'
+        cand_method = (
+            cand.generation_method or resolve_candidate_generation_method(cand)
+        )
+        strict = cand_method.strip().lower() == 'ai'
         res = await run_ai_review(
             resolved_path,
             item_id=item.item_id,
@@ -516,7 +535,7 @@ async def trigger_ai_review(
             reference_images=refs,
             reviewer=reviewer,
             slot_index=effective_slot_index(cand),
-            generation_method=cand.generation_method,
+            generation_method=cand_method,
             strict_text_check=strict,
         )
         cand.ai_review = json.dumps(
@@ -649,6 +668,7 @@ async def retry_item_generation(
         slot_opts=_merge_retry_plan(
             all_cands, target_slots, increment_retry=body.automatic
         ),
+        generation_kwargs=merge_retry_generation_kwargs(body, all_cands),
     )
 
 
