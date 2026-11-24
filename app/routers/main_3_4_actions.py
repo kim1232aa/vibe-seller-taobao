@@ -60,7 +60,6 @@ from app.main_3_4.slot_utils import (
     build_slot_retry_plan,
     collect_active_ai_review_summary,
     effective_slot_index,
-    filter_supported_kwargs,
     format_ai_reject_reason,
     reference_images_for_candidate,
     select_primary_ai_review_candidate,
@@ -525,8 +524,8 @@ async def trigger_ai_review(
         refs = reference_images_for_candidate(
             cand, sources, repo.parse_json_list
         )
-        cand_method = cand.generation_method or resolve_candidate_generation_method(
-            cand
+        cand_method = (
+            cand.generation_method or resolve_candidate_generation_method(cand)
         )
         strict = cand_method.strip().lower() == 'ai'
         res = await run_ai_review(

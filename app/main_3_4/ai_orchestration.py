@@ -180,6 +180,8 @@ async def _persist_ai_candidate_fields(
     db: AsyncSession,
     result: Any,
     produced_ai: Mapping[int, AIGeneratedImageResult],
+    *,
+    slot_retry_counts: Mapping[int, int] | None = None,
 ) -> None:
     if not produced_ai or result is None:
         return
@@ -197,6 +199,8 @@ async def _persist_ai_candidate_fields(
         cand.generation_method = GenerationMethod.AI.value
         cand.generation_note = ai_res.generation_note
         cand.risk = ai_res.risk
+        if slot_retry_counts and prod.slot_index in slot_retry_counts:
+            cand.retry_count = int(slot_retry_counts[prod.slot_index])
         updated.append(cand)
     if updated:
         await db.commit()
@@ -253,7 +257,12 @@ async def generate_candidates_with_ai(
     finally:
         _ACTIVE_AI_CTX.reset(token)
 
-    await _persist_ai_candidate_fields(db, res, ctx.produced_ai)
+    await _persist_ai_candidate_fields(
+        db,
+        res,
+        ctx.produced_ai,
+        slot_retry_counts=orchestrator_kwargs.get('slot_retry_counts'),
+    )
     return AIOrchestrationResult(
         result=res,
         ai_candidates=dict(ctx.produced_ai),
@@ -311,7 +320,12 @@ async def run_orchestrator_with_ai(
     finally:
         _ACTIVE_AI_CTX.reset(token)
 
-    await _persist_ai_candidate_fields(db, res, ctx.produced_ai)
+    await _persist_ai_candidate_fields(
+        db,
+        res,
+        ctx.produced_ai,
+        slot_retry_counts=(optional_kwargs or {}).get('slot_retry_counts'),
+    )
     return res
 
 
