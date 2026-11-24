@@ -22,26 +22,12 @@ import re
 from typing import Any, Protocol, runtime_checkable
 import urllib.parse
 
-try:
-    from app.main_3_4.state import WorkbenchItemStatus
-except ImportError:
-
-    class WorkbenchItemStatus(StrEnum):
-        UNSCANNED = 'unscanned'
-        MISSING_3_4 = 'missing_3_4'
-        GENERATING = 'generating'
-        AI_REVIEWING = 'ai_reviewing'
-        AI_REJECTED = 'ai_rejected'
-        PENDING_HUMAN_REVIEW = 'pending_human_review'
-        HUMAN_REJECTED = 'human_rejected'
-        PENDING_WRITEBACK = 'pending_writeback'
-        WRITING = 'writing'
-        PENDING_PUBLISH = 'pending_publish'
-        READBACK_CHECKING = 'readback_checking'
-        READBACK_FAILED = 'readback_failed'
-        DONE = 'done'
-        SKIPPED = 'skipped'
-
+from app.main_3_4.slot_state import (
+    SlotOccupancy as ScannedSlotOccupancy,
+    parse_td3_slots_from_raw,
+)
+from app.main_3_4.slot_utils import extract_td2_source_urls
+from app.main_3_4.state import WorkbenchItemStatus
 
 DEFAULT_ALL_SUCAI_URL = (
     'https://myseller.taobao.com/home.htm/SellManage/all_sucai'
@@ -93,21 +79,17 @@ class PageShapeUnexpectedError(ScanError):
     """Raised when page DOM shape violates contract (#icestarkNode or 5-td rows)."""
 
     def __init__(
-        self,
-        message: str = 'Page shape unexpected',
-        evidence: str = '',
+        self, message: str = 'Page shape unexpected', evidence: str = ''
     ) -> None:
         super().__init__(ScanErrorCode.PAGE_SHAPE_UNEXPECTED, message, evidence)
 
 
 @runtime_checkable
 class QianniuScanTransport(Protocol):
-    """Transport protocol for scanning Qianniu all_sucai pages without browser/Playwright."""
+    """Transport protocol for scanning Qianniu all_sucai pages without Playwright."""
 
     async def open_page(self, url: str) -> None: ...
-
     async def evaluate(self, script: str) -> Any: ...
-
     async def wait(self, target: str | int = '#icestarkNode') -> None: ...
 
 
@@ -119,6 +101,7 @@ class Scanned34Image:
     width: int | None = None
     height: int | None = None
     raw_url: str | None = None
+    slot_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {'url': self.url}
@@ -126,6 +109,8 @@ class Scanned34Image:
             d['width'] = self.width
         if self.height is not None:
             d['height'] = self.height
+        if self.slot_index is not None:
+            d['slot_index'] = self.slot_index
         return d
 
 
@@ -150,6 +135,7 @@ class ScannedWorkbenchItem:
     empty_slot_count: int
     status: str
     anomalies: list[str] = field(default_factory=list)
+    slot_occupancy: list[ScannedSlotOccupancy] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +145,7 @@ class ScannedWorkbenchItem:
             'current_3_4_images': json.dumps([
                 img.to_dict() for img in self.current_3_4_images
             ]),
+            'slot_occupancy': [s.to_dict() for s in self.slot_occupancy],
             'status': self.status,
             'empty_slot_count': self.empty_slot_count,
             'anomalies': list(self.anomalies),
@@ -174,6 +161,11 @@ class ScannedWorkbenchItem:
             'current_3_4_images': json.dumps([
                 img.to_dict() for img in self.current_3_4_images
             ]),
+            'slot_occupancy': (
+                json.dumps([s.to_dict() for s in self.slot_occupancy])
+                if self.slot_occupancy
+                else None
+            ),
             'status': self.status,
         }
 
@@ -232,21 +224,35 @@ def strip_image_thumbnail_suffix(url: str) -> str:
     return clean
 
 
+def _parse_pos_query_int(
+    params: dict[str, list[str]], key: str, raw_query: str, default: int
+) -> int:
+    if key not in params or not params[key]:
+        return default
+    val_str = params[key][0]
+    try:
+        val = int(val_str)
+        if val <= 0:
+            raise ValueError(f'{key} must be >= 1, got {val}')
+        return val
+    except ValueError as err:
+        raise PageShapeUnexpectedError(
+            f'Invalid {key} query parameter: {val_str!r}',
+            evidence=f'{key}={val_str!r}, query={raw_query!r}',
+        ) from err
+
+
 def parse_pagination(
     pagination_text: str | None,
     current_url_or_query: str = '',
     default_page_size: int = 20,
 ) -> PaginationInfo:
-    """Parse pagination from '共N件商品' text and current=N query.
-
-    Refuses to guess page counts when '共N件商品' is missing or query parameters are invalid.
-    """
+    """Parse pagination from '共N件商品' text and current=N query."""
     if not pagination_text or not str(pagination_text).strip():
         raise PageShapeUnexpectedError(
             'Missing pagination text: could not find "共N件商品"',
             evidence=f'pagination_text={pagination_text!r}',
         )
-
     text_str = str(pagination_text).strip()
     m = re.search(r'共\s*(\d+)\s*件商品', text_str)
     if not m:
@@ -254,57 +260,31 @@ def parse_pagination(
             'Cannot extract total items count: expected pattern "共N件商品"',
             evidence=f'text={text_str!r}',
         )
-
-    total_items = int(m.group(1))
-    current_page = 1
-    page_size = default_page_size
-
+    total_items, current_page, page_size = int(m.group(1)), 1, default_page_size
     if current_url_or_query:
-        query = current_url_or_query
-        if '?' in current_url_or_query:
-            query = current_url_or_query.split('?', 1)[1]
+        query = (
+            current_url_or_query.split('?', 1)[1]
+            if '?' in current_url_or_query
+            else current_url_or_query
+        )
         params = urllib.parse.parse_qs(query)
-        if 'current' in params and params['current']:
-            val_str = params['current'][0]
-            try:
-                c_val = int(val_str)
-                if c_val <= 0:
-                    raise ValueError(f'current must be >= 1, got {c_val}')
-                current_page = c_val
-            except ValueError as v_err:
-                raise PageShapeUnexpectedError(
-                    f'Invalid current query parameter: {val_str!r}',
-                    evidence=f'current={val_str!r}, query={current_url_or_query!r}',
-                ) from v_err
-        if 'pageSize' in params and params['pageSize']:
-            val_str = params['pageSize'][0]
-            try:
-                p_val = int(val_str)
-                if p_val <= 0:
-                    raise ValueError(f'pageSize must be >= 1, got {p_val}')
-                page_size = p_val
-            except ValueError as v_err:
-                raise PageShapeUnexpectedError(
-                    f'Invalid pageSize query parameter: {val_str!r}',
-                    evidence=f'pageSize={val_str!r}, query={current_url_or_query!r}',
-                ) from v_err
-
+        current_page = _parse_pos_query_int(
+            params, 'current', current_url_or_query, 1
+        )
+        page_size = _parse_pos_query_int(
+            params, 'pageSize', current_url_or_query, default_page_size
+        )
     if total_items == 0:
-        total_pages = 0
-        has_next_page = False
-        next_page = None
-    else:
-        total_pages = (total_items + page_size - 1) // page_size
-        has_next_page = current_page < total_pages
-        next_page = current_page + 1 if has_next_page else None
-
+        return PaginationInfo(0, current_page, page_size, 0, False, None)
+    total_pages = (total_items + page_size - 1) // page_size
+    has_next = current_page < total_pages
     return PaginationInfo(
-        total_items=total_items,
-        current_page=current_page,
-        page_size=page_size,
-        total_pages=total_pages,
-        has_next_page=has_next_page,
-        next_page=next_page,
+        total_items,
+        current_page,
+        page_size,
+        total_pages,
+        has_next,
+        current_page + 1 if has_next else None,
     )
 
 
@@ -330,14 +310,25 @@ def extract_item_id_and_title(td1_text: str) -> tuple[str, str]:
     return item_id, title
 
 
+def _parse_int_opt(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
 def _extract_images_and_empty_from_td3(
     td3_raw: Any,
-) -> tuple[list[Scanned34Image], int]:
-    """Extract 3:4 images (with dimensions) and .image-empty count from td[3]."""
+) -> tuple[list[Scanned34Image], int, list[ScannedSlotOccupancy]]:
+    """Extract 3:4 images, .image-empty count, and DOM slot occupancy."""
     images_3_4: list[Scanned34Image] = []
     empty_count = 0
+    raw_slots: Any = None
 
     if isinstance(td3_raw, dict):
+        raw_slots = td3_raw.get('td3_slots') or td3_raw.get('slots')
         empty_count = int(
             td3_raw.get('empty_count')
             or td3_raw.get('empty_slot_count')
@@ -350,6 +341,27 @@ def _extract_images_and_empty_from_td3(
     else:
         raw_items = []
 
+    if isinstance(raw_slots, list) and raw_slots:
+        occupancy = parse_td3_slots_from_raw(
+            raw_slots,
+            strip_thumb_fn=strip_image_thumbnail_suffix,
+            max_slots=MAX_MAIN_3_4_SLOTS,
+        )
+        images_3_4 = [
+            Scanned34Image(
+                url=occ.url,
+                width=occ.width,
+                height=occ.height,
+                raw_url=occ.raw_url,
+                slot_index=occ.slot_index,
+            )
+            for occ in occupancy
+            if occ.occupied and occ.url
+        ]
+        if not (isinstance(td3_raw, dict) and 'td3_empty_count' in td3_raw):
+            empty_count = sum(1 for occ in occupancy if not occ.occupied)
+        return images_3_4, empty_count, occupancy
+
     for item in raw_items:
         if isinstance(item, dict):
             if item.get('is_empty') or item.get('class') == 'image-empty':
@@ -357,14 +369,25 @@ def _extract_images_and_empty_from_td3(
                 continue
             src = item.get('src') or item.get('url') or ''
             if src:
-                w = item.get('naturalWidth') or item.get('width')
-                h = item.get('naturalHeight') or item.get('height')
+                w = _parse_int_opt(
+                    item.get('naturalWidth') or item.get('width')
+                )
+                h = _parse_int_opt(
+                    item.get('naturalHeight') or item.get('height')
+                )
+                s_idx = _parse_int_opt(item.get('slot_index'))
                 images_3_4.append(
                     Scanned34Image(
                         url=strip_image_thumbnail_suffix(src),
-                        width=int(w) if w is not None else None,
-                        height=int(h) if h is not None else None,
+                        width=w,
+                        height=h,
                         raw_url=src,
+                        slot_index=(
+                            s_idx
+                            if s_idx is not None
+                            and 1 <= s_idx <= MAX_MAIN_3_4_SLOTS
+                            else None
+                        ),
                     )
                 )
         elif isinstance(item, str) and item.strip():
@@ -375,32 +398,57 @@ def _extract_images_and_empty_from_td3(
                 )
             )
 
-    return images_3_4, empty_count
+    return images_3_4, empty_count, []
 
 
 def _extract_images_from_td2(td2_raw: Any) -> list[str]:
     """Extract 1:1 image URLs from td[2]."""
-    if isinstance(td2_raw, dict):
-        raw_items = td2_raw.get('images') or td2_raw.get('td2_images') or []
-    elif isinstance(td2_raw, list):
-        raw_items = td2_raw
-    elif isinstance(td2_raw, str) and td2_raw.strip():
-        raw_items = [td2_raw]
-    else:
-        raw_items = []
+    return extract_td2_source_urls(td2_raw, strip_image_thumbnail_suffix)
 
-    imgs_1_1: list[str] = []
-    for item in raw_items:
-        src = (
-            item.get('src') or item.get('url')
-            if isinstance(item, dict)
-            else item
-            if isinstance(item, str)
-            else ''
+
+def _unpack_row_cells(row_data: Any, row_index: int) -> tuple[str, Any, Any]:
+    if isinstance(row_data, dict):
+        cells = row_data.get('td_cells') or row_data.get('cells')
+        td_count = (
+            row_data['td_count']
+            if 'td_count' in row_data
+            else len(cells)
+            if cells is not None
+            else EXPECTED_TD_COUNT
         )
-        if src and str(src).strip():
-            imgs_1_1.append(strip_image_thumbnail_suffix(str(src)))
-    return imgs_1_1
+        if td_count != EXPECTED_TD_COUNT:
+            raise PageShapeUnexpectedError(
+                f'Row {row_index} has {td_count} cells, expected {EXPECTED_TD_COUNT} (td[0..4])',
+                evidence=f'row_data={row_data!r}',
+            )
+        if cells and len(cells) == EXPECTED_TD_COUNT:
+            td1 = (
+                cells[1].get('text', '')
+                if isinstance(cells[1], dict)
+                else str(cells[1])
+            )
+            return td1, cells[2], cells[3]
+        return (
+            row_data.get('td1_text', ''),
+            row_data.get('td2_images', []),
+            row_data,
+        )
+    if isinstance(row_data, (list, tuple)):
+        if len(row_data) != EXPECTED_TD_COUNT:
+            raise PageShapeUnexpectedError(
+                f'Row {row_index} has {len(row_data)} cells, expected {EXPECTED_TD_COUNT} (td[0..4])',
+                evidence=f'row_data={row_data!r}',
+            )
+        td1 = (
+            row_data[1].get('text', '')
+            if isinstance(row_data[1], dict)
+            else str(row_data[1])
+        )
+        return td1, row_data[2], row_data[3]
+    raise PageShapeUnexpectedError(
+        f'Unexpected row data type {type(row_data)} at index {row_index}',
+        evidence=f'row_data={row_data!r}',
+    )
 
 
 def map_row_to_workbench_item(
@@ -410,56 +458,7 @@ def map_row_to_workbench_item(
     """Map a parsed 5-td row to a ScannedWorkbenchItem."""
     anomalies: list[ScanAnomaly] = []
     item_anomalies: list[str] = []
-
-    if isinstance(row_data, dict):
-        if 'td_count' in row_data:
-            td_count = row_data['td_count']
-        elif 'td_cells' in row_data:
-            td_count = len(row_data['td_cells'])
-        elif 'cells' in row_data:
-            td_count = len(row_data['cells'])
-        else:
-            td_count = EXPECTED_TD_COUNT
-
-        if td_count != EXPECTED_TD_COUNT:
-            raise PageShapeUnexpectedError(
-                f'Row {row_index} has {td_count} cells, expected {EXPECTED_TD_COUNT} (td[0..4])',
-                evidence=f'row_data={row_data!r}',
-            )
-
-        cells = row_data.get('td_cells') or row_data.get('cells')
-        if cells and len(cells) == EXPECTED_TD_COUNT:
-            td1_text = (
-                cells[1].get('text', '')
-                if isinstance(cells[1], dict)
-                else str(cells[1])
-            )
-            td2_raw = cells[2]
-            td3_raw = cells[3]
-        else:
-            td1_text = row_data.get('td1_text', '')
-            td2_raw = row_data.get('td2_images', [])
-            td3_raw = row_data
-
-    elif isinstance(row_data, (list, tuple)):
-        td_count = len(row_data)
-        if td_count != EXPECTED_TD_COUNT:
-            raise PageShapeUnexpectedError(
-                f'Row {row_index} has {td_count} cells, expected {EXPECTED_TD_COUNT} (td[0..4])',
-                evidence=f'row_data={row_data!r}',
-            )
-        td1_text = (
-            row_data[1].get('text', '')
-            if isinstance(row_data[1], dict)
-            else str(row_data[1])
-        )
-        td2_raw = row_data[2]
-        td3_raw = row_data[3]
-    else:
-        raise PageShapeUnexpectedError(
-            f'Unexpected row data type {type(row_data)} at index {row_index}',
-            evidence=f'row_data={row_data!r}',
-        )
+    td1_text, td2_raw, td3_raw = _unpack_row_cells(row_data, row_index)
 
     item_id, title = extract_item_id_and_title(td1_text)
     source_images = _extract_images_from_td2(td2_raw)
@@ -473,7 +472,9 @@ def map_row_to_workbench_item(
         anomalies.append(anomaly)
         item_anomalies.append(anomaly.anomaly_type)
 
-    images_3_4, empty_count = _extract_images_and_empty_from_td3(td3_raw)
+    images_3_4, empty_count, slot_occupancy = (
+        _extract_images_and_empty_from_td3(td3_raw)
+    )
     filled_count = len(images_3_4)
     if filled_count >= MAX_MAIN_3_4_SLOTS:
         status = WorkbenchItemStatus.DONE.value
@@ -488,6 +489,7 @@ def map_row_to_workbench_item(
         empty_slot_count=empty_count,
         status=status,
         anomalies=item_anomalies,
+        slot_occupancy=slot_occupancy,
     )
     return item, anomalies
 
@@ -556,31 +558,28 @@ ALL_SUCAI_SCAN_JS = """(() => {
       }
     }
 
-    const td3Images = [];
+    const td3Images = [], td3Slots = [];
     let emptyCount = 0;
     if (tds[3]) {
-      const imgs = tds[3].querySelectorAll('img.image-item, img');
-      for (const img of imgs) {
-        if (img.src) {
-          td3Images.push({
-            src: img.src,
-            naturalWidth: img.naturalWidth || null,
-            naturalHeight: img.naturalHeight || null
-          });
+      const hasClassed = tds[3].querySelector('img.image-item') !== null;
+      const nodes = tds[3].querySelectorAll(hasClassed ? 'img.image-item, .image-empty' : 'img, .image-empty');
+      for (const node of nodes) {
+        if (node.classList && node.classList.contains('image-empty')) {
+          if (node.parentElement && node.parentElement.closest && node.parentElement.closest('.image-empty')) continue;
+          emptyCount += 1;
+          if (td3Slots.length < 5) td3Slots.push({ slot_index: td3Slots.length + 1, occupied: false, src: null, naturalWidth: null, naturalHeight: null });
+          continue;
+        }
+        if (node.closest && node.closest('.image-empty')) continue;
+        if (node.src) {
+          const slotIdx = td3Slots.length + 1;
+          const nw = node.naturalWidth || null, nh = node.naturalHeight || null;
+          td3Images.push({ src: node.src, naturalWidth: nw, naturalHeight: nh, slot_index: slotIdx });
+          if (td3Slots.length < 5) td3Slots.push({ slot_index: slotIdx, occupied: true, src: node.src, naturalWidth: nw, naturalHeight: nh });
         }
       }
-      emptyCount = tds[3].querySelectorAll('.image-empty').length;
     }
-
-    const td4Text = tds[4] ? (tds[4].innerText || '') : '';
-    rows.push({
-      td_count: tdCount,
-      td1_text: td1Text,
-      td2_images: td2Images,
-      td3_images: td3Images,
-      td3_empty_count: emptyCount,
-      td4_text: td4Text
-    });
+    rows.push({ td_count: tdCount, td1_text: td1Text, td2_images: td2Images, td3_images: td3Images, td3_empty_count: emptyCount, td3_slots: td3Slots, td4_text: tds[4] ? (tds[4].innerText || '') : '' });
   }
 
   return {
@@ -589,6 +588,17 @@ ALL_SUCAI_SCAN_JS = """(() => {
     rows: rows
   };
 })()"""
+
+
+def _fail_scan(
+    err: ScanError,
+    *,
+    raise_on_error: bool,
+    pagination: PaginationInfo | None = None,
+) -> ScannedPageResult:
+    if raise_on_error:
+        raise err
+    return ScannedPageResult(pagination=pagination, error=err)
 
 
 def parse_all_sucai_payload(
@@ -606,12 +616,12 @@ def parse_all_sucai_payload(
        reports PAGE_SHAPE_UNEXPECTED.
     """
     if payload is None:
-        err = PageShapeUnexpectedError(
-            'Evaluation returned None', evidence='payload=None'
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                'Evaluation returned None', evidence='payload=None'
+            ),
+            raise_on_error=raise_on_error,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(error=err)
 
     if isinstance(payload, dict):
         raw_error = payload.get('error')
@@ -622,31 +632,31 @@ def parse_all_sucai_payload(
             or payload.get('login_detected')
             or payload.get('is_login')
         ):
-            err = LoginRequiredError(
-                message='Login wall detected on Qianniu workbench',
-                evidence=evidence or 'login wall indicators found',
+            return _fail_scan(
+                LoginRequiredError(
+                    message='Login wall detected on Qianniu workbench',
+                    evidence=evidence or 'login wall indicators found',
+                ),
+                raise_on_error=raise_on_error,
             )
-            if raise_on_error:
-                raise err
-            return ScannedPageResult(error=err)
 
         if raw_error == ScanErrorCode.PAGE_SHAPE_UNEXPECTED:
-            err = PageShapeUnexpectedError(
-                message='Page shape does not match verified all_sucai contract',
-                evidence=evidence or 'container or row shape violation',
+            return _fail_scan(
+                PageShapeUnexpectedError(
+                    message='Page shape does not match verified all_sucai contract',
+                    evidence=evidence or 'container or row shape violation',
+                ),
+                raise_on_error=raise_on_error,
             )
-            if raise_on_error:
-                raise err
-            return ScannedPageResult(error=err)
 
         if 'has_icestark' in payload and not payload['has_icestark']:
-            err = PageShapeUnexpectedError(
-                'Missing #icestarkNode container',
-                evidence=evidence or 'has_icestark=False',
+            return _fail_scan(
+                PageShapeUnexpectedError(
+                    'Missing #icestarkNode container',
+                    evidence=evidence or 'has_icestark=False',
+                ),
+                raise_on_error=raise_on_error,
             )
-            if raise_on_error:
-                raise err
-            return ScannedPageResult(error=err)
 
         raw_rows = payload.get('rows')
         if raw_rows is None:
@@ -666,38 +676,36 @@ def parse_all_sucai_payload(
         pag_text = None
         page_url = current_url_or_query or DEFAULT_ALL_SUCAI_URL
     else:
-        err = PageShapeUnexpectedError(
-            f'Unexpected payload type: {type(payload)}',
-            evidence=f'payload={payload!r}',
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                f'Unexpected payload type: {type(payload)}',
+                evidence=f'payload={payload!r}',
+            ),
+            raise_on_error=raise_on_error,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(error=err)
 
     if raw_rows is None:
-        err = PageShapeUnexpectedError(
-            'Payload missing rows collection', evidence=f'payload={payload!r}'
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                'Payload missing rows collection',
+                evidence=f'payload={payload!r}',
+            ),
+            raise_on_error=raise_on_error,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(error=err)
 
-    # Mandatory pagination evidence
     if not pag_text or not str(pag_text).strip():
-        err = PageShapeUnexpectedError(
-            'Missing pagination evidence: could not find "共N件商品" on page',
-            evidence=f'pagination_text={pag_text!r}, page_url={page_url!r}',
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                'Missing pagination evidence: could not find "共N件商品" on page',
+                evidence=f'pagination_text={pag_text!r}, page_url={page_url!r}',
+            ),
+            raise_on_error=raise_on_error,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(error=err)
 
     try:
         pagination = parse_pagination(pag_text, current_url_or_query=page_url)
     except ScanError as p_err:
-        if raise_on_error:
-            raise p_err
-        return ScannedPageResult(error=p_err)
+        return _fail_scan(p_err, raise_on_error=raise_on_error)
 
     items: list[ScannedWorkbenchItem] = []
     all_anomalies: list[ScanAnomaly] = []
@@ -708,28 +716,27 @@ def parse_all_sucai_payload(
             items.append(item)
             all_anomalies.extend(anomalies)
         except ScanError as r_err:
-            if raise_on_error:
-                raise r_err
-            return ScannedPageResult(error=r_err)
+            return _fail_scan(r_err, raise_on_error=raise_on_error)
 
-    # Validate row count vs pagination total_items consistency
     if pagination.total_items > 0 and len(items) == 0:
-        err = PageShapeUnexpectedError(
-            f'Inconsistent page state: total items is {pagination.total_items} but parsed rows count is 0',
-            evidence=f'total_items={pagination.total_items}, rows_count=0, page_url={page_url!r}',
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                f'Inconsistent page state: total items is {pagination.total_items} but parsed rows count is 0',
+                evidence=f'total_items={pagination.total_items}, rows_count=0, page_url={page_url!r}',
+            ),
+            raise_on_error=raise_on_error,
+            pagination=pagination,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(pagination=pagination, error=err)
 
     if pagination.total_items == 0 and len(items) > 0:
-        err = PageShapeUnexpectedError(
-            f'Inconsistent page state: total items is 0 but parsed rows count is {len(items)}',
-            evidence=f'total_items=0, rows_count={len(items)}, page_url={page_url!r}',
+        return _fail_scan(
+            PageShapeUnexpectedError(
+                f'Inconsistent page state: total items is 0 but parsed rows count is {len(items)}',
+                evidence=f'total_items=0, rows_count={len(items)}, page_url={page_url!r}',
+            ),
+            raise_on_error=raise_on_error,
+            pagination=pagination,
         )
-        if raise_on_error:
-            raise err
-        return ScannedPageResult(pagination=pagination, error=err)
 
     return ScannedPageResult(
         items=items,

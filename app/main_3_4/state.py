@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -300,6 +301,30 @@ def submit_for_ai_review(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:
         human_decision=None,
         readback_outcome=None,
     )
+
+
+def aggregate_item_ai_status(
+    slot_verdicts: Sequence[AIOutcome],
+    *,
+    has_unreviewed_slots: bool = False,
+) -> WorkbenchItemStatus:
+    """Aggregate per-slot AI verdicts into one honest item-level status.
+
+    Rules:
+    - Any ``REJECT`` slot -> ``AI_REJECTED`` (never ``DONE`` or
+      ``PENDING_HUMAN_REVIEW``, even when other slots passed).
+    - No ``REJECT`` and unreviewed slots remain -> ``AI_REVIEWING``.
+    - Empty verdicts with no unreviewed slots -> ``MISSING_3_4``.
+    - All slots ``PASS`` or ``NEEDS_HUMAN`` -> ``PENDING_HUMAN_REVIEW``
+      (never auto-advances to ``PENDING_WRITEBACK`` or ``DONE``).
+    """
+    if any(v is AIOutcome.REJECT for v in slot_verdicts):
+        return WorkbenchItemStatus.AI_REJECTED
+    if has_unreviewed_slots:
+        return WorkbenchItemStatus.AI_REVIEWING
+    if not slot_verdicts:
+        return WorkbenchItemStatus.MISSING_3_4
+    return WorkbenchItemStatus.PENDING_HUMAN_REVIEW
 
 
 def apply_ai_review(

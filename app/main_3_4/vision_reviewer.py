@@ -57,16 +57,66 @@ _MIME = {
 }
 _REQUEST_TIMEOUT_S = 120.0
 
-_REVIEW_PROMPT = (
-    'Inspect this generated 3:4 product main image. Reply with one JSON '
-    'object only — no markdown, no code fences, no prose. Keys: '
-    'verdict (pass|reject|needs_human), text_seen (every readable text '
-    'string in the image; [] only if there is truly none), product '
+_JSON_SCHEMA_PROMPT = (
+    'Reply with one JSON object only — no markdown, no code fences, no prose. '
+    'Keys: verdict (pass|reject|needs_human), text_seen (every readable text '
+    'string in the candidate image; [] only if there is truly none), product '
     '(short description of the product you see; empty only if blank), '
-    'reasons (string array), checks (booleans for '
+    'added_elements (string array of text, badges, stickers, or items ADDED '
+    'in the candidate that did not exist in the original; [] if none), '
+    'corrupted_original_text (string array of original text distorted, '
+    'garbled, or damaged in the candidate; [] if none), reasons (string '
+    'array), checks (booleans for '
     + ', '.join(VISION_CHECK_KEYS)
-    + '). If you cannot see the image, do not invent contents. Title: '
+    + '). If you cannot see the image(s), do not invent contents.'
 )
+
+_PAIR_COMPARE_PROMPT = (
+    '图 1 是原图（1:1 原主图），图 2 是 3:4 候选图。请对照图 1 审核图 2：'
+    '原图上本来就有的文字、卖点、水印、角标和元素不算违规，不得因此判 reject；'
+    '只有候选图相对原图新增或改动的才算违规。'
+    '输出中必须把「新增文字/元素」（added_elements，对应 checks.no_extra_items '
+    '与 checks.no_prohibited_overlay）和「原有文字被改坏」'
+    '（corrupted_original_text，对应 checks.text_matches_original）分开记录。'
+)
+
+_SINGLE_IMAGE_PROMPT = (
+    'Inspect this generated 3:4 product main image. Separate any added '
+    'text/elements (added_elements -> no_extra_items / no_prohibited_overlay) '
+    'from damaged/garbled original text (corrupted_original_text -> '
+    'text_matches_original).'
+)
+
+_AI_STRICT_QC_ADDENDUM = (
+    ' 额外严格核对（AI 生成候选）：'
+    '1）无乱码（对应 text_matches_original）：逐字核对图 1 原有中文/数字/英文是否被改坏、'
+    '缺笔、扭曲或变成乱码，以及是否出现原图没有的文字；'
+    '2）货对版与无变形（对应 same_product、appearance_consistent、subject_intact、'
+    'no_artifacts）：商品本体是否被改形、变色、换款、拉伸或明显缩小；'
+    '3）无新增元素（对应 no_extra_items、no_prohibited_overlay）：是否新增了原图不存在的'
+    '卖点文案、角标、价格、促销语、品牌或物体；'
+    '4）接缝与色差检查：若采用原图上下文字带贴回，中间 AI 区域与上下边带衔接处是否存在'
+    '明显接缝、断层、色差或重影（如有问题请写入 reasons 文本，不要新增 check key）。'
+)
+
+
+def build_review_prompt(
+    review_input: VisionReviewInput,
+    *,
+    has_reference_image: bool,
+) -> str:
+    """Assemble the single authoritative review prompt for extend & AI slots."""
+    lead = _PAIR_COMPARE_PROMPT if has_reference_image else _SINGLE_IMAGE_PROMPT
+    is_strict = bool(review_input.strict_text_check) or (
+        (review_input.generation_method or '').strip().lower() == 'ai'
+    )
+    parts = [lead, _JSON_SCHEMA_PROMPT]
+    if is_strict:
+        parts.append(_AI_STRICT_QC_ADDENDUM)
+    if review_input.slot_index is not None:
+        parts.append(f'Slot: #{review_input.slot_index}.')
+    parts.append(f'Title: {review_input.title}')
+    return ' '.join(parts)
 
 
 require_https_base_url = vision.validate_magpie_base_url
@@ -283,6 +333,10 @@ def _read_local_image(path: Path) -> bytes | None:
 
 async def _as_image_url(candidate: str) -> str | None:
     raw = (candidate or '').strip()
+    if not raw:
+        return None
+    if raw.startswith('//'):
+        return f'https:{raw}'
     if raw.startswith(('https://', 'data:')):
         return raw
     if raw.startswith('http://'):
@@ -295,6 +349,18 @@ async def _as_image_url(candidate: str) -> str | None:
     mime = _MIME.get(suffix, 'image/png')
     b64 = base64.b64encode(data).decode('ascii')
     return f'data:{mime};base64,{b64}'
+
+
+async def _resolve_reference_image_url(
+    reference_images: Sequence[str],
+) -> str | None:
+    for ref in reference_images:
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        url = await _as_image_url(ref)
+        if url:
+            return url
+    return None
 
 
 class MagpieVisionReviewer:
@@ -344,7 +410,7 @@ class MagpieVisionReviewer:
             return await client.post(url, headers=headers, json=body)
 
     async def inspect(self, review_input: VisionReviewInput) -> Any:
-        """POST the candidate image; never map a blind reply to PASS."""
+        """POST original + candidate image; never map a blind reply to PASS."""
         model = _resolve_review_model(self._model)
         _reject_non_vision(model)
         self.model = model
@@ -359,21 +425,31 @@ class MagpieVisionReviewer:
         image_url = await _as_image_url(review_input.candidate_image_path)
         if not image_url:
             return _needs_human('image_not_found', model=model)
+        ref_url = await _resolve_reference_image_url(
+            review_input.reference_images
+        )
+        prompt_text = build_review_prompt(
+            review_input, has_reference_image=bool(ref_url)
+        )
+        # Fixed image order: Image 1 = original 1:1 reference, Image 2 = 3:4 candidate.
+        content_parts: list[dict[str, Any]] = [
+            {'type': 'text', 'text': prompt_text}
+        ]
+        if ref_url:
+            content_parts.append({
+                'type': 'image_url',
+                'image_url': {'url': ref_url},
+            })
+        content_parts.append({
+            'type': 'image_url',
+            'image_url': {'url': image_url},
+        })
         body = {
             'model': model,
             'messages': [
                 {
                     'role': 'user',
-                    'content': [
-                        {
-                            'type': 'text',
-                            'text': _REVIEW_PROMPT + review_input.title,
-                        },
-                        {
-                            'type': 'image_url',
-                            'image_url': {'url': image_url},
-                        },
-                    ],
+                    'content': content_parts,
                 }
             ],
         }
@@ -446,6 +522,8 @@ class MagpieVisionReviewer:
                 verdict=AIReviewVerdict.NEEDS_HUMAN,
                 reasons=parsed_out.reasons or ('needs_human',),
                 checks=parsed_out.checks,
+                added_elements=parsed_out.added_elements,
+                corrupted_original_text=parsed_out.corrupted_original_text,
                 model=parsed_out.model or model,
                 raw_output=content,
             )
@@ -453,6 +531,8 @@ class MagpieVisionReviewer:
             verdict=parsed_out.verdict,
             reasons=parsed_out.reasons,
             checks=parsed_out.checks,
+            added_elements=parsed_out.added_elements,
+            corrupted_original_text=parsed_out.corrupted_original_text,
             model=parsed_out.model or model,
             raw_output=content,
         )

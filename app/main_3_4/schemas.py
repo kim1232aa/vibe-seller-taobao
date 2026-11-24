@@ -6,7 +6,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.main_3_4.review import AIReviewResult
+from app.main_3_4.review import (
+    AIReviewResult,
+    DeterministicCheckResult,
+    VisionCheckItem,
+    VisionReviewOutcome,
+)
 from app.main_3_4.writeback import DEFAULT_MANUAL_UPLOAD_URL
 from app.text_utils import SafeStr
 
@@ -16,6 +21,7 @@ class ScanItemInput(BaseModel):
     title: SafeStr = ''
     source_images: list[Any] = Field(default_factory=list)
     current_3_4_images: list[Any] = Field(default_factory=list)
+    slot_occupancy: list[dict[str, Any]] | None = None
 
 
 class ScanRequest(BaseModel):
@@ -24,6 +30,7 @@ class ScanRequest(BaseModel):
 
 class AttachCandidateRequest(BaseModel):
     image_path: SafeStr = Field(min_length=1)
+    slot_index: int | None = Field(default=None, ge=1, le=5)
     task_id: SafeStr | None = None
     prompt_version: SafeStr = 'v1'
     model: SafeStr = ''
@@ -38,12 +45,15 @@ class AIReviewRequest(BaseModel):
 
 class RetryRequest(BaseModel):
     automatic: bool = False
+    candidate_ids: list[SafeStr] | None = None
+    slot_indices: list[int] | None = None
 
 
 class HumanReviewRequest(BaseModel):
     decision: Literal['approve', 'reject']
     note: SafeStr = ''
     candidate_id: SafeStr | None = None
+    candidate_ids: list[SafeStr] | None = None
     checklist: dict[str, bool] | None = None
 
 
@@ -59,15 +69,29 @@ class ReadbackRequestBody(BaseModel):
 class CandidateOut(BaseModel):
     candidate_id: str
     item_id: str
+    slot_index: int | None = None
     task_id: str | None
     image_path: str
     prompt_version: str
     model: str
+    generation_method: str | None = None
+    generation_note: str | None = None
+    risk: str | None = None
+    retry_count: int = 0
     reference_images: list[Any]
     ai_review: dict[str, Any] | None
     human_review: dict[str, Any] | None
     download_url: str
     created_at: str
+
+
+class SlotStateOut(BaseModel):
+    slot_index: int
+    qianniu_image_url: str | None = None
+    candidate: CandidateOut | None = None
+    state: Literal['filled_on_qianniu', 'candidate', 'empty', 'no_source']
+    source_image_url: str | None = None
+    retry_count: int = 0
 
 
 class WritebackOut(BaseModel):
@@ -104,6 +128,7 @@ class WorkbenchItemOut(BaseModel):
     title: str
     source_images: list[Any]
     current_3_4_images: list[Any]
+    slot_occupancy_known: bool = False
     status: str
     auto_retry_count: int
     max_auto_retries: int
@@ -112,6 +137,8 @@ class WorkbenchItemOut(BaseModel):
     created_at: str
     updated_at: str
     latest_candidate: CandidateOut | None = None
+    candidates: list[CandidateOut] = Field(default_factory=list)
+    slot_states: list[SlotStateOut] = Field(default_factory=list)
     latest_writeback: WritebackOut | None = None
 
 
@@ -135,13 +162,43 @@ class ScanResponse(BaseModel):
     items: list[WorkbenchItemOut]
 
 
+class SlotAIReviewOut(BaseModel):
+    slot_index: int | None = None
+    candidate_id: str
+    verdict: str
+    reasons: list[str] = Field(default_factory=list)
+    checks: list[VisionCheckItem] = Field(default_factory=list)
+    deterministic: DeterministicCheckResult | None = None
+    vision: VisionReviewOutcome | None = None
+
+
 class AIReviewResponse(BaseModel):
     item: WorkbenchItemOut
     candidate: CandidateOut
     review: AIReviewResult
+    reviews: list[SlotAIReviewOut] = Field(default_factory=list)
     auto_retry_eligible: bool
     auto_retried: bool
     parked: bool
+
+
+class WritebackPlanSlotOut(BaseModel):
+    slot_index: int | None = None
+    candidate_id: str
+    image_path: str
+    filename: str
+    download_url: str
+    source_index: int | None = None
+    source_image_url: str | None = None
+
+
+class WritebackPlanResponse(BaseModel):
+    store_id: str
+    item_id: str
+    status: str
+    ready: bool
+    missing_slots: list[int] = Field(default_factory=list)
+    slots: list[WritebackPlanSlotOut] = Field(default_factory=list)
 
 
 class WritebackActionResponse(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 import json
 from pathlib import Path
@@ -15,16 +16,28 @@ from app.config import VIBE_SELLER_DIR
 from app.main_3_4.schemas import (
     CandidateOut,
     GateOut,
+    SlotStateOut,
     WorkbenchItemOut,
     WritebackActionResponse,
     WritebackOut,
+    WritebackPlanResponse,
+    WritebackPlanSlotOut,
 )
+from app.main_3_4.slot_state import (
+    build_raw_slot_states,
+    evaluate_human_confirm_completeness,
+    parse_slot_occupancy,
+    select_active_candidates_by_slot,
+    select_primary_candidate,
+)
+from app.main_3_4.slot_utils import effective_slot_index, extract_source_url
 from app.main_3_4.state import (
     DEFAULT_MAX_AUTO_RETRIES,
     AIOutcome,
     HumanDecision,
     ItemStateSnapshot,
     WorkbenchItemStatus,
+    aggregate_item_ai_status as aggregate_item_ai_status,
 )
 from app.main_3_4.writeback import (
     DEFAULT_MANUAL_UPLOAD_URL,
@@ -121,10 +134,15 @@ def candidate_to_out(store_id: str, candidate: Main34Candidate) -> CandidateOut:
     return CandidateOut(
         candidate_id=candidate.candidate_id,
         item_id=candidate.item_id,
+        slot_index=effective_slot_index(candidate),
         task_id=candidate.task_id,
         image_path=candidate.image_path,
         prompt_version=candidate.prompt_version,
         model=candidate.model,
+        generation_method=candidate.generation_method,
+        generation_note=candidate.generation_note,
+        risk=candidate.risk,
+        retry_count=int(candidate.retry_count or 0),
         reference_images=parse_json_list(candidate.reference_images),
         ai_review=parse_json_dict(candidate.ai_review),
         human_review=parse_json_dict(candidate.human_review),
@@ -166,15 +184,48 @@ def item_to_out(
     item: Main34Item,
     *,
     latest_candidate: Main34Candidate | None = None,
+    candidates: Sequence[Main34Candidate] | None = None,
     latest_writeback: Main34Writeback | None = None,
 ) -> WorkbenchItemOut:
+    sources = parse_json_list(item.source_images)
+    cur_3_4 = parse_json_list(item.current_3_4_images)
+    occupancy = parse_slot_occupancy(item.slot_occupancy)
+
+    if candidates is not None:
+        active = select_active_candidates_by_slot(candidates)
+        primary = select_primary_candidate(active)
+    elif latest_candidate is not None:
+        active = [latest_candidate]
+        primary = latest_candidate
+    else:
+        active = []
+        primary = None
+
+    raw_slots = build_raw_slot_states(sources, occupancy, cur_3_4, active)
+    slot_states = [
+        SlotStateOut(
+            slot_index=entry['slot_index'],
+            qianniu_image_url=entry['qianniu_image_url'],
+            candidate=(
+                candidate_to_out(item.store_id, entry['candidate'])
+                if entry['candidate'] is not None
+                else None
+            ),
+            state=entry['state'],
+            source_image_url=entry['source_image_url'],
+            retry_count=entry['retry_count'],
+        )
+        for entry in raw_slots
+    ]
+
     return WorkbenchItemOut(
         id=item.id,
         store_id=item.store_id,
         item_id=item.item_id,
         title=item.title,
-        source_images=parse_json_list(item.source_images),
-        current_3_4_images=parse_json_list(item.current_3_4_images),
+        source_images=sources,
+        current_3_4_images=cur_3_4,
+        slot_occupancy_known=occupancy is not None,
         status=item.status,
         auto_retry_count=item.auto_retry_count,
         max_auto_retries=DEFAULT_MAX_AUTO_RETRIES,
@@ -183,10 +234,12 @@ def item_to_out(
         created_at=item.created_at,
         updated_at=item.updated_at,
         latest_candidate=(
-            candidate_to_out(item.store_id, latest_candidate)
-            if latest_candidate is not None
+            candidate_to_out(item.store_id, primary)
+            if primary is not None
             else None
         ),
+        candidates=[candidate_to_out(item.store_id, c) for c in active],
+        slot_states=slot_states,
         latest_writeback=(
             writeback_to_out(latest_writeback)
             if latest_writeback is not None
@@ -211,17 +264,89 @@ async def find_item(
     return row
 
 
+async def list_candidates(
+    db: AsyncSession, workbench_item_id: str
+) -> list[Main34Candidate]:
+    return list(
+        (
+            await db.execute(
+                select(Main34Candidate)
+                .where(Main34Candidate.workbench_item_id == workbench_item_id)
+                .order_by(Main34Candidate.created_at.asc())
+            )
+        ).scalars()
+    )
+
+
+async def active_candidates_for_item(
+    db: AsyncSession, workbench_item_id: str
+) -> list[Main34Candidate]:
+    return select_active_candidates_by_slot(
+        await list_candidates(db, workbench_item_id)
+    )
+
+
 async def latest_candidate(
     db: AsyncSession, workbench_item_id: str
 ) -> Main34Candidate | None:
-    return (
-        await db.execute(
-            select(Main34Candidate)
-            .where(Main34Candidate.workbench_item_id == workbench_item_id)
-            .order_by(Main34Candidate.created_at.desc())
-            .limit(1)
+    return select_primary_candidate(
+        await active_candidates_for_item(db, workbench_item_id)
+    )
+
+
+async def approved_candidates_for_item(
+    db: AsyncSession, item: Main34Item
+) -> list[Main34Candidate]:
+    """Return all active human-approved candidates sorted by ``slot_index``."""
+    active = await active_candidates_for_item(db, item.id)
+    sources = parse_json_list(item.source_images)
+    occupancy = parse_slot_occupancy(item.slot_occupancy)
+    _, _, approved = evaluate_human_confirm_completeness(
+        sources, occupancy, active
+    )
+    return approved
+
+
+def build_writeback_plan(
+    item: Main34Item,
+    all_candidates: Sequence[Main34Candidate],
+) -> WritebackPlanResponse:
+    """Build the ordered per-slot writeback plan from confirmed candidates."""
+    sources = parse_json_list(item.source_images)
+    occupancy = parse_slot_occupancy(item.slot_occupancy)
+    active = select_active_candidates_by_slot(all_candidates)
+    all_confirmed, missing_slots, approved = (
+        evaluate_human_confirm_completeness(sources, occupancy, active)
+    )
+    plan_slots: list[WritebackPlanSlotOut] = []
+    for cand in approved:
+        slot = effective_slot_index(cand)
+        refs = parse_json_list(cand.reference_images)
+        src_url = extract_source_url(refs[0]) if refs else None
+        if src_url is None and slot is not None and slot <= len(sources):
+            src_url = extract_source_url(sources[slot - 1])
+        plan_slots.append(
+            WritebackPlanSlotOut(
+                slot_index=slot,
+                candidate_id=cand.candidate_id,
+                image_path=cand.image_path,
+                filename=Path(cand.image_path.replace('\\', '/')).name,
+                download_url=(
+                    f'/api/stores/{item.store_id}/main-3-4/candidates/'
+                    f'{cand.candidate_id}/download'
+                ),
+                source_index=(slot - 1) if slot is not None else None,
+                source_image_url=src_url,
+            )
         )
-    ).scalar_one_or_none()
+    return WritebackPlanResponse(
+        store_id=item.store_id,
+        item_id=item.item_id,
+        status=item.status,
+        ready=all_confirmed and bool(plan_slots),
+        missing_slots=missing_slots,
+        slots=plan_slots,
+    )
 
 
 async def target_candidate(
@@ -280,6 +405,10 @@ async def build_counts(db: AsyncSession, store_id: str) -> dict[str, int]:
     return counts
 
 
+async def hydrate_item(db: AsyncSession, item: Main34Item) -> WorkbenchItemOut:
+    return (await hydrate_items(db, [item]))[0]
+
+
 async def hydrate_items(
     db: AsyncSession, items: list[Main34Item]
 ) -> list[WorkbenchItemOut]:
@@ -290,12 +419,12 @@ async def hydrate_items(
         await db.execute(
             select(Main34Candidate)
             .where(Main34Candidate.workbench_item_id.in_(item_ids))
-            .order_by(Main34Candidate.created_at.desc())
+            .order_by(Main34Candidate.created_at.asc())
         )
     ).scalars()
-    latest_cands: dict[str, Main34Candidate] = {}
+    cands_by_item: dict[str, list[Main34Candidate]] = {}
     for cand in cand_rows:
-        latest_cands.setdefault(cand.workbench_item_id, cand)
+        cands_by_item.setdefault(cand.workbench_item_id, []).append(cand)
 
     wb_rows = (
         await db.execute(
@@ -311,7 +440,7 @@ async def hydrate_items(
     return [
         item_to_out(
             item,
-            latest_candidate=latest_cands.get(item.id),
+            candidates=cands_by_item.get(item.id, []),
             latest_writeback=latest_wbs.get(item.id),
         )
         for item in items

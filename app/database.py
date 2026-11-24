@@ -118,6 +118,13 @@ def _ensure_added_columns(conn) -> None:
         # per mailbox under Settings → Email. Enforced in
         # app/email/sender.py.
         ('email_accounts', 'allow_send', 'BOOLEAN NOT NULL DEFAULT 1'),
+        # Per-slot 3:4 main-image workbench metadata (M34 + M37 reserved).
+        ('main_3_4_items', 'slot_occupancy', 'TEXT'),
+        ('main_3_4_candidates', 'slot_index', 'INTEGER'),
+        ('main_3_4_candidates', 'generation_method', 'TEXT'),
+        ('main_3_4_candidates', 'generation_note', 'TEXT'),
+        ('main_3_4_candidates', 'risk', 'TEXT'),
+        ('main_3_4_candidates', 'retry_count', 'INTEGER NOT NULL DEFAULT 0'),
     ]
     for table, column, sqltype in added:
         cols = {
@@ -131,6 +138,42 @@ def _ensure_added_columns(conn) -> None:
                 f'ALTER TABLE {table} ADD COLUMN {column} {sqltype}'
             )
     _backfill_finalize_enabled_at(conn)
+    _backfill_main_3_4_candidate_slots(conn)
+
+
+def _backfill_main_3_4_candidate_slots(conn) -> None:
+    """Backfill legacy Main34Candidate.slot_index from 1_<itemId>_<n>.jpg."""
+    from app.main_3_4.slot_utils import (  # noqa: PLC0415
+        UNPARSED_SLOT_NOTE,
+        parse_slot_index_from_path,
+    )
+
+    cols = {
+        row[1]
+        for row in conn.exec_driver_sql(
+            'PRAGMA table_info(main_3_4_candidates)'
+        ).fetchall()
+    }
+    if 'slot_index' not in cols:
+        return
+    rows = conn.exec_driver_sql(
+        'SELECT candidate_id, item_id, image_path, generation_note '
+        'FROM main_3_4_candidates WHERE slot_index IS NULL'
+    ).fetchall()
+    for candidate_id, item_id, image_path, generation_note in rows:
+        inferred = parse_slot_index_from_path(image_path, item_id)
+        if inferred is not None:
+            conn.exec_driver_sql(
+                'UPDATE main_3_4_candidates SET slot_index = ? '
+                'WHERE candidate_id = ?',
+                (inferred, candidate_id),
+            )
+        elif not (generation_note and str(generation_note).strip()):
+            conn.exec_driver_sql(
+                'UPDATE main_3_4_candidates SET generation_note = ? '
+                'WHERE candidate_id = ?',
+                (UNPARSED_SLOT_NOTE, candidate_id),
+            )
 
 
 def _backfill_finalize_enabled_at(conn) -> None:
