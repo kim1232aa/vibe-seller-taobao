@@ -66,6 +66,18 @@ requires: [qianniu-shared]
 
 批量推进：每批 5~10 件，完成一件（回读通过）写回台账一件，中断后从台账续跑（跳过 `td[3]` 已满的行）。
 
+## HTTP 直连通道（实测协议）
+
+工作台的「补到千牛」默认仍走 CDP。部署时显式设置 `VIBE_MAIN_3_4_WRITEBACK_CHANNEL=http` 才会改走 HTTP 上传、发布与发布后只读校验；仍须先人工审核，再点「补到千牛」。该通道复用系统管理的店铺会话备份，不读取 M38 外部浏览器的 Cookie，也不会自动回退到 CDP 写入。没有有效会话时，登录绑定的受管浏览器并打开素材中心，待系统保存会话后再重试。验证码或风控必须人工处理，系统不会自动重试请求。
+
+- **上传**：向 `https://stream-upload.taobao.com/api/upload.api` 发 `POST`，查询参数为 `_input_charset=utf-8`、`appkey=tu`、`folderId=0`、`picCompress=false`、`watermark=false`。multipart 的 `file` 携带候选图；JSON/JSONP 中的 `object.url`、`object.pix`、`object.fileName` 分别成为该格的 `url`、`pix`、`name`。
+- **发布**：向 `https://h5api.m.taobao.com/h5/mtop.taobao.sell.pc.manage.async/1.0/` 发 `POST`。唯一表单字段 `data` 是一个 JSON 字符串，包含 `url: '/taobao/manager/fastEdit.htm?optType=sucaiEditItem&action=submit'` 和字符串 `jsonBody`。后者解码为 `{itemId, columnsData: [{itemId, images: {value: 原有1:1数组}, threeToFourImages: {value: 5格数组, isAsyncCrop: false}}]}`，空格用 `{"url":""}` 占位。
+- **1:1 保护**：发布前用只读 `table.htm` 按商品 ID 读取当前 `images.value`，按原顺序保留全部记录，不补造缺图；读取失败、数据不完整或上传期间发生变化都不发布。收到业务成功响应后再用同一接口核对原有 1:1 与全部 3:4 格的 URL、`pix`，不一致就锁定并停止，绝不自动重传。
+
+**已验证**：页面上传、发布报文结构；HTTP 只读 `queryTabNum`、`table.htm` 可返回 `SUCCESS::调用成功`。实测签名与 `lib-mtop` 2.6.1 的 H5 源码一致，签名凭据有效期和风控触发条件仍未知。
+
+**未验证**：没有授权的测试商品，未对真实商品执行工作台 HTTP 上传和发布；前台实际同步情况、不同登录态的协议兼容性亦未验证。人工验收时，用隔离服务绑定用户指定的测试商品：记下 1:1 顺序和现有 3:4 URL；上传合规候选并人工审批，点一次「补到千牛」；检查结果为 `done` 且回读匹配，再到千牛素材中心查看目标格的新图和未变的 1:1 列表。若显示 `human_required` 或 `readback_failed`，停止写入，按提示查看千牛，不要重新上传。
+
 ## 生成 3:4 图：两种已验证的零改动扩边法（原图像素一个不改）
 
 两种方法都不改商品本体像素，只做背景延展，规避 AI 重绘的乱码与变形风险（也规避货不对版）。原图不足 200px 时按官方 `尺寸不小于200px` 拒绝并回退人工。

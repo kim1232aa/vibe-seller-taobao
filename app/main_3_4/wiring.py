@@ -7,11 +7,12 @@ from datetime import UTC, datetime, timedelta
 import io
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 import zipfile
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -148,6 +149,7 @@ def get_vision_reviewer() -> VisionReviewer | None:
 
 async def get_writeback_contract(
     store_id: str | None = None,
+    request: Request = None,
     db: AsyncSession | None = Depends(get_db),
     manager: Any = Depends(get_browser_manager),
     connector: CdpConnector | None = Depends(get_session_connector),
@@ -162,6 +164,15 @@ async def get_writeback_contract(
     store, platform_id = resolved
     resolved_manager = _unwrap_dep(manager, get_browser_manager)
     resolved_connector = _unwrap_dep(connector, get_session_connector)
+
+    if (
+        request is not None
+        and request.url.path.endswith('/writeback')
+        and os.environ.get('VIBE_MAIN_3_4_WRITEBACK_CHANNEL') == 'http'
+    ):
+        from app.main_3_4.http_qianniu import http_contract  # noqa: PLC0415
+
+        return http_contract(store, platform_id, resolved_manager)
 
     opened, cleanup = await resolve_session_for_store(
         store,
