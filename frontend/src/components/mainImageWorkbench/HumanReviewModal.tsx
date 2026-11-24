@@ -1,11 +1,23 @@
 import type React from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Main34Item, AIReviewResult } from '../../types'
+import type { Main34Item } from '../../types'
+import {
+  formatBytes,
+  formatCandidateFilename,
+  getCheckCategoryMeta,
+  hasCandidateRisk,
+  resolveItemSlots,
+} from './statusConfig'
 
 export interface HumanReviewModalProps {
   reviewItem: Main34Item
+  initialSlotIndex?: number
   onClose: () => void
-  onSubmit: (decision: 'approve' | 'reject') => void
+  onSubmit: (decision: 'approve' | 'reject', candidateIds: string[]) => Promise<void> | void
+  onWriteback?: (item: Main34Item) => void
+  onRetrySlot?: (item: Main34Item, slotIndex: number) => void
+  onOpenLightbox?: (item: Main34Item, slotIndex: number) => void
   humanChecks: { check1: boolean; check2: boolean; check3: boolean }
   setHumanChecks: React.Dispatch<React.SetStateAction<{ check1: boolean; check2: boolean; check3: boolean }>>
   rejectNote: string
@@ -15,8 +27,12 @@ export interface HumanReviewModalProps {
 
 export function HumanReviewModal({
   reviewItem,
+  initialSlotIndex,
   onClose,
   onSubmit,
+  onWriteback,
+  onRetrySlot,
+  onOpenLightbox,
   humanChecks,
   setHumanChecks,
   rejectNote,
@@ -24,14 +40,141 @@ export function HumanReviewModal({
   submittingReview,
 }: HumanReviewModalProps) {
   const { t } = useTranslation()
-  const candidate = reviewItem.latest_candidate || reviewItem.current_candidate || reviewItem.candidates?.[0]
-  const aiReview = (candidate?.ai_review as AIReviewResult | null) || null
-  const verdict = aiReview?.verdict || (reviewItem.status === 'pending_human_review' ? 'needs_human' : undefined)
+  const slots = useMemo(() => resolveItemSlots(reviewItem), [reviewItem])
+
+  const defaultSlotIndex = useMemo(() => {
+    if (initialSlotIndex && initialSlotIndex >= 1 && initialSlotIndex <= 5) {
+      return initialSlotIndex
+    }
+    const pending = slots.find(
+      s => s.state === 'candidate' && s.humanDecision === null,
+    )
+    if (pending) return pending.slotIndex
+    const firstCand = slots.find(s => s.state === 'candidate')
+    return firstCand?.slotIndex ?? 1
+  }, [initialSlotIndex, slots])
+
+  const [activeSlotIndex, setActiveSlotIndex] = useState(defaultSlotIndex)
+  const [selectedCandIds, setSelectedCandIds] = useState<Set<string>>(new Set())
+
+  const activeSlot = slots[activeSlotIndex - 1] ?? slots[0]
+  const activeCandidate = activeSlot.candidate
+  const aiReview = activeSlot.aiReview
+  const verdict = activeSlot.aiVerdict ?? (
+    activeSlot.state === 'candidate' && reviewItem.status === 'pending_human_review' && aiReview
+      ? 'needs_human'
+      : undefined
+  )
   const isReadOnly = reviewItem.status === 'done'
+  const isReadyToWriteback = reviewItem.status === 'pending_writeback'
+
+  const candidateSlots = slots.filter(s => s.state === 'candidate' && s.candidate)
+  const remainingUnapprovedIds = candidateSlots
+    .filter(s => !s.isApproved)
+    .map(s => s.candidate!.candidate_id)
+
+  const toggleCandidateSelect = (candidateId: string) => {
+    setSelectedCandIds(prev => {
+      const next = new Set(prev)
+      if (next.has(candidateId)) next.delete(candidateId)
+      else next.add(candidateId)
+      return next
+    })
+  }
+
+  const submitAndAdvance = async (decision: 'approve' | 'reject', candidateIds: string[]) => {
+    if (candidateIds.length === 0) return
+    await onSubmit(decision, candidateIds)
+    setSelectedCandIds(prev => {
+      const next = new Set(prev)
+      candidateIds.forEach(id => next.delete(id))
+      return next
+    })
+    const handledSet = new Set(candidateIds)
+    const nextUnprocessed = slots.find(
+      s =>
+        s.slotIndex !== activeSlotIndex &&
+        s.state === 'candidate' &&
+        s.candidate &&
+        !s.isApproved &&
+        !s.isRejected &&
+        !handledSet.has(s.candidate.candidate_id),
+    )
+    if (nextUnprocessed) {
+      setActiveSlotIndex(nextUnprocessed.slotIndex)
+    }
+  }
+
+  const slotTabBadge = (slot: typeof activeSlot) => {
+    if (slot.state === 'filled_on_qianniu') {
+      return {
+        label: t('mainImageWorkbench.table.slotQianniuFilled', '千牛已有'),
+        cls: 'bg-green-100 text-green-800',
+      }
+    }
+    if (slot.state === 'unverified') {
+      return {
+        label: t('mainImageWorkbench.table.slotUnverified', '已填 · 规格待确认'),
+        cls: 'bg-amber-100 text-amber-800',
+      }
+    }
+    if (slot.state === 'no_source') {
+      return {
+        label: t('mainImageWorkbench.table.slotNoSource', '无原图'),
+        cls: 'bg-slate-100 text-slate-500',
+      }
+    }
+    if (slot.state === 'empty') {
+      return {
+        label: t('mainImageWorkbench.table.slotEmptyShort', '空位'),
+        cls: 'bg-gray-100 text-gray-500',
+      }
+    }
+    if (slot.humanDecision === 'approve') {
+      return {
+        label: t('mainImageWorkbench.table.slotApproved', '已确认'),
+        cls: 'bg-emerald-100 text-emerald-800',
+      }
+    }
+    if (slot.humanDecision === 'reject') {
+      return {
+        label: t('mainImageWorkbench.table.slotRejected', '已退回'),
+        cls: 'bg-rose-100 text-rose-800',
+      }
+    }
+    if (slot.aiVerdict === 'reject') {
+      return {
+        label: t('mainImageWorkbench.table.slotAiReject', 'AI驳回'),
+        cls: 'bg-rose-100 text-rose-800',
+      }
+    }
+    if (slot.aiVerdict === 'pass') {
+      return {
+        label: t('mainImageWorkbench.table.slotAiPass', 'AI通过'),
+        cls: 'bg-emerald-100 text-emerald-700',
+      }
+    }
+    if (slot.aiVerdict === 'needs_human') {
+      return {
+        label: t('mainImageWorkbench.table.slotAiNeedsHuman', '需人工'),
+        cls: 'bg-purple-100 text-purple-800',
+      }
+    }
+    return {
+      label: t('mainImageWorkbench.table.slotPendingReview', '待审核'),
+      cls: 'bg-gray-100 text-gray-700',
+    }
+  }
+
+  const candSizeText = formatBytes(activeSlot.sizeBytes)
+  const candResolution =
+    activeSlot.width && activeSlot.height ? `${activeSlot.width}×${activeSlot.height}` : null
+  const checks = aiReview?.vision?.checks ?? []
+  const reasons = aiReview?.reasons?.length ? aiReview.reasons : aiReview?.vision?.reasons ?? []
 
   return (
     <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in duration-150">
+      <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="p-4 border-b border-gray-200 flex items-center justify-between bg-gray-50">
           <div className="min-w-0 pr-4">
@@ -49,7 +192,9 @@ export function HumanReviewModal({
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label={t('mainImageWorkbench.humanReview.closeDialog', '关闭弹窗')}
             className="text-gray-400 hover:text-gray-600 text-lg leading-none p-1"
           >
             ✕
@@ -58,71 +203,264 @@ export function HumanReviewModal({
 
         {/* Body */}
         <div className="p-4 overflow-y-auto space-y-4 flex-1 text-xs">
-          {/* Official specs notice */}
-          <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-col gap-1">
+          {/* Official specs + remaining status bar */}
+          <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium">
               <span>ℹ</span>
               <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，尺寸 ≥ 200px')}</span>
             </div>
+            {!isReadOnly && candidateSlots.length > 0 && (
+              <span
+                className={`px-2 py-0.5 rounded font-medium ${
+                  isReadyToWriteback
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-white/80 text-amber-900 border border-amber-300'
+                }`}
+              >
+                {isReadyToWriteback
+                  ? t('mainImageWorkbench.humanReview.allConfirmedReady', '全部空位已确认完成，可点击「补到千牛」写回商品')
+                  : t('mainImageWorkbench.humanReview.remainingUnconfirmed', {
+                      count: remainingUnapprovedIds.length,
+                      defaultValue: `还有 ${remainingUnapprovedIds.length} 格未确认，确认全部空格后才可补到千牛`,
+                    })}
+              </span>
+            )}
           </div>
 
-          {/* Images comparison: 1:1 original vs 3:4 candidate with localized alt */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
-            <div>
-              <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.originalSection', '原 1:1 主图（最多 5 张）')}</div>
-              <div className="flex flex-wrap gap-2">
-                {reviewItem.source_images && reviewItem.source_images.length > 0 ? (
-                  reviewItem.source_images.slice(0, 5).map((img: unknown, idx) => {
-                    const entry = img as Record<string, unknown> | string
-                    const url = typeof entry === 'string' ? entry : String(entry?.url || entry?.src || entry?.picture_path || '')
-                    return (
-                      <div key={idx} className="flex flex-col items-center">
-                        <img
-                          src={url}
-                          alt={t('mainImageWorkbench.table.originalImageAlt', { index: idx + 1, defaultValue: `原图 ${idx + 1}` })}
-                          className="w-16 h-16 object-cover rounded border border-gray-200 bg-white"
+          {/* Slot Switcher (#1 ~ #5) */}
+          <div className="space-y-1.5">
+            <div className="font-medium text-gray-700">
+              {t('mainImageWorkbench.humanReview.slotSelectorTitle', '格位切换（#1 ~ #5）')}
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {slots.map(slot => {
+                const isActive = slot.slotIndex === activeSlotIndex
+                const candId = slot.candidate?.candidate_id
+                const tabBadge = slotTabBadge(slot)
+                return (
+                  <div
+                    key={slot.slotIndex}
+                    className={`rounded-lg border p-1.5 transition-all flex flex-col gap-1 ${
+                      isActive
+                        ? 'border-indigo-600 ring-2 ring-indigo-200 bg-indigo-50/40'
+                        : 'border-gray-200 bg-white hover:border-gray-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-semibold text-[11px] text-gray-800">
+                        #{slot.slotIndex}
+                      </span>
+                      {!isReadOnly && slot.state === 'candidate' && candId && (
+                        <input
+                          type="checkbox"
+                          data-testid={`review-slot-check-${slot.slotIndex}`}
+                          checked={selectedCandIds.has(candId)}
+                          onChange={() => toggleCandidateSelect(candId)}
+                          aria-label={`选择第 ${slot.slotIndex} 格`}
+                          className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
                         />
-                        <span className="text-[9px] text-gray-400 mt-0.5">#{idx + 1}</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`review-slot-tab-${slot.slotIndex}`}
+                      onClick={() => setActiveSlotIndex(slot.slotIndex)}
+                      className="w-full text-left space-y-1 focus:outline-none"
+                    >
+                      <div className="w-full aspect-[3/4] rounded overflow-hidden border border-gray-200 bg-gray-100 flex items-center justify-center">
+                        {slot.displayUrl ? (
+                          <img
+                            src={slot.displayUrl}
+                            alt={`#${slot.slotIndex}`}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span className="text-[10px] text-gray-400">
+                            {tabBadge.label}
+                          </span>
+                        )}
                       </div>
-                    )
-                  })
+                      <div className={`text-[10px] font-medium text-center px-1 py-0.5 rounded truncate ${tabBadge.cls}`}>
+                        {tabBadge.label}
+                      </div>
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Side-by-side comparison for active slot i */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-gray-800">
+                  {t('mainImageWorkbench.humanReview.slotOriginalTitle', {
+                    index: activeSlotIndex,
+                    defaultValue: `第 #${activeSlotIndex} 张 1:1 原图`,
+                  })}
+                </span>
+                {activeSlot.sourceUrl && onOpenLightbox && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenLightbox(reviewItem, activeSlotIndex)}
+                    className="text-[11px] text-indigo-600 hover:underline"
+                  >
+                    {t('mainImageWorkbench.lightbox.openZoom', '查看大图对比')}
+                  </button>
+                )}
+              </div>
+              <div className="w-full aspect-square max-h-64 rounded border border-gray-200 bg-white overflow-hidden flex items-center justify-center">
+                {activeSlot.sourceUrl ? (
+                  <img
+                    src={activeSlot.sourceUrl}
+                    alt={t('mainImageWorkbench.table.originalImageAlt', {
+                      index: activeSlotIndex,
+                      defaultValue: `原图 ${activeSlotIndex}`,
+                    })}
+                    onClick={() => onOpenLightbox?.(reviewItem, activeSlotIndex)}
+                    className="w-full h-full object-contain cursor-zoom-in"
+                  />
                 ) : (
-                  <div className="text-gray-400">{t('mainImageWorkbench.table.noOriginalImages', '暂无原图')}</div>
+                  <span className="text-gray-400">
+                    {t('mainImageWorkbench.humanReview.slotMissingOriginalNotice', {
+                      index: activeSlotIndex,
+                      defaultValue: `第 #${activeSlotIndex} 格暂无对应 1:1 原图`,
+                    })}
+                  </span>
                 )}
               </div>
             </div>
 
-            <div>
-              <div className="font-medium text-gray-700 mb-2">{t('mainImageWorkbench.humanReview.candidateSection', '候选 3:4（对应顺序，最多 5 张）')}</div>
-              {reviewItem.candidates && reviewItem.candidates.length > 0 ? (
-                <div className="flex flex-wrap gap-2">
-                  {reviewItem.candidates.slice(0, 5).map((cand, idx) => (
-                    <div key={cand.candidate_id || cand.id || idx} className="w-16 h-22 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col shrink-0">
-                      <img
-                        src={cand.download_url || cand.image_url || cand.image_path}
-                        alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
-                        className="w-full h-full object-cover flex-1"
-                      />
-                      <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#{idx + 1}</span>
-                    </div>
-                  ))}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-gray-800">
+                  {activeSlot.state === 'filled_on_qianniu' || activeSlot.state === 'unverified'
+                    ? t('mainImageWorkbench.humanReview.slotQianniuTitle', {
+                        index: activeSlotIndex,
+                        defaultValue: `第 #${activeSlotIndex} 格千牛已有 3:4 主图`,
+                      })
+                    : t('mainImageWorkbench.humanReview.slotCandidateTitle', {
+                        index: activeSlotIndex,
+                        defaultValue: `第 #${activeSlotIndex} 张 3:4 候选`,
+                      })}
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {activeCandidate?.generation_method && (
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                      activeCandidate.generation_method === 'ai'
+                        ? 'bg-violet-100 text-violet-800'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}>
+                      {activeCandidate.generation_method === 'ai'
+                        ? t('mainImageWorkbench.humanReview.generationMethodAi', 'AI 生成')
+                        : t('mainImageWorkbench.humanReview.generationMethodExtend', '智能扩边')}
+                    </span>
+                  )}
+                  {activeSlot.displayUrl && onOpenLightbox && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenLightbox(reviewItem, activeSlotIndex)}
+                      className="text-[11px] text-indigo-600 hover:underline"
+                    >
+                      {t('mainImageWorkbench.lightbox.openZoom', '查看大图对比')}
+                    </button>
+                  )}
                 </div>
-              ) : candidate?.download_url || candidate?.image_url || candidate?.image_path ? (
-                <div className="w-28 h-38 rounded border border-gray-300 overflow-hidden bg-white shadow-sm flex flex-col">
+              </div>
+
+              <div className="w-full aspect-[3/4] max-h-64 rounded border border-gray-300 bg-white overflow-hidden flex items-center justify-center">
+                {activeSlot.displayUrl ? (
                   <img
-                    src={candidate.download_url || candidate.image_url || candidate.image_path}
+                    src={activeSlot.displayUrl}
                     alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
-                    className="w-full h-full object-cover flex-1"
+                    onClick={() => onOpenLightbox?.(reviewItem, activeSlotIndex)}
+                    className="w-full h-full object-contain cursor-zoom-in"
                   />
-                  <span className="text-[9px] text-gray-600 bg-gray-100 text-center py-0.5">#1</span>
+                ) : (
+                  <span className="text-gray-400">
+                    {activeSlot.state === 'no_source'
+                      ? t('mainImageWorkbench.humanReview.slotNoSourceNotice', {
+                          index: activeSlotIndex,
+                          defaultValue: `第 #${activeSlotIndex} 格缺少 1:1 原图，无法生成`,
+                        })
+                      : t('mainImageWorkbench.humanReview.slotEmptyNotice', {
+                          index: activeSlotIndex,
+                          defaultValue: `第 #${activeSlotIndex} 格暂无候选图`,
+                        })}
+                  </span>
+                )}
+              </div>
+
+              {activeCandidate && (
+                <div className="text-[11px] text-gray-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-mono">
+                    {formatCandidateFilename(
+                      reviewItem.item_id,
+                      activeSlotIndex,
+                      'jpg',
+                      activeCandidate.generation_method,
+                    )}
+                  </span>
+                  {candResolution && <span>{candResolution}</span>}
+                  {candSizeText && <span>{candSizeText}</span>}
                 </div>
-              ) : (
-                <div className="text-gray-400">{t('mainImageWorkbench.table.noCandidateImage', '暂无候选图')}</div>
+              )}
+
+              {hasCandidateRisk(activeCandidate?.risk) && (
+                <div className="p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
+                  {t('mainImageWorkbench.humanReview.riskWarning', {
+                    risk: activeCandidate!.risk,
+                    defaultValue: `风险提示：${activeCandidate!.risk}`,
+                  })}
+                </div>
+              )}
+
+              {activeCandidate?.generation_note && (
+                <div className="p-2 rounded bg-slate-50 border border-slate-200 text-slate-700 text-[11px] break-words">
+                  <span className="font-medium">
+                    {t('mainImageWorkbench.humanReview.generationNoteLabel', '生成说明：')}
+                  </span>
+                  {activeCandidate.generation_note}
+                </div>
+              )}
+
+              {/* Per-slot inline Approve / Reject */}
+              {!isReadOnly && activeCandidate && (
+                <div className="flex items-center gap-2 pt-1 flex-wrap">
+                  <button
+                    type="button"
+                    data-testid="slot-approve-btn"
+                    disabled={submittingReview}
+                    onClick={() => submitAndAdvance('approve', [activeCandidate.candidate_id])}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {t('mainImageWorkbench.humanReview.confirmThisSlot', '确认这张')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="slot-reject-btn"
+                    disabled={submittingReview}
+                    onClick={() => submitAndAdvance('reject', [activeCandidate.candidate_id])}
+                    className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    {t('mainImageWorkbench.humanReview.rejectThisSlot', '退回这张')}
+                  </button>
+                  {activeSlot.isRejected && onRetrySlot && (
+                    <button
+                      type="button"
+                      onClick={() => onRetrySlot(reviewItem, activeSlotIndex)}
+                      className="px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100"
+                    >
+                      {t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
 
-          {/* AI Review Results (Dynamic, never hardcoded) */}
+          {/* Per-slot AI Review Results (strictly dynamic, no fake checkmarks when aiReview is null) */}
           <div className={`p-3 rounded-lg border ${
             verdict === 'pass'
               ? 'bg-green-50/60 border-green-200 text-green-900'
@@ -133,6 +471,11 @@ export function HumanReviewModal({
             <div className="font-semibold mb-1.5 flex items-center gap-1.5">
               <span>{verdict === 'pass' ? '✓' : verdict === 'reject' ? '✕' : 'ℹ'}</span>
               <span>
+                {t('mainImageWorkbench.humanReview.aiReviewTitle', {
+                  index: activeSlotIndex,
+                  defaultValue: `第 #${activeSlotIndex} 格 AI 审核结论`,
+                })}
+                {' · '}
                 {verdict === 'pass'
                   ? t('mainImageWorkbench.humanReview.aiReviewPassed', 'AI 审核：通过')
                   : verdict === 'reject'
@@ -143,22 +486,29 @@ export function HumanReviewModal({
               </span>
             </div>
 
-            {/* Render check items only when real AI vision checks exist */}
-            {aiReview?.vision?.checks && aiReview.vision.checks.length > 0 ? (
-              <ul className="space-y-1 list-none pl-0">
-                {aiReview.vision.checks.map(chk => (
-                  <li key={chk.key} className="flex items-center gap-1.5">
-                    <span className={chk.passed === true ? 'text-green-600' : chk.passed === false ? 'text-red-600 font-bold' : 'text-amber-600'}>
-                      {chk.passed === true ? '✓' : chk.passed === false ? '✗' : '?'}
-                    </span>
-                    <span>{t(`mainImageWorkbench.visionChecks.${chk.key}`, chk.key)}</span>
-                    {chk.reason && <span className="text-gray-500 text-[10px]">({chk.reason})</span>}
-                  </li>
-                ))}
+            {checks.length > 0 ? (
+              <ul className="space-y-1.5 list-none pl-0">
+                {checks.map(chk => {
+                  const cat = getCheckCategoryMeta(chk.key)
+                  return (
+                    <li key={chk.key} className="flex items-center gap-1.5 flex-wrap">
+                      <span className={chk.passed === true ? 'text-green-600' : chk.passed === false ? 'text-red-600 font-bold' : 'text-amber-600'}>
+                        {chk.passed === true ? '✓' : chk.passed === false ? '✗' : '?'}
+                      </span>
+                      {cat && (
+                        <span className="px-1.5 py-0.5 rounded bg-white/80 border border-current/20 text-[10px] font-medium">
+                          {t(cat.i18nKey, cat.defaultLabel)}
+                        </span>
+                      )}
+                      <span>{t(`mainImageWorkbench.visionChecks.${chk.key}`, chk.key)}</span>
+                      {chk.reason && <span className="text-gray-600 text-[11px]">({chk.reason})</span>}
+                    </li>
+                  )
+                })}
               </ul>
-            ) : aiReview?.reasons && aiReview.reasons.length > 0 ? (
+            ) : reasons.length > 0 ? (
               <ul className="space-y-1 list-disc list-inside">
-                {aiReview.reasons.map((r, idx) => (
+                {reasons.map((r, idx) => (
                   <li key={idx}>{r}</li>
                 ))}
               </ul>
@@ -169,7 +519,7 @@ export function HumanReviewModal({
             )}
           </div>
 
-          {/* 3 Manual Checkboxes (Only enabled in non-read-only review) */}
+          {/* 3 Manual Checkboxes */}
           {!isReadOnly && (
             <div className="p-3 bg-white rounded-lg border border-gray-200 space-y-2">
               <div className="font-semibold text-gray-900 mb-1">{t('mainImageWorkbench.humanReview.humanCheckTitle', '人工检查')}</div>
@@ -203,7 +553,7 @@ export function HumanReviewModal({
             </div>
           )}
 
-          {/* Feedback note for reject (Only in non-read-only review) */}
+          {/* Reject Feedback Note */}
           {!isReadOnly && (
             <div>
               <label className="block font-medium text-gray-700 mb-1">
@@ -219,37 +569,70 @@ export function HumanReviewModal({
           )}
         </div>
 
-        {/* Footer actions: in read-only mode, only show Close; otherwise show Reject/Approve */}
-        <div className="p-4 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
+        {/* Footer actions */}
+        <div className="p-4 border-t border-gray-200 bg-gray-50 flex flex-wrap items-center justify-between gap-2">
           {!isReadOnly ? (
             <>
-              <button
-                onClick={() => onSubmit('reject')}
-                disabled={submittingReview}
-                className="px-3.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
-              >
-                {submittingReview ? t('mainImageWorkbench.humanReview.submitting', '正在处理…') : t('mainImageWorkbench.humanReview.rejectAndRedo', '退回重做')}
-              </button>
-
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <button
+                  type="button"
+                  onClick={() => submitAndAdvance('reject', Array.from(selectedCandIds))}
+                  disabled={submittingReview || selectedCandIds.size === 0}
+                  className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
+                >
+                  {t('mainImageWorkbench.humanReview.rejectSelectedSlots', '退回所选')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitAndAdvance('approve', Array.from(selectedCandIds))}
+                  disabled={submittingReview || selectedCandIds.size === 0}
+                  className="px-3 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-300 rounded-lg hover:bg-indigo-100 disabled:opacity-50"
+                >
+                  {t('mainImageWorkbench.humanReview.confirmSelectedSlots', {
+                    count: selectedCandIds.size,
+                    defaultValue: `确认已选的 ${selectedCandIds.size} 张`,
+                  })}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
                   onClick={onClose}
-                  className="px-3.5 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
+                  className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
                 >
                   {t('mainImageWorkbench.humanReview.close', '关闭')}
                 </button>
                 <button
-                  onClick={() => onSubmit('approve')}
-                  disabled={submittingReview}
+                  type="button"
+                  data-testid="approve-all-slots-btn"
+                  onClick={() => submitAndAdvance('approve', remainingUnapprovedIds)}
+                  disabled={submittingReview || remainingUnapprovedIds.length === 0}
                   className="px-4 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 shadow-sm"
                 >
-                  {submittingReview ? t('mainImageWorkbench.humanReview.submitting', '正在处理…') : t('mainImageWorkbench.humanReview.confirmUse', '确认使用这张图')}
+                  {submittingReview
+                    ? t('mainImageWorkbench.humanReview.submitting', '正在处理…')
+                    : t('mainImageWorkbench.humanReview.confirmAllSlots', '全部确认')}
                 </button>
+                {isReadyToWriteback && onWriteback && (
+                  <button
+                    type="button"
+                    data-testid="modal-writeback-btn"
+                    onClick={() => {
+                      onClose()
+                      onWriteback(reviewItem)
+                    }}
+                    className="px-4 py-1.5 text-xs font-medium text-white bg-orange-600 rounded-lg hover:bg-orange-700 shadow-sm"
+                  >
+                    {t('mainImageWorkbench.actions.writeback', '补到千牛（落位）')}
+                  </button>
+                )}
               </div>
             </>
           ) : (
             <div className="flex justify-end w-full">
               <button
+                type="button"
                 onClick={onClose}
                 className="px-4 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
               >
