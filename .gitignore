@@ -85,3 +85,6 @@ tests/e2e/artifacts/
 # Local reference repos and raw research docs (never commit)
 /refs/
 
+
+# credential dump: never track (tower spawn snapshots must not capture it)
+mail_reformatted.txt
