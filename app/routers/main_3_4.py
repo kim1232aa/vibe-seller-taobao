@@ -75,6 +75,7 @@ from app.models.main_3_4 import (
 )
 from app.models.user import User
 from app.routers.main_3_4_actions import actions_router
+from app.routers.main_3_4_upload import upload_router
 from app.taobao_publish.submit_contract import GateResolution
 from app.uploads import serve_file
 
@@ -83,6 +84,7 @@ router = APIRouter(
     tags=['main-3-4'],
 )
 router.include_router(actions_router)
+router.include_router(upload_router)
 
 
 @router.get('/items', response_model=WorkbenchListResponse)

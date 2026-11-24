@@ -1491,7 +1491,11 @@
     "aiLoop": {
       "reviewing": "{{title}}: Running AI review…",
       "reviewingSlots": "{{title}}: Running AI review ({{count}} slot(s))…",
-      "autoRetrying": "{{title}}: AI rejected, auto-retry {{retry}}/{{max}}{{reason}}, re-checking…"
+      "autoRetrying": "{{title}}: AI rejected, auto-retry {{retry}}/{{max}}{{reason}}, re-checking…",
+      "needsHumanNotice": "AI review unavailable ({{reason}}); moved to human review",
+      "passedNotice": "AI review passed; click Review to confirm",
+      "rejectedNotice": "AI rejected{{detail}}",
+      "parkedNotice": "AI rejected after {{retry}}/{{max}} auto-retries; parked at AI Rejected for a human decision{{detail}}"
     },
     "batchNotice": {
       "partial": "Submitted {{submitted}} item(s), skipped {{skipped}} item(s) (status not eligible)",
@@ -1601,6 +1605,47 @@
       "mismatched": "Mismatch",
       "before": "Before Writeback",
       "after": "After Readback"
+    },
+    "slotUpload": {
+      "uploadLocalImage": "Upload Local Image",
+      "generateFromSource": "Generate from Original #{{index}}",
+      "generateNoSourceHint": "Slot #{{index}} has no 1:1 original image",
+      "viewLarge": "View Large",
+      "viewLargeAria": "View slot #{{index}} large, status: {{state}}",
+      "editSlot": "Edit",
+      "editSlotAria": "Edit slot #{{index}} ({{state}}): replace, remove, confirm or redo",
+      "replaceImage": "Replace Image",
+      "withdrawSlot": "Remove Slot",
+      "confirmThisSlot": "Confirm This Image",
+      "rejectAndRedo": "Reject & Redo",
+      "redoThisSlot": "Redo Slot",
+      "uploadedBadge": "Upload",
+      "uploadedLabel": "User Uploaded",
+      "uploading": "Uploading {{percent}}%",
+      "processing": "Processing…",
+      "dropHint": "Drop to Upload",
+      "multiDropSummary": "Uploaded sequentially to slot(s) {{slots}}",
+      "multiDropOverflow": "Uploaded to slot(s) {{slots}} ({{skipped}} extra file(s) skipped — no empty slots left)",
+      "dismissError": "Dismiss error",
+      "slotAriaLabel": "Slot #{{index}} 3:4 main image, status: {{state}}",
+      "slotStateEmpty": "empty, click to upload or generate",
+      "slotStateNoSource": "no 1:1 original, click to upload locally",
+      "slotStateQianniu": "filled on Qianniu",
+      "slotStateUnverified": "filled, 3:4 spec unverified",
+      "slotStateApproved": "candidate approved",
+      "slotStateRejected": "candidate rejected",
+      "slotStateCandidate": "candidate pending review",
+      "precheckTitle": "Local Precheck Warning (Slot #{{index}})",
+      "precheckSubtitle": "File \"{{filename}}\"{{meta}} did not pass local 3:4 checks. Upload anyway?",
+      "precheckConfirm": "Upload Anyway (I Confirm)",
+      "precheckCancel": "Cancel",
+      "precheckFormat": "Format is not JPG/PNG (measured: {{value}})",
+      "precheckSize": "File size exceeds 20MB (measured {{actual}}, max 20MB)",
+      "precheckAspect": "Aspect ratio is not 3:4 (measured {{width}}×{{height}}, ratio {{ratio}}, expected 3:4 ≈ 0.71–0.79)",
+      "precheckDimensions": "Dimensions below 750×1000 (measured {{width}}×{{height}})",
+      "precheckDecode": "Could not read image dimensions locally (file may be corrupt or unsupported)",
+      "lightboxTitle": "Image Preview · Slot #{{index}}",
+      "lightboxResolution": "Resolution: {{value}}"
     }
   }
 }

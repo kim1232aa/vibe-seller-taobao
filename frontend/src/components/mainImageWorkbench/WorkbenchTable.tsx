@@ -17,6 +17,7 @@ export interface WorkbenchTableProps {
   onOpenTask?: (taskId: string) => void
   onViewReason: (item: Main34Item) => void
   onOpenReview: (item: Main34Item, slotIndex?: number) => void
+  onItemUpdated?: (item: Main34Item) => void
   onOpenLightbox: (item: Main34Item, slotIndex: number) => void
   onWriteback: (item: Main34Item) => void
   onReadback: (item: Main34Item) => void
@@ -37,6 +38,7 @@ export function WorkbenchTable({
   onOpenTask,
   onViewReason,
   onOpenReview,
+  onItemUpdated,
   onOpenLightbox,
   onWriteback,
   onReadback,
@@ -134,6 +136,7 @@ export function WorkbenchTable({
                     onOpenTask={onOpenTask}
                     onViewReason={onViewReason}
                     onOpenReview={onOpenReview}
+                    onItemUpdated={onItemUpdated}
                     onOpenLightbox={onOpenLightbox}
                     onWriteback={onWriteback}
                     onReadback={onReadback}

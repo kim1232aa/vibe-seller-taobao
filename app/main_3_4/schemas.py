@@ -122,6 +122,9 @@ class CandidateOut(BaseModel):
     generation_note: str | None = None
     risk: str | None = None
     retry_count: int = 0
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int | None = None
     reference_images: list[Any]
     ai_review: dict[str, Any] | None
     human_review: dict[str, Any] | None
@@ -136,6 +139,7 @@ class SlotStateOut(BaseModel):
     state: Literal['filled_on_qianniu', 'candidate', 'empty', 'no_source']
     source_image_url: str | None = None
     retry_count: int = 0
+    verified: bool | None = None
 
 
 class WritebackOut(BaseModel):

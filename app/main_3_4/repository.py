@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
 import json
@@ -38,6 +39,10 @@ from app.main_3_4.state import (
     ItemStateSnapshot,
     WorkbenchItemStatus,
     aggregate_item_ai_status as aggregate_item_ai_status,
+)
+from app.main_3_4.upload_intake import (
+    build_candidate_out,
+    probe_candidates_meta,
 )
 from app.main_3_4.writeback import (
     DEFAULT_MANUAL_UPLOAD_URL,
@@ -130,27 +135,17 @@ async def require_taobao_store(db: AsyncSession, store_id: str) -> Store:
     return store
 
 
-def candidate_to_out(store_id: str, candidate: Main34Candidate) -> CandidateOut:
-    return CandidateOut(
-        candidate_id=candidate.candidate_id,
-        item_id=candidate.item_id,
-        slot_index=effective_slot_index(candidate),
-        task_id=candidate.task_id,
-        image_path=candidate.image_path,
-        prompt_version=candidate.prompt_version,
-        model=candidate.model,
-        generation_method=candidate.generation_method,
-        generation_note=candidate.generation_note,
-        risk=candidate.risk,
-        retry_count=int(candidate.retry_count or 0),
-        reference_images=parse_json_list(candidate.reference_images),
-        ai_review=parse_json_dict(candidate.ai_review),
-        human_review=parse_json_dict(candidate.human_review),
-        download_url=(
-            f'/api/stores/{store_id}/main-3-4/candidates/'
-            f'{candidate.candidate_id}/download'
-        ),
-        created_at=candidate.created_at,
+def candidate_to_out(
+    store_id: str,
+    candidate: Main34Candidate,
+    **kwargs: Any,
+) -> CandidateOut:
+    return build_candidate_out(
+        store_id,
+        candidate,
+        parse_list_fn=parse_json_list,
+        parse_dict_fn=parse_json_dict,
+        **kwargs,
     )
 
 
@@ -185,6 +180,8 @@ def item_to_out(
     *,
     latest_candidate: Main34Candidate | None = None,
     candidates: Sequence[Main34Candidate] | None = None,
+    dims_by_id: dict[str, tuple[int | None, int | None, int | None]]
+    | None = None,
     latest_writeback: Main34Writeback | None = None,
 ) -> WorkbenchItemOut:
     sources = parse_json_list(item.source_images)
@@ -201,13 +198,20 @@ def item_to_out(
         active = []
         primary = None
 
+    dims_map = dims_by_id or {}
+
+    def _to_out(cand: Main34Candidate) -> CandidateOut:
+        return candidate_to_out(
+            item.store_id, cand, dims=dims_map.get(cand.candidate_id)
+        )
+
     raw_slots = build_raw_slot_states(sources, occupancy, cur_3_4, active)
     slot_states = [
         SlotStateOut(
             slot_index=entry['slot_index'],
             qianniu_image_url=entry['qianniu_image_url'],
             candidate=(
-                candidate_to_out(item.store_id, entry['candidate'])
+                _to_out(entry['candidate'])
                 if entry['candidate'] is not None
                 else None
             ),
@@ -233,12 +237,8 @@ def item_to_out(
         last_scanned_at=item.last_scanned_at,
         created_at=item.created_at,
         updated_at=item.updated_at,
-        latest_candidate=(
-            candidate_to_out(item.store_id, primary)
-            if primary is not None
-            else None
-        ),
-        candidates=[candidate_to_out(item.store_id, c) for c in active],
+        latest_candidate=_to_out(primary) if primary is not None else None,
+        candidates=[_to_out(c) for c in active],
         slot_states=slot_states,
         latest_writeback=(
             writeback_to_out(latest_writeback)
@@ -415,16 +415,26 @@ async def hydrate_items(
     if not items:
         return []
     item_ids = [item.id for item in items]
-    cand_rows = (
-        await db.execute(
-            select(Main34Candidate)
-            .where(Main34Candidate.workbench_item_id.in_(item_ids))
-            .order_by(Main34Candidate.created_at.asc())
-        )
-    ).scalars()
+    cand_rows = list(
+        (
+            await db.execute(
+                select(Main34Candidate)
+                .where(Main34Candidate.workbench_item_id.in_(item_ids))
+                .order_by(Main34Candidate.created_at.asc())
+            )
+        ).scalars()
+    )
     cands_by_item: dict[str, list[Main34Candidate]] = {}
     for cand in cand_rows:
         cands_by_item.setdefault(cand.workbench_item_id, []).append(cand)
+    active_all = [
+        c
+        for rows in cands_by_item.values()
+        for c in select_active_candidates_by_slot(rows)
+    ]
+    dims_by_id = await asyncio.to_thread(
+        probe_candidates_meta, active_all, contain_fn=contain_candidate_path
+    )
 
     wb_rows = (
         await db.execute(
@@ -441,6 +451,7 @@ async def hydrate_items(
         item_to_out(
             item,
             candidates=cands_by_item.get(item.id, []),
+            dims_by_id=dims_by_id,
             latest_writeback=latest_wbs.get(item.id),
         )
         for item in items

@@ -9,6 +9,7 @@ import {
   hasCandidateRisk,
   resolveItemSlots,
 } from './statusConfig'
+import { toInlinePreviewUrl } from './slotUploadHelpers'
 
 export interface HumanReviewModalProps {
   reviewItem: Main34Item
@@ -270,7 +271,7 @@ export function HumanReviewModal({
                       <div className="w-full aspect-[3/4] rounded overflow-hidden border border-gray-200 bg-gray-100 flex items-center justify-center">
                         {slot.displayUrl ? (
                           <img
-                            src={slot.displayUrl}
+                            src={toInlinePreviewUrl(slot.displayUrl)}
                             alt={`#${slot.slotIndex}`}
                             className="w-full h-full object-cover"
                           />
@@ -347,14 +348,25 @@ export function HumanReviewModal({
                 </span>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {activeCandidate?.generation_method && (
-                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                      activeCandidate.generation_method === 'ai'
-                        ? 'bg-violet-100 text-violet-800'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}>
+                    <span
+                      data-testid={
+                        activeCandidate.generation_method === 'upload'
+                          ? 'review-candidate-upload-badge'
+                          : undefined
+                      }
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                        activeCandidate.generation_method === 'ai'
+                          ? 'bg-violet-100 text-violet-800'
+                          : activeCandidate.generation_method === 'upload'
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
                       {activeCandidate.generation_method === 'ai'
                         ? t('mainImageWorkbench.humanReview.generationMethodAi', 'AI 生成')
-                        : t('mainImageWorkbench.humanReview.generationMethodExtend', '智能扩边')}
+                        : activeCandidate.generation_method === 'upload'
+                          ? t('mainImageWorkbench.slotUpload.uploadedLabel', '用户上传')
+                          : t('mainImageWorkbench.humanReview.generationMethodExtend', '智能扩边')}
                     </span>
                   )}
                   {activeSlot.displayUrl && onOpenLightbox && (
@@ -372,7 +384,7 @@ export function HumanReviewModal({
               <div className="w-full aspect-[3/4] max-h-64 rounded border border-gray-300 bg-white overflow-hidden flex items-center justify-center">
                 {activeSlot.displayUrl ? (
                   <img
-                    src={activeSlot.displayUrl}
+                    src={toInlinePreviewUrl(activeSlot.displayUrl)}
                     alt={t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')}
                     onClick={() => onOpenLightbox?.(reviewItem, activeSlotIndex)}
                     className="w-full h-full object-contain cursor-zoom-in"

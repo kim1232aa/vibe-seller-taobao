@@ -9,6 +9,7 @@ import type {
   WorkbenchListResponse,
   ScanResponse,
   WorkbenchItemOut,
+  CandidateOut,
   GenerateRequestBody,
   AIReviewRequest,
   AIReviewResponse,
@@ -235,6 +236,96 @@ export const main34Api = {
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
+  uploadSlotImage: async (
+    storeId: string,
+    itemId: string,
+    slotIndex: number,
+    file: File,
+    options?: {
+      autoReview?: boolean
+      onProgress?: (percent: number) => void
+      signal?: AbortSignal
+    },
+  ): Promise<CandidateOut> => {
+    const qs = options?.autoReview ? '?auto_review=true' : ''
+    const url = `/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/upload${qs}`
+    const form = new FormData()
+    form.append('file', file)
+
+    const isMockedFetch = Boolean((globalThis.fetch as { mock?: unknown })?.mock)
+    if (options?.onProgress && typeof XMLHttpRequest !== 'undefined' && !isMockedFetch) {
+      return await new Promise<CandidateOut>((resolve, reject) => {
+        const xhr = new XMLHttpRequest()
+        xhr.open('POST', url, true)
+        xhr.withCredentials = true
+        xhr.timeout = LONG_TIMEOUT_MS
+
+        const onAbort = () => xhr.abort()
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+
+        xhr.upload.onprogress = evt => {
+          if (evt.lengthComputable && evt.total > 0) {
+            options.onProgress?.(Math.min(99, Math.round((evt.loaded / evt.total) * 100)))
+          }
+        }
+        xhr.onload = () => {
+          options.signal?.removeEventListener('abort', onAbort)
+          if (xhr.status === 401) {
+            window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
+            reject(new Error('unauthorized'))
+            return
+          }
+          let parsed: Record<string, unknown> = {}
+          try {
+            parsed = xhr.responseText ? (JSON.parse(xhr.responseText) as Record<string, unknown>) : {}
+          } catch {
+            parsed = {}
+          }
+          if (xhr.status < 200 || xhr.status >= 300) {
+            const detail = parsed.detail
+            const msg = typeof detail === 'string' && detail
+              ? detail
+              : `Request failed (${xhr.status})`
+            const e = new Error(msg) as Error & { detail?: unknown; status?: number }
+            e.detail = detail
+            e.status = xhr.status
+            reject(e)
+            return
+          }
+          options.onProgress?.(100)
+          resolve(parsed as unknown as CandidateOut)
+        }
+        xhr.onerror = () => {
+          options.signal?.removeEventListener('abort', onAbort)
+          reject(new TypeError('Network error during upload'))
+        }
+        xhr.ontimeout = () => {
+          options.signal?.removeEventListener('abort', onAbort)
+          reject(new RequestTimeoutError(url, LONG_TIMEOUT_MS))
+        }
+        xhr.onabort = () => {
+          options.signal?.removeEventListener('abort', onAbort)
+          reject(new DOMException('Upload aborted', 'AbortError'))
+        }
+        xhr.send(form)
+      })
+    }
+
+    options?.onProgress?.(15)
+    const res = await request(
+      url,
+      { method: 'POST', body: form, credentials: 'include' },
+      { timeoutMs: LONG_TIMEOUT_MS, signal: options?.signal },
+    )
+    options?.onProgress?.(100)
+    return res as CandidateOut
+  },
+  withdrawSlotCandidate: (
+    storeId: string,
+    itemId: string,
+    slotIndex: number,
+  ): Promise<WorkbenchItemOut> =>
+    api.del(`/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/candidate`),
   skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
   submitHumanReview: (
