@@ -456,9 +456,15 @@ async def test_writeback_route_gates_preserved_with_real_wiring(
             bad_body['gate']['code']
             == WritebackGateCode.READBACK_MISMATCH_LOCKED.value
         )
+        assert bad_body['readback_status'] == 'mismatch'
         assert (
             bad_body['item']['status']
-            == WorkbenchItemStatus.PENDING_WRITEBACK.value
+            == WorkbenchItemStatus.READBACK_FAILED.value
+        )
+        assert bad_body['auto_reupload_allowed'] is False
+        assert (
+            len(bad_body['per_slot']) == 1
+            and bad_body['per_slot'][0]['matched'] is False
         )
         assert page_bad.closed is True
 

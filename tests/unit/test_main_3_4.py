@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import struct
 import sys
@@ -476,11 +477,11 @@ class TestWritebackGate:
 
     async def test_prewrite_pending_publish_and_readback_identity_guards(self):
         ew, er = writeback.execute_writeback, writeback.execute_readback
-        existing = _FakeTransport(
-            before=_snap(images=(_slot(f'{IMG}/3x4.jpg'),))
-        )
-        assert (await ew(_req(), _vc(existing))).gate.code is GC.ALREADY_HAS_3_4
-        assert existing.writes == 0
+        ex = _FakeTransport(before=_snap(images=(_slot(f'{IMG}/3x4.jpg'),)))
+        p5 = tuple(f'g/1_widget-006_{i}.jpg' for i in range(1, 6))
+        r5 = replace(_req(), candidate_image_paths=p5)
+        assert (await ew(r5, _vc(ex))).gate.code is GC.ALREADY_HAS_3_4
+        assert ex.writes == 0
 
         blind_snap = _snap(images=(_slot(f'{IMG}/unrelated.png'),), rel=True)
         rb_blind = writeback.verify_readback_snapshot(

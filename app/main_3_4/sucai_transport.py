@@ -41,6 +41,7 @@ from app.main_3_4.qianniu_spec import (
     ALL_SUCAI_ROUTE_SPEC,
     AllSucaiRouteSpec,
 )
+from app.main_3_4.readback_slots import verify_readback_slots
 from app.main_3_4.scanner import ScanErrorCode
 from app.main_3_4.sucai_readback import (
     ReadbackCheckResult,
@@ -61,8 +62,10 @@ from app.main_3_4.sucai_steps import (
 )
 from app.main_3_4.writeback import (
     AllSucaiWritebackTransport,
+    ExpectedSlotImage,
     MeasuredSlotImage,
     QianniuItemSnapshot,
+    ReadbackStatus,
     VerifiedSession,
     WritebackGate,
     WritebackGateCode,
@@ -289,6 +292,8 @@ class SucaiWritebackTransport:
         item_id: str,
         image_paths: Sequence[str],
         session: VerifiedSession,
+        *,
+        slot_indices: Sequence[int] | None = None,
     ) -> SucaiWriteOutcome:
         """Upload 1..5 3:4 images, publish row, reload, and verify identity.
 
@@ -300,7 +305,11 @@ class SucaiWritebackTransport:
         empty_detail = SucaiWriteDetail(store_id=store_id, item_id=item_id)
         try:
             return await self._write_many_inner(
-                store_id, item_id, image_paths, session
+                store_id,
+                item_id,
+                image_paths,
+                session,
+                slot_indices=slot_indices,
             )
         except Exception as exc:
             first_path = (
@@ -396,6 +405,8 @@ class SucaiWritebackTransport:
         item_id: str,
         image_paths: Sequence[str],
         session: VerifiedSession | None,
+        *,
+        slot_indices: Sequence[int] | None = None,
     ) -> SucaiWriteOutcome:
         paths, path_gate = _normalize_image_paths(
             image_paths,
@@ -516,9 +527,14 @@ class SucaiWritebackTransport:
                 detail=SucaiWriteDetail(store_id=store_id, item_id=item_id),
             )
 
+        resolved_slots = (
+            tuple(slot_indices)
+            if slot_indices is not None and len(slot_indices) == len(paths)
+            else tuple(range(1, len(paths) + 1))
+        )
         staged_slots = tuple(
             SucaiSlotWriteDetail(
-                slot_index=idx + 1,
+                slot_index=resolved_slots[idx],
                 local_path=path,
                 uploaded_url=img.url or None,
                 uploaded_image_id=img.image_id,
@@ -560,8 +576,21 @@ class SucaiWritebackTransport:
             )
 
         expected_measured = tuple(
-            MeasuredSlotImage(url=img.url, image_id=img.image_id)
-            for img in staged.uploaded_images
+            MeasuredSlotImage(
+                url=img.url,
+                image_id=img.image_id,
+                slot_index=resolved_slots[idx],
+            )
+            for idx, img in enumerate(staged.uploaded_images)
+        )
+        expected_slot_objs = tuple(
+            ExpectedSlotImage(
+                slot_index=slot.slot_index,
+                expected_url=slot.uploaded_url,
+                expected_image_id=slot.uploaded_image_id,
+                local_path=slot.local_path,
+            )
+            for slot in staged_slots
         )
         readback = await reload_and_verify_readback(
             self._driver,
@@ -573,14 +602,36 @@ class SucaiWritebackTransport:
             spec=self._spec,
             tolerance=self._aspect_tolerance,
         )
-        if not readback.matched:
+        slot_eval = verify_readback_slots(
+            readback.snapshot,
+            expected_item_id=item_id,
+            expected_store_name=self._store_name,
+            before_snapshot=before_snap,
+            expected_slots=expected_slot_objs,
+            require_reload=True,
+            tolerance=self._aspect_tolerance,
+        )
+        readback = replace(readback, per_slot=slot_eval.per_slot)
+        if not readback.matched or slot_eval.status != ReadbackStatus.MATCHED:
             rb_gate = readback.to_writeback_gate(
                 download_path=first_path,
                 manual_upload_url=self._spec.page_url,
+            ) or make_gate(
+                WritebackGateCode.READBACK_MISMATCH_LOCKED,
+                step='readback',
+                selector=self._spec.filled_image_selector,
+                page_said=slot_eval.error or 'readback mismatch',
+                detail=slot_eval.error or 'Per-slot readback mismatch',
+                download_path=first_path,
+                manual_upload_url=self._spec.page_url,
             )
-            assert rb_gate is not None
+            slot_ok = {r.slot_index: r.matched for r in slot_eval.per_slot}
             published_unverified_slots = tuple(
-                replace(slot, published=True, readback_verified=False)
+                replace(
+                    slot,
+                    published=True,
+                    readback_verified=slot_ok.get(slot.slot_index, False),
+                )
                 for slot in staged_slots
             )
             return SucaiWriteOutcome(
@@ -605,6 +656,7 @@ class SucaiWritebackTransport:
                 uploaded_url=first_slot.uploaded_url,
                 uploaded_image_id=first_slot.uploaded_image_id,
                 published=True,
+                uploaded_slots=expected_slot_objs,
             ),
             detail=SucaiWriteDetail(
                 store_id=store_id,

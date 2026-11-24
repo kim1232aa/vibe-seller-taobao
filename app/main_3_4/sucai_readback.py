@@ -26,9 +26,11 @@ from app.main_3_4.scanner import (
     strip_image_thumbnail_suffix,
 )
 from app.main_3_4.sucai_steps import SucaiPageDriver, scan_page_with_scanner
-from app.main_3_4.writeback import (
+from app.main_3_4.writeback_slots import (
     MeasuredSlotImage,
     QianniuItemSnapshot,
+    SlotOccupancyEntry,
+    SlotReadbackResult,
     WritebackGate,
     WritebackGateCode,
 )
@@ -69,6 +71,7 @@ class ReadbackCheckResult:
     expected_images: tuple[MeasuredSlotImage, ...] = ()
     observed_images: tuple[MeasuredSlotImage, ...] = ()
     evidence: dict[str, Any] = field(default_factory=dict)
+    per_slot: tuple[SlotReadbackResult, ...] = ()
 
     def to_writeback_gate(
         self,
@@ -116,6 +119,44 @@ def sentinel_snapshot(
     )
 
 
+def _extract_slot_occupancy(
+    item: ScannedWorkbenchItem,
+) -> tuple[SlotOccupancyEntry, ...]:
+    raw_occ = getattr(item, 'slot_occupancy', None)
+    if not raw_occ:
+        return ()
+    entries: list[SlotOccupancyEntry] = []
+    for entry in raw_occ:
+        if isinstance(entry, SlotOccupancyEntry):
+            entries.append(entry)
+        elif isinstance(entry, dict):
+            slot_idx = entry.get('slot_index')
+            if isinstance(slot_idx, int):
+                entries.append(
+                    SlotOccupancyEntry(
+                        slot_index=slot_idx,
+                        occupied=bool(entry.get('occupied')),
+                        url=entry.get('url') or None,
+                        width=entry.get('width'),
+                        height=entry.get('height'),
+                    )
+                )
+        else:
+            slot_idx = getattr(entry, 'slot_index', None)
+            if isinstance(slot_idx, int):
+                entries.append(
+                    SlotOccupancyEntry(
+                        slot_index=slot_idx,
+                        occupied=bool(getattr(entry, 'occupied', False)),
+                        url=getattr(entry, 'url', None) or None,
+                        width=getattr(entry, 'width', None),
+                        height=getattr(entry, 'height', None),
+                    )
+                )
+    entries.sort(key=lambda e: e.slot_index)
+    return tuple(entries)
+
+
 def snapshot_from_scanned_item(
     item: ScannedWorkbenchItem,
     *,
@@ -127,12 +168,15 @@ def snapshot_from_scanned_item(
     slots: list[MeasuredSlotImage] = []
     for idx, img in enumerate(item.current_3_4_images):
         img_id = image_ids[idx] if idx < len(image_ids) else None
+        raw_slot = getattr(img, 'slot_index', None)
+        slot_index = raw_slot if isinstance(raw_slot, int) else None
         slots.append(
             MeasuredSlotImage(
                 url=img.url,
                 width=img.width,
                 height=img.height,
                 image_id=img_id,
+                slot_index=slot_index,
             )
         )
     return QianniuItemSnapshot(
@@ -142,6 +186,7 @@ def snapshot_from_scanned_item(
         images_3_4=tuple(slots),
         empty_slot_count=item.empty_slot_count,
         reloaded=reloaded,
+        slot_occupancy=_extract_slot_occupancy(item),
     )
 
 

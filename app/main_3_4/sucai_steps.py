@@ -31,7 +31,7 @@ from app.main_3_4.scanner import (
     parse_all_sucai_payload,
     strip_image_thumbnail_suffix,
 )
-from app.main_3_4.writeback import (
+from app.main_3_4.writeback_slots import (
     MeasuredSlotImage,
     WritebackGate,
     WritebackGateCode,
