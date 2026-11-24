@@ -146,6 +146,45 @@ def get_vision_reviewer() -> VisionReviewer | None:
     return MagpieVisionReviewer()
 
 
+class _ExternalGuardedSucaiTransport(SucaiWritebackTransport):
+    """Writeback transport enforcing ``assert_external_action_allowed`` gates."""
+
+    def __init__(self, driver: Any, *, session: Any, store_name: str = ''):
+        super().__init__(driver, store_name=store_name)
+        self._external_session = session
+
+    def _guard(self, action: str) -> None:
+        from app.browser.external_cdp import (  # noqa: PLC0415
+            assert_external_action_allowed,
+        )
+
+        assert_external_action_allowed(self._external_session, action)
+
+    async def read_item_snapshot(self, store_id: str, item_id: str):
+        self._guard('navigate_own_tab')
+        return await super().read_item_snapshot(store_id, item_id)
+
+    async def write_main_3_4(
+        self, store_id: str, item_id: str, image_path: str, session: Any
+    ):
+        self._guard('upload_file')
+        return await super().write_main_3_4(
+            store_id, item_id, image_path, session
+        )
+
+    async def write_main_3_4_many(
+        self, store_id: str, item_id: str, image_paths: Any, session: Any
+    ):
+        self._guard('upload_file')
+        return await super().write_main_3_4_many(
+            store_id, item_id, image_paths, session
+        )
+
+    async def reload_and_read_snapshot(self, store_id: str, item_id: str):
+        self._guard('reload_own_tab')
+        return await super().reload_and_read_snapshot(store_id, item_id)
+
+
 async def get_writeback_contract(
     store_id: str | None = None,
     db: AsyncSession | None = Depends(get_db),
@@ -173,8 +212,22 @@ async def get_writeback_contract(
     if isinstance(_closers, list) and cleanup is not None:
         _closers.append(cleanup)
 
+    if opened.session.external:
+        from app.browser.external_cdp import (  # noqa: PLC0415
+            assert_external_action_allowed,
+        )
+
+        assert_external_action_allowed(opened.session, 'open_tab')
+        transport: SucaiWritebackTransport = _ExternalGuardedSucaiTransport(
+            opened.driver, session=opened.session, store_name=store.name
+        )
+    else:
+        transport = SucaiWritebackTransport(
+            opened.driver, store_name=store.name
+        )
+
     return WritebackContract(
-        transport=SucaiWritebackTransport(opened.driver, store_name=store.name),
+        transport=transport,
         verified_route=VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=make_session_provider(
             opened, manager=resolved_manager, platform_id=platform_id
@@ -209,6 +262,12 @@ async def get_scan_driver(
         return None
     if isinstance(_closers, list) and cleanup is not None:
         _closers.append(cleanup)
+    if opened.session.external:
+        from app.browser.external_cdp import (  # noqa: PLC0415
+            assert_external_action_allowed,
+        )
+
+        assert_external_action_allowed(opened.session, 'open_tab')
     return opened.driver
 
 

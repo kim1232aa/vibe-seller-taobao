@@ -835,6 +835,7 @@
       "pidLabel": "PID",
       "profileDirLabel": "Profile dir",
       "shadowedWarning": "A built-in store browser session is currently running and takes precedence over the external port.",
+      "nonLoopbackWarning": "Security risk: this port is listening on a non-loopback address (e.g. 0.0.0.0 or LAN IP), exposing CDP to the local network; binding is refused.",
       "remoteAllowOriginsWarning": "Warning: this browser appears to be launched with --remote-allow-origins, which exposes CDP to web pages.",
       "portLabel": "Port",
       "browserVersionLabel": "Browser Version",

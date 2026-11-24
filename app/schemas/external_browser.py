@@ -58,6 +58,7 @@ class PortOwnershipOut(BaseModel):
     pid: int | None = None
     user_data_dir: str | None = None
     listen_address: str | None = None
+    non_loopback_warning: bool = False
     remote_allow_origins_warning: bool = False
     checked_at: str = ''
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 import json
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
@@ -41,6 +43,7 @@ from app.schemas.external_browser import (
 )
 
 router = APIRouter(tags=['external-browser'])
+_EXTERNAL_BIND_LOCK = asyncio.Lock()
 
 
 def get_external_browser_manager() -> Any:
@@ -131,6 +134,9 @@ def _probe_to_response(
             pid=own.pid,
             user_data_dir=own.user_data_dir,
             listen_address=own.listen_address,
+            non_loopback_warning=bool(
+                own.non_loopback_only or own.non_loopback_exposed
+            ),
             remote_allow_origins_warning=own.remote_allow_origins_warning,
             checked_at=own.checked_at,
         ),
@@ -206,6 +212,52 @@ async def probe_store_external_browser(
     return _probe_to_response(result)
 
 
+async def _refuse_binding_conflicts(
+    db: AsyncSession, store: Store, clean_port: int, manager: Any
+) -> None:
+    source_fn = getattr(manager, 'active_session_source', None)
+    if callable(source_fn) and source_fn(store.id) == 'managed':
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'Store "{store.name}" already has an active built-in browser '
+                'session; stop it before attaching an external browser port'
+            ),
+        )
+    db_other = (
+        await db.execute(
+            select(Store).where(
+                Store.external_cdp_port == clean_port,
+                Store.id != store.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if db_other is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'CDP port {clean_port} is already bound to store '
+                f'"{db_other.name}" ({db_other.id}); one port cannot be shared '
+                'across stores'
+            ),
+        )
+    conflict_fn = getattr(manager, 'find_port_conflict_store', None)
+    conflict = (
+        conflict_fn(store.id, clean_port) if callable(conflict_fn) else None
+    )
+    if conflict is not None:
+        other_id, kind = conflict
+        other_store = await db.get(Store, other_id)
+        label = other_store.name if other_store is not None else other_id
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'CDP port {clean_port} is already in use by {kind} session '
+                f'of store "{label}" ({other_id})'
+            ),
+        )
+
+
 @router.put(
     '/{store_id}/external-browser',
     response_model=ExternalBrowserBindResponse,
@@ -223,52 +275,64 @@ async def bind_store_external_browser(
 ):
     """Bind a local 127.0.0.1 CDP port to a Taobao/Tmall store."""
     _refuse_ai_bot(user)
-    store = await _require_taobao_store(db, store_id)
-    clean_host, clean_port = _validate_target(body.cdp_port, body.host)
-    probe = await probe_external_cdp(
-        clean_port,
-        host=clean_host,
-        expected_profile_dir=store_managed_profile_dir(store),
-        client=cdp_client,
-        ownership_inspector=ownership_inspector,
-    )
-    if probe.status == 'unsafe_endpoint':
-        raise HTTPException(
-            status_code=400,
-            detail=probe.error or 'Unsafe non-loopback CDP endpoint',
-        )
+    async with _EXTERNAL_BIND_LOCK:
+        store = await _require_taobao_store(db, store_id)
+        clean_host, clean_port = _validate_target(body.cdp_port, body.host)
+        await _refuse_binding_conflicts(db, store, clean_port, manager)
 
-    now = datetime.now(UTC).isoformat()
-    meta = build_external_cdp_meta(
-        ownership=probe.ownership.ownership,
-        pid=probe.ownership.pid,
-        user_data_dir=probe.ownership.user_data_dir,
-        bound_at=now,
-    )
-    store.external_cdp_port = clean_port
-    store.external_cdp_meta = json.dumps(meta, ensure_ascii=False)
-    store.updated_at = now
-    await db.commit()
-    await db.refresh(store)
-
-    attach_fn = getattr(manager, 'attach_external_session', None)
-    if callable(attach_fn):
-        attach_fn(
-            store.id,
+        probe = await probe_external_cdp(
             clean_port,
             host=clean_host,
-            alive=bool(
-                probe.alive and probe.is_cdp_browser and probe.ws_url_valid
-            ),
-            pid=meta['pid'],
-            user_data_dir=meta['user_data_dir'],
-            ownership=meta['ownership'],
-            bound_at=meta['bound_at'],
+            expected_profile_dir=store_managed_profile_dir(store),
+            client=cdp_client,
+            ownership_inspector=ownership_inspector,
         )
-    return ExternalBrowserBindResponse(
-        **_binding_payload(store, manager),
-        probe=_probe_to_response(probe),
-    )
+        if probe.status == 'unsafe_endpoint':
+            raise HTTPException(
+                status_code=400,
+                detail=probe.error or 'Unsafe non-loopback CDP endpoint',
+            )
+
+        now = datetime.now(UTC).isoformat()
+        meta = build_external_cdp_meta(
+            ownership=probe.ownership.ownership,
+            pid=probe.ownership.pid,
+            user_data_dir=probe.ownership.user_data_dir,
+            bound_at=now,
+        )
+        attach_fn = getattr(manager, 'attach_external_session', None)
+        if callable(attach_fn):
+            attached = attach_fn(
+                store.id,
+                clean_port,
+                host=clean_host,
+                alive=bool(
+                    probe.alive and probe.is_cdp_browser and probe.ws_url_valid
+                ),
+                pid=meta['pid'],
+                user_data_dir=meta['user_data_dir'],
+                ownership=meta['ownership'],
+                bound_at=meta['bound_at'],
+            )
+            if attached is False:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f'Cannot attach CDP port {clean_port} to store '
+                        f'"{store.name}": port or session conflict detected'
+                    ),
+                )
+
+        store.external_cdp_port = clean_port
+        store.external_cdp_meta = json.dumps(meta, ensure_ascii=False)
+        store.updated_at = now
+        await db.commit()
+        await db.refresh(store)
+
+        return ExternalBrowserBindResponse(
+            **_binding_payload(store, manager),
+            probe=_probe_to_response(probe),
+        )
 
 
 @router.delete(

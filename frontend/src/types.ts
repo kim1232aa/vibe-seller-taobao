@@ -133,6 +133,7 @@ export interface ExternalBrowserProbeResult {
     pid: number | null
     user_data_dir: string | null
     listen_address: string | null
+    non_loopback_warning?: boolean
     remote_allow_origins_warning: boolean
     checked_at: string
   }

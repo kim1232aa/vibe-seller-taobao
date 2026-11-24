@@ -489,6 +489,11 @@ export function StoreForm({
                   {t('stores.externalBrowser.profileDirLabel')}: {probeResult.ownership_detail.user_data_dir}
                 </div>
               )}
+              {probeResult.ownership_detail.non_loopback_warning && (
+                <div className="rounded bg-red-50 border border-red-200 p-1.5 text-[11px] text-red-700">
+                  {t('stores.externalBrowser.nonLoopbackWarning')}
+                </div>
+              )}
               {probeResult.ownership_detail.remote_allow_origins_warning && (
                 <div className="rounded bg-amber-50 border border-amber-200 p-1.5 text-[11px] text-amber-800">
                   {t('stores.externalBrowser.remoteAllowOriginsWarning')}

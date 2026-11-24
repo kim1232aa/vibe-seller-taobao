@@ -1,10 +1,4 @@
-"""Read-only CDP probing, ownership checks, and safety guards for external browsers.
-
-Enforces loopback-only ``127.0.0.1`` + ``ws://127.0.0.1:<port>/devtools/...``,
-read-only ``/json/version`` + ``/json/list`` probes (no cookies/navigation/
-``--remote-allow-origins``), no-kill/no-close external session lifecycle, and
-sanitized metadata (``pid``, ``user_data_dir``, ``bound_at``, ``ownership``).
-"""
+"""Read-only CDP probing, ownership checks, and safety guards for external browsers."""
 
 from __future__ import annotations
 
@@ -30,6 +24,7 @@ from app.config import LOCALHOST
 logger = logging.getLogger(__name__)
 
 LOOPBACK_HOST = LOCALHOST
+_STRICT_LOOPBACK_IPS = frozenset({'127.0.0.1', '::1', '::ffff:127.0.0.1'})
 _PORT_MIN, _PORT_MAX = 1, 65535
 _FORBIDDEN_ORIGIN_FLAG = '--remote-allow-origins'
 _ALLOWED_META_KEYS = frozenset({
@@ -110,6 +105,7 @@ class PortOwnershipInfo:
     user_data_dir: str | None = None
     listen_address: str | None = None
     non_loopback_only: bool = False
+    non_loopback_exposed: bool = False
     remote_allow_origins_warning: bool = False
     checked_at: str = ''
 
@@ -150,9 +146,8 @@ OwnershipInspector = Callable[
 
 
 def _valid_port(raw: Any) -> int | None:
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return None
-    return raw if _PORT_MIN <= raw <= _PORT_MAX else None
+    n = _clean_int(raw)
+    return n if n is not None and _PORT_MIN <= n <= _PORT_MAX else None
 
 
 def _clean_str(val: Any) -> str | None:
@@ -161,6 +156,10 @@ def _clean_str(val: Any) -> str | None:
 
 def _clean_int(val: Any) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _clean_owner(val: Any) -> po.PortOwner:
+    return val if val in _VALID_OWNERSHIP else 'unknown'
 
 
 def validate_loopback_host(host: Any) -> str:
@@ -188,15 +187,16 @@ def validate_cdp_ws_url(ws_url: Any, expected_port: int) -> str | None:
         port = p.port
     except ValueError:
         return None
-    ok = (
+    if (
         p.scheme == 'ws'
         and p.hostname == LOOPBACK_HOST
         and port == expected_port
         and p.username is None
         and p.password is None
         and p.path.startswith('/devtools/')
-    )
-    return raw if ok else None
+    ):
+        return raw
+    return None
 
 
 def _parse_http_url(url: str) -> tuple[str, str] | None:
@@ -222,10 +222,9 @@ def is_taobao_login_wall_url(url: str) -> bool:
     parsed = _parse_http_url(url)
     if not parsed:
         return False
-    host, path = parsed
     domains = (*TAOBAO_RELATED_DOMAINS, 'alibaba.com')
-    return taobao_auth.domain_matches(host, domains) and any(
-        m in path for m in ('/punish', '/captcha', '__x5sec', '/verify')
+    return taobao_auth.domain_matches(parsed[0], domains) and any(
+        m in parsed[1] for m in ('/punish', '/captcha', '__x5sec', '/verify')
     )
 
 
@@ -256,7 +255,6 @@ def is_taobao_store(store: Any) -> bool:
     """True when *store* targets Taobao or Tmall."""
     if store is None:
         return False
-    platforms: list[str] = []
     for attr in ('platform_countries', 'platforms'):
         raw = _clean_str(getattr(store, attr, None))
         if not raw:
@@ -266,11 +264,14 @@ def is_taobao_store(store: Any) -> bool:
         except (ValueError, TypeError):
             continue
         if attr == 'platform_countries' and isinstance(parsed, dict) and parsed:
-            platforms = [str(k).strip().lower() for k in parsed]
-            break
+            return bool(
+                _TAOBAO_PLATFORMS & {str(k).strip().lower() for k in parsed}
+            )
         if attr == 'platforms' and isinstance(parsed, list):
-            platforms = [str(p).strip().lower() for p in parsed]
-    return bool(_TAOBAO_PLATFORMS & set(platforms))
+            return bool(
+                _TAOBAO_PLATFORMS & {str(p).strip().lower() for p in parsed}
+            )
+    return False
 
 
 def sanitize_external_cdp_meta(raw: Any) -> dict[str, Any] | None:
@@ -286,11 +287,7 @@ def sanitize_external_cdp_meta(raw: Any) -> dict[str, Any] | None:
         'pid': _clean_int(raw.get('pid')),
         'user_data_dir': _clean_str(raw.get('user_data_dir')),
         'bound_at': _clean_str(raw.get('bound_at')),
-        'ownership': (
-            raw.get('ownership')
-            if raw.get('ownership') in _VALID_OWNERSHIP
-            else 'unknown'
-        ),
+        'ownership': _clean_owner(raw.get('ownership')),
     }
 
 
@@ -306,14 +303,15 @@ def build_external_cdp_meta(
         'pid': _clean_int(pid),
         'user_data_dir': _clean_str(user_data_dir),
         'bound_at': _clean_str(bound_at) or datetime.now(UTC).isoformat(),
-        'ownership': ownership if ownership in _VALID_OWNERSHIP else 'unknown',
+        'ownership': _clean_owner(ownership),
     }
 
 
 def assert_external_action_allowed(session: Any, action: str) -> None:
     """Guard against destructive actions on external browser sessions."""
-    if getattr(session, 'external', False) and (
-        action in EXTERNAL_FORBIDDEN_ACTIONS
+    if (
+        getattr(session, 'external', False)
+        and action in EXTERNAL_FORBIDDEN_ACTIONS
     ):
         raise ExternalBrowserSafetyError(
             f'Action {action!r} forbidden: {EXTERNAL_BROWSER_MANUAL_CLOSE_MSG}'
@@ -331,6 +329,19 @@ def _has_forbidden_origin_flag(argv: list[str]) -> bool:
     return False
 
 
+def _split_listener_ips(listeners: list[Any]) -> tuple[str | None, bool, bool]:
+    ips = [ip for c in listeners if (ip := getattr(c.laddr, 'ip', ''))]
+    non_lb = [ip for ip in ips if ip not in _STRICT_LOOPBACK_IPS]
+    lb = [ip for ip in ips if ip in _STRICT_LOOPBACK_IPS]
+    exposed = bool(non_lb)
+    addr = (
+        non_lb[0]
+        if exposed
+        else (LOOPBACK_HOST if LOOPBACK_HOST in lb else (lb[0] if lb else None))
+    )
+    return addr, exposed and not lb, exposed
+
+
 def _ownership_from_argv(
     argv: list[str],
     pid: int,
@@ -339,19 +350,33 @@ def _ownership_from_argv(
     expected_dir: Path | None,
     platform: str,
     now: str,
+    net_flags: tuple[bool, bool] = (False, False),
 ) -> PortOwnershipInfo:
+    only_nl, exposed = net_flags
     warn = _has_forbidden_origin_flag(argv)
     if po._switch(argv, po._PORT_SWITCH) != str(port):
-        return PortOwnershipInfo('unknown', pid, None, addr, False, warn, now)
+        return PortOwnershipInfo(
+            'unknown', pid, None, addr, only_nl, exposed, warn, now
+        )
     raw_dir = po._switch(argv, po._PROFILE_SWITCH)
     norm_dir = po._normalized_dir(raw_dir, platform)
-    owner: po.PortOwner = 'unknown'
-    if norm_dir is not None:
-        exp = (
-            po._normalized_dir(expected_dir, platform) if expected_dir else None
-        )
-        owner = 'mine' if (exp and norm_dir == exp) else 'other'
-    return PortOwnershipInfo(owner, pid, raw_dir, addr, False, warn, now)
+    exp = po._normalized_dir(expected_dir, platform) if expected_dir else None
+    owner: po.PortOwner = (
+        'unknown'
+        if norm_dir is None
+        else ('mine' if exp == norm_dir else 'other')
+    )
+    return PortOwnershipInfo(
+        owner, pid, raw_dir, addr, only_nl, exposed, warn, now
+    )
+
+
+def _port_listeners(conns: Any, port: int) -> list[Any]:
+    return [
+        c
+        for c in conns
+        if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port
+    ]
 
 
 def _inspect_scoped_processes(
@@ -364,14 +389,19 @@ def _inspect_scoped_processes(
             if po._switch(argv, po._PORT_SWITCH) != str(port):
                 continue
             conns = getattr(proc, 'net_connections', None) or proc.connections
-            local = [
-                c for c in conns(kind='tcp') if po._local_listener(c, port)
-            ]
-            if local:
-                addr = getattr(local[0].laddr, 'ip', None)
+            on_port = _port_listeners(conns(kind='tcp'), port)
+            if on_port:
+                addr, only_nl, exposed = _split_listener_ips(on_port)
                 matches.append(
                     _ownership_from_argv(
-                        argv, proc.pid, addr, port, expected_dir, platform, now
+                        argv,
+                        proc.pid,
+                        addr,
+                        port,
+                        expected_dir,
+                        platform,
+                        now,
+                        (only_nl, exposed),
                     )
                 )
         except po._ERRORS:
@@ -395,31 +425,24 @@ def _inspect_port_ownership_sync(
     except po._ERRORS:
         return PortOwnershipInfo(checked_at=now)
 
-    listeners = [
-        c
-        for c in all_tcp
-        if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port
-    ]
+    listeners = _port_listeners(all_tcp, port)
     if not listeners:
         return PortOwnershipInfo(checked_at=now)
-    local = [c for c in listeners if po._local_listener(c, port)]
-    if not local:
-        addr0 = getattr(listeners[0].laddr, 'ip', None)
+    addr, only_nl, exposed = _split_listener_ips(listeners)
+    pids = {c.pid for c in listeners}
+    pid = next(iter(pids)) if (len(pids) == 1 and None not in pids) else None
+    argv: list[str] | None = None
+    if pid is not None:
+        try:
+            argv = psutil.Process(pid).cmdline()
+        except po._ERRORS:
+            argv = None
+    if argv is None:
         return PortOwnershipInfo(
-            listen_address=addr0, non_loopback_only=True, checked_at=now
+            'unknown', pid, None, addr, only_nl, exposed, False, now
         )
-    ips = [getattr(c.laddr, 'ip', '') for c in local]
-    addr = LOOPBACK_HOST if LOOPBACK_HOST in ips else (ips[0] or None)
-    pids = {c.pid for c in local}
-    if len(pids) != 1 or None in pids:
-        return PortOwnershipInfo(listen_address=addr, checked_at=now)
-    pid = next(iter(pids))
-    try:
-        argv = psutil.Process(pid).cmdline()
-    except po._ERRORS:
-        return PortOwnershipInfo(pid=pid, listen_address=addr, checked_at=now)
     return _ownership_from_argv(
-        argv, pid, addr, port, expected_dir, platform, now
+        argv, pid, addr, port, expected_dir, platform, now, (only_nl, exposed)
     )
 
 
@@ -472,10 +495,8 @@ def _parse_page_targets(raw: Any) -> tuple[int, tuple[ExternalPageInfo, ...]]:
     for e in raw:
         if not isinstance(e, dict) or e.get('type', 'page') != 'page':
             continue
-        url, title = (
-            str(e.get('url') or '').strip(),
-            str(e.get('title') or '').strip(),
-        )
+        url = str(e.get('url') or '').strip()
+        title = str(e.get('title') or '').strip()
         total += 1
         if url and is_taobao_related_url(url):
             pages.append(
@@ -520,81 +541,50 @@ async def probe_external_cdp(
     ownership_inspector: OwnershipInspector | None = None,
 ) -> ExternalCdpProbeResult:
     """Read-only probe of ``http://127.0.0.1:<port>/json/version`` & ``/json/list``."""
-    clean_host, clean_port = (
-        validate_loopback_host(host),
-        validate_cdp_port(port),
-    )
+    h, p = validate_loopback_host(host), validate_cdp_port(port)
     own = await _run_ownership_inspector(
-        ownership_inspector, clean_port, expected_profile_dir
+        ownership_inspector, p, expected_profile_dir
     )
 
-    def _fail(
-        st: ProbeStatus,
-        err_msg: str,
-        alive: bool = False,
-        browser: str | None = None,
-        proto: str | None = None,
-    ) -> ExternalCdpProbeResult:
+    def _fail(st: ProbeStatus, msg: str, alive=False, br=None, pr=None):
         return ExternalCdpProbeResult(
-            clean_port,
-            clean_host,
-            alive,
-            False,
-            st,
-            own,
-            browser,
-            proto,
-            error=err_msg,
+            p, h, alive, False, st, own, br, pr, error=msg
         )
 
-    if own.non_loopback_only:
+    if own.non_loopback_only or own.non_loopback_exposed:
         return _fail(
             'unsafe_endpoint',
-            f'Port {clean_port} listens only on {own.listen_address!r}',
+            f'Port {p} listens on non-loopback address {own.listen_address!r}; '
+            'LAN access risk — only 127.0.0.1 allowed',
         )
 
-    base = f'http://{clean_host}:{clean_port}'
+    base = f'http://{h}:{p}'
     http = client or httpx.AsyncClient(
         timeout=timeout, follow_redirects=False, trust_env=False
     )
     try:
-        reached, ver, err = await _http_get_json(http, f'{base}/json/version')
-        if not reached:
-            return _fail('unreachable', err or f'Port {clean_port} unreachable')
-        browser, proto, bad, bad_err = _validate_version_payload(
-            ver, clean_port, err
-        )
+        ok, ver, err = await _http_get_json(http, f'{base}/json/version')
+        if not ok:
+            return _fail('unreachable', err or f'Port {p} unreachable')
+        br, pr, bad, bad_err = _validate_version_payload(ver, p, err)
         if bad is not None:
-            return _fail(bad, bad_err or '', True, browser, proto)
+            return _fail(bad, bad_err or '', True, br, pr)
         _ok, list_data, list_err = await _http_get_json(
             http, f'{base}/json/list'
         )
-        total, tb_pages = _parse_page_targets(list_data)
-        has_qn = any(p.is_seller_page and not p.is_login_wall for p in tb_pages)
-        login_wall = any(p.is_login_wall for p in tb_pages)
-        status: ProbeStatus = (
+        total, pages = _parse_page_targets(list_data)
+        has_qn = any(pg.is_seller_page and not pg.is_login_wall for pg in pages)
+        wall = any(pg.is_login_wall for pg in pages)
+        st: ProbeStatus = (
             'ready'
-            if (has_qn and not login_wall)
+            if (has_qn and not wall)
             else 'login_wall'
-            if login_wall
+            if wall
             else 'no_qianniu_page'
         )
-        return ExternalCdpProbeResult(
-            clean_port,
-            clean_host,
-            True,
-            True,
-            status,
-            own,
-            browser,
-            proto,
-            True,
-            total,
-            tb_pages,
-            has_qn,
-            login_wall,
-            list_err if list_data is None else None,
-        )
+        lerr = list_err if list_data is None else None
+        ok_args = (p, h, True, True, st, own, br, pr, True, total, pages)
+        return ExternalCdpProbeResult(*ok_args, has_qn, wall, lerr)
     finally:
         if client is None:
             await http.aclose()
@@ -631,6 +621,21 @@ class ExternalBrowserMixin:
     ) -> None:
         self._external_alive_checker = checker
 
+    def find_port_conflict_store(
+        self, store_id: str, cdp_port: int
+    ) -> tuple[str, Literal['managed', 'external']] | None:
+        """Return ``(other_store_id, kind)`` if another store owns *cdp_port*."""
+        for sid, info in self._active_sessions.items():
+            if sid != store_id and getattr(info, 'cdp_port', None) == cdp_port:
+                return sid, 'managed'
+        for sid, p_port in getattr(self, '_proxy_ports', {}).items():
+            if sid != store_id and p_port == cdp_port:
+                return sid, 'managed'
+        for sid, ext in self._external_sessions.items():
+            if sid != store_id and ext.cdp_port == cdp_port:
+                return sid, 'external'
+        return None
+
     def attach_external_session(
         self,
         store_id: str,
@@ -643,23 +648,27 @@ class ExternalBrowserMixin:
         ownership: po.PortOwner = 'unknown',
         bound_at: str | None = None,
     ) -> bool:
-        """Bind *cdp_port* externally; returns False when a managed session wins."""
+        """Bind *cdp_port* externally; False on managed or cross-store conflict."""
         h, p = validate_loopback_host(host), validate_cdp_port(cdp_port)
         if store_id in self._active_sessions:
             return False
-        own: po.PortOwner = (
-            ownership if ownership in _VALID_OWNERSHIP else 'unknown'
-        )
-        self._external_sessions[store_id] = ExternalBrowserBinding(
+        conflict = self.find_port_conflict_store(store_id, p)
+        if conflict is not None:
+            logger.warning(
+                'CDP :%s conflict for %s (owner=%s)', p, store_id, conflict
+            )
+            return False
+        binding = ExternalBrowserBinding(
             store_id,
             p,
             h,
             bool(alive),
             _clean_int(pid),
             _clean_str(user_data_dir),
-            own,
+            _clean_owner(ownership),
             _clean_str(bound_at),
         )
+        self._external_sessions[store_id] = binding
         return True
 
     def detach_external_session(
@@ -680,11 +689,8 @@ class ExternalBrowserMixin:
         ext = self.get_external_session(store_id)
         if ext is None:
             return None
-        ok = (
-            self._external_alive_checker(ext.cdp_port)
-            if self._external_alive_checker
-            else ext.alive
-        )
+        chk = self._external_alive_checker
+        ok = chk(ext.cdp_port) if chk else ext.alive
         return ext.cdp_port if ok else None
 
     def is_external_session(self, store_id: str) -> bool:
@@ -698,21 +704,17 @@ class ExternalBrowserMixin:
         return 'external' if self.is_external_session(store_id) else 'none'
 
     def _guard_stop_external(self, store: Any) -> dict[str, Any] | None:
-        """Refuse closing/killing/cleaning an external browser on stop_session."""
+        """Refuse closing/killing/cleaning an attached external browser."""
         sid = getattr(store, 'id', None)
-        if not isinstance(sid, str) or sid in self._active_sessions:
-            return None
         if (
-            sid not in self._external_sessions
-            and _valid_port(getattr(store, 'external_cdp_port', None)) is None
+            not isinstance(sid, str)
+            or sid in self._active_sessions
+            or sid not in self._external_sessions
         ):
             return None
         logger.info('Skipping stop_session for external store %s', sid)
-        return {
-            'stopped': False,
-            'external': True,
-            'message': EXTERNAL_BROWSER_MANUAL_CLOSE_MSG,
-        }
+        msg = EXTERNAL_BROWSER_MANUAL_CLOSE_MSG
+        return {'stopped': False, 'external': True, 'message': msg}
 
     async def refresh_external_session(
         self,
@@ -731,7 +733,8 @@ class ExternalBrowserMixin:
         port = _valid_port(getattr(store, 'external_cdp_port', None))
         if port is None:
             return self.is_external_session(sid)
-        if not is_taobao_store(store):
+        conflict = self.find_port_conflict_store(sid, port)
+        if not is_taobao_store(store) or conflict is not None:
             self._external_sessions.pop(sid, None)
             return False
 
@@ -742,10 +745,7 @@ class ExternalBrowserMixin:
             or {}
         )
         pid, user_dir = meta.get('pid'), meta.get('user_data_dir')
-        raw_own = meta.get('ownership')
-        owner: po.PortOwner = (
-            raw_own if raw_own in _VALID_OWNERSHIP else 'unknown'
-        )
+        owner = _clean_owner(meta.get('ownership'))
         if self._external_alive_checker is not None:
             alive = bool(self._external_alive_checker(port))
         else:
@@ -760,16 +760,14 @@ class ExternalBrowserMixin:
             user_dir = probe.ownership.user_data_dir or user_dir
             if probe.ownership.ownership != 'unknown':
                 owner = probe.ownership.ownership
-        self.attach_external_session(
-            sid,
-            port,
-            alive=alive,
-            pid=pid,
-            user_data_dir=user_dir,
-            ownership=owner,
-            bound_at=meta.get('bound_at'),
-        )
-        return alive
+        kw = {
+            'alive': alive,
+            'pid': pid,
+            'user_data_dir': user_dir,
+            'ownership': owner,
+            'bound_at': meta.get('bound_at'),
+        }
+        return bool(alive and self.attach_external_session(sid, port, **kw))
 
     async def load_persisted_external_sessions(
         self,
@@ -783,18 +781,14 @@ class ExternalBrowserMixin:
 
         stmt = select(Store).where(Store.external_cdp_port.is_not(None))
         loaded = 0
-        for store in (await db.execute(stmt)).scalars().all():
-            if _valid_port(
-                store.external_cdp_port
-            ) is None or not is_taobao_store(store):
+        for s in (await db.execute(stmt)).scalars().all():
+            if not _valid_port(s.external_cdp_port) or not is_taobao_store(s):
                 continue
             try:
                 await self.refresh_external_session(
-                    store,
-                    client=client,
-                    ownership_inspector=ownership_inspector,
+                    s, client=client, ownership_inspector=ownership_inspector
                 )
                 loaded += 1
             except Exception:
-                logger.debug('External CDP hydrate failed for %s', store.id)
+                logger.debug('External CDP hydrate failed for %s', s.id)
         return loaded

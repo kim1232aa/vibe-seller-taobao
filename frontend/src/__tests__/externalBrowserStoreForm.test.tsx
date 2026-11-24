@@ -165,4 +165,51 @@ describe('StoreForm external browser CDP section', () => {
     expect(await screen.findByText('外部浏览器，请手动关闭')).toBeTruthy()
     expect(onChanged).toHaveBeenCalledTimes(2)
   })
+
+  it('shows non-loopback LAN exposure warning when probe flags non_loopback_warning', async () => {
+    vi.mocked(api.post).mockResolvedValueOnce({
+      port: 9222,
+      host: '127.0.0.1',
+      alive: false,
+      is_cdp_browser: false,
+      status: 'unsafe_endpoint',
+      browser: null,
+      protocol_version: null,
+      ws_url_valid: false,
+      total_pages: 0,
+      taobao_pages: [],
+      has_qianniu_page: false,
+      login_wall_detected: false,
+      ownership: 'other',
+      ownership_detail: {
+        ownership: 'other',
+        pid: 4242,
+        user_data_dir: '/tmp/ext',
+        listen_address: '0.0.0.0',
+        non_loopback_warning: true,
+        remote_allow_origins_warning: false,
+        checked_at: '2026-11-24T00:00:00+00:00',
+      },
+      error: "Port 9222 listens on non-loopback address '0.0.0.0'",
+    })
+
+    render(
+      <I18nextProvider i18n={i18nZh}>
+        <StoreForm
+          mode="edit"
+          initialValues={taobaoStore}
+          onSubmit={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </I18nextProvider>
+    )
+
+    const input = screen.getByLabelText('接入已打开的浏览器（调试端口）')
+    fireEvent.change(input, { target: { value: '9222' } })
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+
+    expect(
+      await screen.findByText(/该端口监听在非回环地址/)
+    ).toBeTruthy()
+  })
 })

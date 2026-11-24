@@ -421,6 +421,91 @@ class TestPortOwnershipInspection:
         assert r_unk.ownership == 'unknown'
         assert r_unk.pid == 777
 
+    @pytest.mark.parametrize(
+        'listen_ips,expected_addr',
+        [
+            (['0.0.0.0'], '0.0.0.0'),
+            (['::'], '::'),
+            (['127.0.0.1', '192.168.1.5'], '192.168.1.5'),
+            (['192.168.1.5'], '192.168.1.5'),
+        ],
+    )
+    async def test_rejects_wildcard_and_dual_non_loopback_listeners(
+        self, listen_ips, expected_addr, tmp_path: Path, monkeypatch
+    ) -> None:
+        other_dir = (tmp_path / 'ext').resolve()
+        other_dir.mkdir()
+        monkeypatch.setattr(
+            psutil,
+            'net_connections',
+            lambda kind='tcp': [
+                SimpleNamespace(
+                    status=psutil.CONN_LISTEN,
+                    laddr=SimpleNamespace(ip=ip, port=9222),
+                    pid=777,
+                )
+                for ip in listen_ips
+            ],
+        )
+        monkeypatch.setattr(
+            psutil,
+            'Process',
+            lambda _pid: SimpleNamespace(
+                cmdline=lambda: [
+                    'chrome',
+                    '--remote-debugging-port=9222',
+                    f'--user-data-dir={other_dir}',
+                ]
+            ),
+        )
+        own = external_cdp._inspect_port_ownership_sync(9222, None, 'linux')
+        assert own.non_loopback_exposed is True
+        assert own.listen_address == expected_addr
+
+        never_called = FakeHttpClient({})
+        res = await external_cdp.probe_external_cdp(
+            9222,
+            client=never_called,
+            ownership_inspector=lambda _p, _d=None: own,
+        )
+        assert res.status == 'unsafe_endpoint'
+        assert res.is_cdp_browser is False
+        assert never_called.calls == []
+
+    def test_accepts_strict_loopback_dual_stack(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        other_dir = (tmp_path / 'ext').resolve()
+        other_dir.mkdir()
+        monkeypatch.setattr(
+            psutil,
+            'net_connections',
+            lambda kind='tcp': [
+                SimpleNamespace(
+                    status=psutil.CONN_LISTEN,
+                    laddr=SimpleNamespace(ip=ip, port=9222),
+                    pid=777,
+                )
+                for ip in ('127.0.0.1', '::1')
+            ],
+        )
+        monkeypatch.setattr(
+            psutil,
+            'Process',
+            lambda _pid: SimpleNamespace(
+                cmdline=lambda: [
+                    'chrome',
+                    '--remote-debugging-port=9222',
+                    f'--user-data-dir={other_dir}',
+                ]
+            ),
+        )
+        own = external_cdp._inspect_port_ownership_sync(9222, None, 'linux')
+        assert own.non_loopback_exposed is False
+        assert own.non_loopback_only is False
+        assert own.listen_address == '127.0.0.1'
+        assert own.ownership == 'other'
+
 
 class TestExternalBrowserRoutes:
     async def test_requires_auth(
@@ -601,6 +686,139 @@ class TestExternalBrowserRoutes:
             assert ubody['external_cdp_port'] is None
             assert '外部浏览器，请手动关闭' in ubody['message']
             assert mgr.get_cdp_port(tb.id) is None
+        finally:
+            app.dependency_overrides.pop(
+                ext_router.get_external_browser_manager, None
+            )
+            app.dependency_overrides.pop(
+                ext_router.get_external_cdp_client, None
+            )
+            app.dependency_overrides.pop(
+                ext_router.get_ownership_inspector, None
+            )
+
+    async def test_bind_conflict_returns_409_for_cross_store_and_managed_session(
+        self,
+        authenticated_client: httpx.AsyncClient,
+        async_db_session,
+    ) -> None:
+        from app.browser.base import BrowserSessionInfo  # noqa: PLC0415
+
+        store_a = await _mk_store(
+            async_db_session,
+            name='tb-shop-a',
+            platforms=['taobao'],
+            countries=['CN'],
+        )
+        store_b = await _mk_store(
+            async_db_session,
+            name='tb-shop-b',
+            platforms=['taobao'],
+            countries=['CN'],
+        )
+        store_c = await _mk_store(
+            async_db_session,
+            name='tb-shop-c',
+            platforms=['tmall'],
+            countries=['CN'],
+        )
+
+        mgr = BrowserManager()
+        client = FakeHttpClient({
+            'http://127.0.0.1:9222/json/version': _version_ok(9222),
+            'http://127.0.0.1:9222/json/list': FakeResp(200, []),
+            'http://127.0.0.1:9300/json/version': _version_ok(9300),
+            'http://127.0.0.1:9300/json/list': FakeResp(200, []),
+            'http://127.0.0.1:9225/json/version': _version_ok(9225),
+            'http://127.0.0.1:9225/json/list': FakeResp(200, []),
+        })
+        app.dependency_overrides[ext_router.get_external_browser_manager] = (
+            lambda: mgr
+        )
+        app.dependency_overrides[ext_router.get_external_cdp_client] = lambda: (
+            client
+        )
+        app.dependency_overrides[ext_router.get_ownership_inspector] = lambda: (
+            lambda _p, _d=None: _own('other')
+        )
+        try:
+            # 1. Store A binds 9222 -> 200
+            r_a = await authenticated_client.put(
+                f'/api/stores/{store_a.id}/external-browser',
+                json={'cdp_port': 9222},
+            )
+            assert r_a.status_code == 200
+            assert mgr.get_cdp_port(store_a.id) == 9222
+
+            # Idempotent re-bind by Store A on its own port -> 200
+            r_a2 = await authenticated_client.put(
+                f'/api/stores/{store_a.id}/external-browser',
+                json={'cdp_port': 9222},
+            )
+            assert r_a2.status_code == 200
+
+            # 2. Store B tries to bind Store A's port 9222 -> 409 naming Store A
+            r_b = await authenticated_client.put(
+                f'/api/stores/{store_b.id}/external-browser',
+                json={'cdp_port': 9222},
+            )
+            assert r_b.status_code == 409
+            assert 'tb-shop-a' in r_b.json()['detail']
+            await async_db_session.refresh(store_b)
+            assert store_b.external_cdp_port is None
+            assert mgr.get_cdp_port(store_b.id) is None
+
+            # 3. Store C has an active managed browser on 9300
+            mgr._active_sessions[store_c.id] = BrowserSessionInfo(cdp_port=9300)
+
+            # 3a. Store C itself trying to bind any external port -> 409
+            r_c_self = await authenticated_client.put(
+                f'/api/stores/{store_c.id}/external-browser',
+                json={'cdp_port': 9225},
+            )
+            assert r_c_self.status_code == 409
+            await async_db_session.refresh(store_c)
+            assert store_c.external_cdp_port is None
+
+            # 3b. Store B trying to bind Store C's managed port 9300 -> 409
+            r_b_managed = await authenticated_client.put(
+                f'/api/stores/{store_b.id}/external-browser',
+                json={'cdp_port': 9300},
+            )
+            assert r_b_managed.status_code == 409
+            assert 'tb-shop-c' in r_b_managed.json()['detail']
+            await async_db_session.refresh(store_b)
+            assert store_b.external_cdp_port is None
+
+            # 4. Wildcard 0.0.0.0 listener -> probe warns & PUT returns 400
+            app.dependency_overrides[ext_router.get_ownership_inspector] = (
+                lambda: (
+                    lambda _p, _d=None: external_cdp.PortOwnershipInfo(
+                        ownership='other',
+                        pid=4242,
+                        user_data_dir='/tmp/ext',
+                        listen_address='0.0.0.0',
+                        non_loopback_only=True,
+                        non_loopback_exposed=True,
+                        checked_at='2026-11-24T00:00:00+00:00',
+                    )
+                )
+            )
+            r_probe_nl = await authenticated_client.post(
+                f'/api/stores/{store_b.id}/external-browser/probe',
+                json={'cdp_port': 9225},
+            )
+            assert r_probe_nl.status_code == 200
+            assert r_probe_nl.json()['status'] == 'unsafe_endpoint'
+            assert (
+                r_probe_nl.json()['ownership_detail']['non_loopback_warning']
+                is True
+            )
+            r_bind_nl = await authenticated_client.put(
+                f'/api/stores/{store_b.id}/external-browser',
+                json={'cdp_port': 9225},
+            )
+            assert r_bind_nl.status_code == 400
         finally:
             app.dependency_overrides.pop(
                 ext_router.get_external_browser_manager, None

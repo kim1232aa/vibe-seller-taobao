@@ -87,6 +87,50 @@ class TestBrowserManagerExternalSessions:
         assert mgr.get_external_session('s1') is None
         assert 's1' not in mgr._external_sessions
 
+    def test_cross_store_same_port_refused_in_manager(self) -> None:
+        mgr = BrowserManager()
+        assert mgr.attach_external_session('store-a', 9222, alive=True) is True
+        # Second store cannot attach the same external port
+        assert mgr.attach_external_session('store-b', 9222, alive=True) is False
+        assert mgr.get_cdp_port('store-a') == 9222
+        assert mgr.get_cdp_port('store-b') is None
+        assert mgr.find_port_conflict_store('store-b', 9222) == (
+            'store-a',
+            'external',
+        )
+
+        # Another store cannot attach a port used by store-c's managed browser
+        mgr._active_sessions['store-c'] = BrowserSessionInfo(cdp_port=9300)
+        assert mgr.attach_external_session('store-b', 9300, alive=True) is False
+        assert mgr.find_port_conflict_store('store-b', 9300) == (
+            'store-c',
+            'managed',
+        )
+
+        # Detaching store-a frees port 9222 for store-b
+        mgr.detach_external_session('store-a')
+        assert mgr.attach_external_session('store-b', 9222, alive=True) is True
+        assert mgr.get_cdp_port('store-b') == 9222
+
+    async def test_stop_session_unattached_persisted_port_allows_normal_cleanup(
+        self,
+    ) -> None:
+        """P2-3: _guard_stop_external only triggers for active _external_sessions."""
+        mgr = BrowserManager()
+        store = _make_store_obj('s-unattached', 'tb-u', external_cdp_port=9222)
+        fake_db = mock.AsyncMock()
+        fake_db.execute = mock.AsyncMock(
+            return_value=mock.MagicMock(
+                scalar_one_or_none=mock.MagicMock(return_value=None)
+            )
+        )
+        with mock.patch(
+            'app.browser.manager.remove_browser_use_wrapper'
+        ) as rm_wrap:
+            res = await mgr.stop_session(store, fake_db)
+        assert res is None
+        rm_wrap.assert_called_once_with('tb-u', 's-unattached')
+
     async def test_stop_session_never_closes_or_kills_external_browser(
         self,
     ) -> None:
@@ -291,3 +335,141 @@ class TestWorkbenchExternalSessionWiring:
         assert opened is not None
         assert isinstance(opened.session, VerifiedSession)
         assert opened.session.external is False
+
+    async def test_wiring_invokes_assert_external_action_allowed_on_external_transport(
+        self, async_db_session
+    ) -> None:
+        from app.main_3_4 import wiring  # noqa: PLC0415
+        from app.main_3_4.sucai_transport import (  # noqa: PLC0415
+            SucaiWritebackTransport,
+        )
+
+        store = _make_store_obj('s-wire-ext', 'wire-tb', external_cdp_port=9222)
+        async_db_session.add(store)
+        await async_db_session.commit()
+
+        mgr = BrowserManager()
+        mgr.set_external_alive_checker(lambda p: p == 9222)
+        ctx = FakeContext(cookies_list=_LOGGED_IN_COOKIES)
+        page = FakePage(
+            context=ctx,
+            eval_handler=lambda s: (
+                {
+                    'href': 'https://myseller.taobao.com/home.htm/SellManage/all_sucai',
+                    'has_login_form': False,
+                    'has_login_text': False,
+                }
+                if 'has_login_form' in s
+                else ''
+            ),
+        )
+        drv = CdpSucaiDriver(page, owns_page=True, settle_timeout_ms=0)
+
+        seen_actions: list[str] = []
+        orig = external_cdp.assert_external_action_allowed
+
+        def _spy(sess, action):
+            seen_actions.append(action)
+            return orig(sess, action)
+
+        closers: list = []
+        with mock.patch.object(
+            external_cdp, 'assert_external_action_allowed', side_effect=_spy
+        ):
+            contract = await wiring.get_writeback_contract(
+                store_id=store.id,
+                db=async_db_session,
+                manager=mgr,
+                connector=lambda _p: drv,
+                _closers=closers,
+            )
+            assert isinstance(contract.transport, SucaiWritebackTransport)
+            assert type(contract.transport) is not SucaiWritebackTransport
+            await contract.transport.read_item_snapshot(store.id, '100001')
+            await contract.transport.reload_and_read_snapshot(
+                store.id, '100001'
+            )
+            for close in closers:
+                await close()
+
+        assert seen_actions == [
+            'open_tab',
+            'navigate_own_tab',
+            'reload_own_tab',
+            'close_own_tab',
+        ]
+
+    async def test_keepalive_tick_skips_external_browser_without_aborting_tick(
+        self, async_db_session, tmp_path, monkeypatch
+    ) -> None:
+        """P2-2: external browser store must not raise OSError or skip later stores."""
+        from datetime import UTC, datetime  # noqa: PLC0415
+
+        from app.scheduler import taobao_keepalive as tk  # noqa: PLC0415
+
+        monkeypatch.setattr(tk, '_KEEPALIVE_DIR', tmp_path / 'keepalive')
+
+        ext_store = _make_store_obj(
+            'store-01-ext', 'ext-tb', external_cdp_port=9222
+        )
+        mgd_store = _make_store_obj('store-02-mgd', 'mgd-tb')
+        async_db_session.add_all([ext_store, mgd_store])
+        await async_db_session.commit()
+
+        mgr = BrowserManager()
+        mgr.attach_external_session(ext_store.id, 9222, alive=True)
+        mgr._active_sessions[mgd_store.id] = BrowserSessionInfo(cdp_port=9300)
+
+        opened_tabs: list[str] = []
+
+        async def _fake_open_keepalive_tab(store_id: str, url: str):
+            opened_tabs.append(store_id)
+            if store_id == mgd_store.id:
+
+                async def _send(method, params):
+                    return {
+                        'result': {
+                            'value': {'href': url, 'readyState': 'complete'}
+                        }
+                    }
+
+                async def _close():
+                    return None
+
+                return _send, _close
+            return None
+
+        monkeypatch.setattr(mgr, 'open_keepalive_tab', _fake_open_keepalive_tab)
+        monkeypatch.setattr('app.browser.manager.browser_manager', mgr)
+
+        class _DbCtx:
+            async def __aenter__(self):
+                return async_db_session
+
+            async def __aexit__(self, *a):
+                return False
+
+        monkeypatch.setattr('app.database.async_session', lambda: _DbCtx())
+        # Force both stores due in this single tick and avoid sleep/cookie I/O.
+        monkeypatch.setattr(tk, 'slot_due', lambda *_a, **_kw: True)
+        monkeypatch.setattr(
+            tk, 'check_store_login', mock.AsyncMock(return_value=False)
+        )
+        monkeypatch.setattr(
+            tk.cookie_vault, 'CookieVault', lambda *_a, **_kw: None
+        )
+
+        # Should process both stores cleanly: ext_store skipped without OSError,
+        # mgd_store still runs keepalive in the same tick!
+        orig_sweep = tk.sweep_due_stores
+        now = datetime(2026, 11, 24, 10, 0, 10, tzinfo=UTC)
+
+        async def _sweep_now(*args, **kwargs):
+            kwargs['now'] = now
+            return await orig_sweep(*args, **kwargs)
+
+        monkeypatch.setattr(tk, 'sweep_due_stores', _sweep_now)
+
+        count = await tk.keepalive_tick(timezone=UTC)
+        assert count == 2
+        assert opened_tabs == [mgd_store.id]

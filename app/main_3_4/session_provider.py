@@ -309,6 +309,12 @@ async def resolve_session_for_store(
         return None, None
 
     async def _cleanup() -> None:
+        if opened.session.external:
+            from app.browser.external_cdp import (  # noqa: PLC0415
+                assert_external_action_allowed,
+            )
+
+            assert_external_action_allowed(opened.session, 'close_own_tab')
         await _safe_close_driver(opened.driver)
 
     return opened, _cleanup
