@@ -2,14 +2,64 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import type {
-  ExternalBrowserBindResult,
   ExternalBrowserMeta,
   ExternalBrowserOwnership,
-  ExternalBrowserProbeResult,
   Store,
   ZiniaoAccount,
   ZiniaoBrowserProfile,
 } from '../types'
+
+type ExternalBrowserProbeStatus =
+  | 'ready'
+  | 'login_wall'
+  | 'no_qianniu_page'
+  | 'not_browser'
+  | 'unreachable'
+  | 'unsafe_endpoint'
+
+interface ExternalBrowserPage {
+  title: string
+  url: string
+  is_seller_page: boolean
+  is_login_wall: boolean
+}
+
+export interface ExternalBrowserProbeResult {
+  port: number
+  host: string
+  alive: boolean
+  is_cdp_browser: boolean
+  status: ExternalBrowserProbeStatus
+  browser: string | null
+  protocol_version: string | null
+  ws_url_valid: boolean
+  total_pages: number
+  taobao_pages: ExternalBrowserPage[]
+  has_qianniu_page: boolean
+  login_wall_detected: boolean
+  ownership: ExternalBrowserOwnership
+  ownership_detail: {
+    ownership: ExternalBrowserOwnership
+    pid: number | null
+    user_data_dir: string | null
+    listen_address: string | null
+    non_loopback_warning?: boolean
+    remote_allow_origins_warning: boolean
+    checked_at: string
+  }
+  error: string | null
+}
+
+interface ExternalBrowserBindResult {
+  store_id: string
+  external_cdp_port: number | null
+  host: string | null
+  ownership: ExternalBrowserOwnership
+  meta: ExternalBrowserMeta | null
+  active_session_source: 'managed' | 'external' | 'none'
+  shadowed_by_managed: boolean
+  probe: ExternalBrowserProbeResult
+}
 
 interface StoreFormProps {
   mode: 'create' | 'edit'

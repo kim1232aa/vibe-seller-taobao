@@ -658,7 +658,7 @@ class ExternalBrowserMixin:
                 'CDP :%s conflict for %s (owner=%s)', p, store_id, conflict
             )
             return False
-        binding = ExternalBrowserBinding(
+        self._external_sessions[store_id] = ExternalBrowserBinding(
             store_id,
             p,
             h,
@@ -668,7 +668,6 @@ class ExternalBrowserMixin:
             _clean_owner(ownership),
             _clean_str(bound_at),
         )
-        self._external_sessions[store_id] = binding
         return True
 
     def detach_external_session(
@@ -713,8 +712,11 @@ class ExternalBrowserMixin:
         ):
             return None
         logger.info('Skipping stop_session for external store %s', sid)
-        msg = EXTERNAL_BROWSER_MANUAL_CLOSE_MSG
-        return {'stopped': False, 'external': True, 'message': msg}
+        return {
+            'stopped': False,
+            'external': True,
+            'message': EXTERNAL_BROWSER_MANUAL_CLOSE_MSG,
+        }
 
     async def refresh_external_session(
         self,
@@ -767,7 +769,11 @@ class ExternalBrowserMixin:
             'ownership': owner,
             'bound_at': meta.get('bound_at'),
         }
-        return bool(alive and self.attach_external_session(sid, port, **kw))
+        if not alive:
+            if sid in self._external_sessions:
+                self.attach_external_session(sid, port, **kw)
+            return False
+        return bool(self.attach_external_session(sid, port, **kw))
 
     async def load_persisted_external_sessions(
         self,

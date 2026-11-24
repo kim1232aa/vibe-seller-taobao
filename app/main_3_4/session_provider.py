@@ -278,6 +278,12 @@ def make_session_provider(
             )
             if port is None:
                 return None
+            is_ext_fn = getattr(manager, 'is_external_session', None)
+            if (
+                callable(is_ext_fn)
+                and bool(is_ext_fn(store_id)) != opened.session.external
+            ):
+                return None
         if not await is_driver_logged_in(
             opened.driver, platform_id=platform_id
         ):

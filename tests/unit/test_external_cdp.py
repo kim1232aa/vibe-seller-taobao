@@ -844,6 +844,15 @@ def test_database_migration_adds_external_cdp_columns_idempotently() -> None:
         conn.execute(text('CREATE TABLE users (id TEXT PRIMARY KEY)'))
         conn.execute(text('CREATE TABLE wecom_bots (id TEXT PRIMARY KEY)'))
         conn.execute(text('CREATE TABLE email_accounts (id TEXT PRIMARY KEY)'))
+        # M34/M35 (merged before M38) also ALTER these two tables on boot.
+        conn.execute(text('CREATE TABLE main_3_4_items (id TEXT PRIMARY KEY)'))
+        conn.execute(
+            text(
+                'CREATE TABLE main_3_4_candidates ('
+                'candidate_id TEXT PRIMARY KEY, item_id TEXT, image_path TEXT,'
+                ' generation_note TEXT)'
+            )
+        )
         _ensure_added_columns(conn)
         _ensure_added_columns(conn)  # idempotent second run
         cols = {

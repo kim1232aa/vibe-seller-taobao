@@ -187,6 +187,30 @@ class TestBrowserManagerExternalSessions:
         assert stopped == 0
         assert mgr.get_cdp_port('s-ext') == 9222
 
+    async def test_refresh_clears_stale_alive_when_external_browser_dies(
+        self,
+    ) -> None:
+        store = _make_store_obj('s-die', 'die-tb', external_cdp_port=9226)
+        mgr = BrowserManager()
+        assert mgr.attach_external_session(store.id, 9226, alive=True) is True
+        assert mgr.get_cdp_port(store.id) == 9226
+
+        class _DeadClient:
+            async def get(self, _url: str):
+                raise OSError('connection refused')
+
+        ok = await mgr.refresh_external_session(
+            store,
+            client=_DeadClient(),
+            ownership_inspector=lambda _p, _d=None: (
+                external_cdp.PortOwnershipInfo(ownership='unknown')
+            ),
+        )
+        assert ok is False
+        assert mgr.get_cdp_port(store.id) is None
+        assert mgr.is_external_session(store.id) is False
+        assert mgr.active_session_source(store.id) == 'none'
+
     async def test_refresh_and_startup_hydration_from_db(
         self, async_db_session
     ) -> None:
@@ -339,10 +363,23 @@ class TestWorkbenchExternalSessionWiring:
     async def test_wiring_invokes_assert_external_action_allowed_on_external_transport(
         self, async_db_session
     ) -> None:
+        from app.browser.external_writeback import (  # noqa: PLC0415
+            ExternalWriteRefusedTransport,
+        )
         from app.main_3_4 import wiring  # noqa: PLC0415
         from app.main_3_4.sucai_transport import (  # noqa: PLC0415
             SucaiWritebackTransport,
+            assert_writeback_transport_protocol,
         )
+        from app.main_3_4.writeback import (  # noqa: PLC0415
+            WritebackGate,
+            WritebackGateCode,
+        )
+        from app.taobao_publish.submit_contract import (  # noqa: PLC0415
+            GateResolution,
+        )
+
+        assert_writeback_transport_protocol(ExternalWriteRefusedTransport)
 
         store = _make_store_obj('s-wire-ext', 'wire-tb', external_cdp_port=9222)
         async_db_session.add(store)
@@ -383,12 +420,45 @@ class TestWorkbenchExternalSessionWiring:
                 connector=lambda _p: drv,
                 _closers=closers,
             )
-            assert isinstance(contract.transport, SucaiWritebackTransport)
-            assert type(contract.transport) is not SucaiWritebackTransport
+            assert isinstance(contract.transport, ExternalWriteRefusedTransport)
+            assert not isinstance(contract.transport, SucaiWritebackTransport)
             await contract.transport.read_item_snapshot(store.id, '100001')
             await contract.transport.reload_and_read_snapshot(
                 store.id, '100001'
             )
+            sess = VerifiedSession(
+                store_id=store.id,
+                store_name=store.name,
+                is_logged_in=True,
+                verified_route='qianniu_all_sucai_v1',
+                external=True,
+            )
+            single_gate = await contract.transport.write_main_3_4(
+                store.id, '100001', '/tmp/1_100001_1.jpg', sess
+            )
+            assert isinstance(single_gate, WritebackGate)
+            assert single_gate.code == WritebackGateCode.STORE_MISMATCH
+            assert single_gate.resolution == GateResolution.HUMAN_REQUIRED
+
+            many_out = await contract.transport.write_main_3_4_many(
+                store.id,
+                '100001',
+                ['/tmp/1_100001_2.jpg', '/tmp/1_100001_4.jpg'],
+                sess,
+                slot_indices=[2, 4],
+            )
+            assert isinstance(many_out.result, WritebackGate)
+            assert many_out.result.code == WritebackGateCode.STORE_MISMATCH
+            assert many_out.result.resolution == GateResolution.HUMAN_REQUIRED
+
+            scan_drv = await wiring.get_scan_driver(
+                store_id=store.id,
+                db=async_db_session,
+                manager=mgr,
+                connector=lambda _p: drv,
+                _closers=closers,
+            )
+            assert scan_drv is drv
             for close in closers:
                 await close()
 
@@ -396,8 +466,401 @@ class TestWorkbenchExternalSessionWiring:
             'open_tab',
             'navigate_own_tab',
             'reload_own_tab',
+            'upload_file',
+            'upload_file',
+            'open_tab',
+            'close_own_tab',
             'close_own_tab',
         ]
+
+    async def test_external_writeback_refuses_multi_slot_without_false_lock_even_with_minimal_manager(
+        self, async_db_session
+    ) -> None:
+        from app.browser.external_writeback import (  # noqa: PLC0415
+            EXTERNAL_WRITE_IDENTITY_UNVERIFIED,
+            ExternalWriteRefusedTransport,
+        )
+        from app.main_3_4 import wiring  # noqa: PLC0415
+        from app.main_3_4.state import (  # noqa: PLC0415
+            HumanDecision,
+            ItemStateSnapshot,
+            WorkbenchItemStatus,
+        )
+        from app.main_3_4.writeback import (  # noqa: PLC0415
+            ExpectedSlotImage,
+            ReadbackStatus,
+            WritebackGateCode,
+            WritebackRequest,
+            WritebackSlotTarget,
+            WriteMode,
+            execute_readback,
+            execute_writeback,
+        )
+        from app.taobao_publish.submit_contract import (  # noqa: PLC0415
+            GateResolution,
+        )
+        from tests.unit.test_main_3_4_wiring_helpers import (  # noqa: PLC0415
+            CDN_BASE,
+            ITEM_1,
+            make_writeback_cdp_driver,
+        )
+
+        store = _make_store_obj(
+            's-ext-min', 'ext-min-tb', external_cdp_port=9222
+        )
+        async_db_session.add(store)
+        await async_db_session.commit()
+
+        # Minimal manager without build_writeback_transport must STILL fail
+        # closed (never fall back to plain SucaiWritebackTransport).
+        class _MinimalExternalManager:
+            def get_cdp_port(self, store_id: str) -> int | None:
+                return 9222 if store_id == store.id else None
+
+            def is_external_session(self, store_id: str) -> bool:
+                return store_id == store.id
+
+        drv, page, chooser = make_writeback_cdp_driver(
+            item_id=ITEM_1,
+            uploaded_src=f'{CDN_BASE}/O1CN01slot1_!!{ITEM_1}.jpg',
+            empty_after=4,
+        )
+        closers: list = []
+        contract = await wiring.get_writeback_contract(
+            store_id=store.id,
+            db=async_db_session,
+            manager=_MinimalExternalManager(),
+            connector=lambda _p: drv,
+            _closers=closers,
+        )
+        assert isinstance(contract.transport, ExternalWriteRefusedTransport)
+
+        req = WritebackRequest(
+            store_id=store.id,
+            store_name=store.name,
+            item_id=ITEM_1,
+            candidate_id='cand-2',
+            candidate_image_path=f'/tmp/1_{ITEM_1}_2.jpg',
+            state=ItemStateSnapshot(
+                status=WorkbenchItemStatus.PENDING_WRITEBACK,
+                human_decision=HumanDecision.APPROVE,
+            ),
+            candidate_image_paths=(
+                f'/tmp/1_{ITEM_1}_2.jpg',
+                f'/tmp/1_{ITEM_1}_4.jpg',
+            ),
+            slot_targets=(
+                WritebackSlotTarget(
+                    slot_index=2,
+                    candidate_id='cand-2',
+                    image_path=f'/tmp/1_{ITEM_1}_2.jpg',
+                ),
+                WritebackSlotTarget(
+                    slot_index=4,
+                    candidate_id='cand-4',
+                    image_path=f'/tmp/1_{ITEM_1}_4.jpg',
+                ),
+            ),
+        )
+        outcome = await execute_writeback(req, contract)
+        assert outcome.resolution == GateResolution.HUMAN_REQUIRED
+        assert outcome.gate is not None
+        assert outcome.gate.code == WritebackGateCode.STORE_MISMATCH
+        assert EXTERNAL_WRITE_IDENTITY_UNVERIFIED in outcome.gate.detail
+        assert '第2格' in outcome.gate.detail and '第4格' in outcome.gate.detail
+        assert outcome.write_mode == WriteMode.MANY.value
+        assert outcome.readback_status == ReadbackStatus.NOT_RUN
+        assert outcome.item_status == WorkbenchItemStatus.PENDING_WRITEBACK
+        assert outcome.auto_reupload_allowed is True
+        assert contract._readback_locked_items == set()
+        assert chooser.files == []
+        assert page.row_clicks == []
+        assert 'reload' not in page.events
+
+        # Own-tab readback reload still works for manually published images
+        # without falsely triggering READBACK_MISMATCH_LOCKED.
+        rb_req = WritebackRequest(
+            store_id=store.id,
+            store_name=store.name,
+            item_id=ITEM_1,
+            candidate_id='cand-1',
+            candidate_image_path=f'/tmp/1_{ITEM_1}_1.jpg',
+            state=ItemStateSnapshot(
+                status=WorkbenchItemStatus.PENDING_PUBLISH,
+                human_decision=HumanDecision.APPROVE,
+            ),
+        )
+        rb_outcome = await execute_readback(
+            rb_req,
+            contract,
+            before_snapshot=outcome.before_snapshot,
+            expected_slots=(
+                ExpectedSlotImage(
+                    slot_index=1,
+                    expected_url=f'{CDN_BASE}/O1CN01slot1_!!{ITEM_1}.jpg',
+                    expected_image_id='img-1',
+                    candidate_id='cand-1',
+                    local_path=f'/tmp/1_{ITEM_1}_1.jpg',
+                ),
+            ),
+        )
+        assert rb_outcome.resolution == GateResolution.RESOLVED
+        assert rb_outcome.readback_status == ReadbackStatus.MATCHED
+        assert rb_outcome.item_status == WorkbenchItemStatus.DONE
+        assert rb_outcome.after_snapshot is not None
+        assert rb_outcome.after_snapshot.reloaded is True
+        assert 'reload' in page.events
+        assert contract._readback_locked_items == set()
+
+        for close in closers:
+            await close()
+        assert page.closed is True
+
+    async def test_managed_session_writeback_still_executes_normally(
+        self, async_db_session
+    ) -> None:
+        from app.main_3_4 import wiring  # noqa: PLC0415
+        from app.main_3_4.state import (  # noqa: PLC0415
+            HumanDecision,
+            ItemStateSnapshot,
+            WorkbenchItemStatus,
+        )
+        from app.main_3_4.sucai_transport import (  # noqa: PLC0415
+            SucaiWritebackTransport,
+        )
+        from app.main_3_4.writeback import (  # noqa: PLC0415
+            ReadbackStatus,
+            WritebackRequest,
+            execute_writeback,
+        )
+        from app.taobao_publish.submit_contract import (  # noqa: PLC0415
+            GateResolution,
+        )
+        from tests.unit.test_main_3_4_wiring_helpers import (  # noqa: PLC0415
+            ITEM_1,
+            make_writeback_cdp_driver,
+        )
+
+        store = _make_store_obj('s-mgd-wb', 'mgd-wb-tb')
+        async_db_session.add(store)
+        await async_db_session.commit()
+
+        mgr = BrowserManager()
+        mgr._active_sessions[store.id] = BrowserSessionInfo(cdp_port=9302)
+        drv, page, chooser = make_writeback_cdp_driver(item_id=ITEM_1)
+
+        closers: list = []
+        contract = await wiring.get_writeback_contract(
+            store_id=store.id,
+            db=async_db_session,
+            manager=mgr,
+            connector=lambda _p: drv,
+            _closers=closers,
+        )
+        assert type(contract.transport) is SucaiWritebackTransport
+
+        req = WritebackRequest(
+            store_id=store.id,
+            store_name=store.name,
+            item_id=ITEM_1,
+            candidate_id='cand-1',
+            candidate_image_path=f'/tmp/1_{ITEM_1}_1.jpg',
+            state=ItemStateSnapshot(
+                status=WorkbenchItemStatus.PENDING_WRITEBACK,
+                human_decision=HumanDecision.APPROVE,
+            ),
+        )
+        outcome = await execute_writeback(req, contract)
+        assert outcome.resolution == GateResolution.RESOLVED
+        assert outcome.item_status == WorkbenchItemStatus.DONE
+        assert outcome.readback_status == ReadbackStatus.MATCHED
+        assert chooser.files == [f'/tmp/1_{ITEM_1}_1.jpg']
+        assert 'reload' in page.events
+        for close in closers:
+            await close()
+        assert page.closed is True
+
+    async def test_router_writeback_external_refuses_and_readback_succeeds_offline(
+        self, authenticated_client, async_db_session, tmp_path, monkeypatch
+    ) -> None:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        from app.main import app  # noqa: PLC0415
+        from app.main_3_4 import repository as repo, wiring  # noqa: PLC0415
+        from app.main_3_4.state import WorkbenchItemStatus  # noqa: PLC0415
+        from app.models.main_3_4 import (  # noqa: PLC0415
+            Main34Candidate,
+            Main34Item,
+            Main34Writeback,
+        )
+        from tests.unit.test_main_3_4_wiring_helpers import (  # noqa: PLC0415
+            CDN_BASE,
+            ITEM_1,
+            make_writeback_cdp_driver,
+        )
+
+        ws_root = tmp_path / 'ws'
+        (ws_root / 'main_3_4' / 'router-ext-tb').mkdir(
+            parents=True, exist_ok=True
+        )
+        monkeypatch.setattr(repo, 'VIBE_SELLER_DIR', ws_root)
+
+        store = _make_store_obj(
+            's-rtr-ext', 'router-ext-tb', external_cdp_port=9222
+        )
+        async_db_session.add(store)
+        await async_db_session.flush()
+
+        item = Main34Item(
+            store_id=store.id,
+            item_id=ITEM_1,
+            title='External Item',
+            source_images=json.dumps([f'{CDN_BASE}/src_1.jpg']),
+            current_3_4_images='[]',
+            status=WorkbenchItemStatus.PENDING_WRITEBACK.value,
+        )
+        async_db_session.add(item)
+        await async_db_session.flush()
+
+        img_path = ws_root / 'main_3_4' / 'router-ext-tb' / f'1_{ITEM_1}_1.jpg'
+        img_path.write_bytes(b'jpeg-slot-1')
+        cand = Main34Candidate(
+            workbench_item_id=item.id,
+            store_id=store.id,
+            item_id=ITEM_1,
+            image_path=str(img_path),
+            reference_images=json.dumps([f'{CDN_BASE}/src_1.jpg']),
+            ai_review=json.dumps({'verdict': 'pass'}),
+            human_review=json.dumps({'decision': 'approve', 'note': 'ok'}),
+        )
+        async_db_session.add(cand)
+        await async_db_session.commit()
+
+        mgr = BrowserManager()
+        mgr.set_external_alive_checker(lambda p: p == 9222)
+        mgr.attach_external_session(store.id, 9222, alive=True)
+        user_tab = FakePage(url='https://myseller.taobao.com/home.htm')
+        drv, own_page, chooser = make_writeback_cdp_driver(
+            item_id=ITEM_1,
+            uploaded_src=f'{CDN_BASE}/O1CN01slot1_!!{ITEM_1}.jpg',
+        )
+        own_page.context.pages = [user_tab, own_page]
+
+        app.dependency_overrides[wiring.get_browser_manager] = lambda: mgr
+        app.dependency_overrides[wiring.get_session_connector] = lambda: (
+            lambda _port: drv
+        )
+        try:
+            wb_resp = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/writeback',
+                json={'candidate_id': cand.candidate_id},
+            )
+            assert wb_resp.status_code == 200, wb_resp.text
+            wb_body = wb_resp.json()
+            assert wb_body['gate_resolution'] == 'human_required'
+            assert wb_body['gate']['code'] == 'store_mismatch'
+            assert wb_body['readback_status'] == 'not_run'
+            assert wb_body['auto_reupload_allowed'] is True
+            assert chooser.files == []
+            assert own_page.row_clicks == []
+            assert own_page.closed is True
+            assert user_tab.closed is False
+
+            rows = list(
+                (
+                    await async_db_session.execute(
+                        select(Main34Writeback).where(
+                            Main34Writeback.workbench_item_id == item.id
+                        )
+                    )
+                ).scalars()
+            )
+            assert len(rows) == 1
+            assert rows[0].status == 'pending_writeback'
+            assert rows[0].gate_code == 'store_mismatch'
+
+            # Re-open fresh own-tab driver for manual post-publish readback on a
+            # pending_publish item carrying recorded expected slot identity.
+            item_rb = Main34Item(
+                store_id=store.id,
+                item_id='100000000002',
+                title='External Pending Publish Item',
+                source_images=json.dumps([f'{CDN_BASE}/src_1.jpg']),
+                current_3_4_images='[]',
+                status=WorkbenchItemStatus.PENDING_PUBLISH.value,
+            )
+            async_db_session.add(item_rb)
+            await async_db_session.flush()
+            cand_rb_path = (
+                ws_root / 'main_3_4' / 'router-ext-tb' / '1_100000000002_1.jpg'
+            )
+            cand_rb_path.write_bytes(b'jpeg-slot-1')
+            cand_rb = Main34Candidate(
+                workbench_item_id=item_rb.id,
+                store_id=store.id,
+                item_id='100000000002',
+                image_path=str(cand_rb_path),
+                reference_images=json.dumps([f'{CDN_BASE}/src_1.jpg']),
+                ai_review=json.dumps({'verdict': 'pass'}),
+                human_review=json.dumps({'decision': 'approve', 'note': 'ok'}),
+            )
+            async_db_session.add(cand_rb)
+            await async_db_session.flush()
+            wb_pub = Main34Writeback(
+                workbench_item_id=item_rb.id,
+                store_id=store.id,
+                item_id='100000000002',
+                candidate_id=cand_rb.candidate_id,
+                before_snapshot=json.dumps({
+                    'store_name': store.name,
+                    'item_id': '100000000002',
+                    'images_3_4': [],
+                    'empty_slot_count': 5,
+                }),
+                after_snapshot=json.dumps({
+                    'expected_slots': [
+                        {
+                            'slot_index': 1,
+                            'expected_url': (
+                                f'{CDN_BASE}/O1CN01slot1_!!100000000002.jpg'
+                            ),
+                            'expected_image_id': 'img-1',
+                            'candidate_id': cand_rb.candidate_id,
+                            'local_path': str(cand_rb_path),
+                        }
+                    ],
+                }),
+                status='pending_publish',
+                gate_resolution='human_required',
+                gate_code='publish_confirmation_required',
+                expected_url=f'{CDN_BASE}/O1CN01slot1_!!100000000002.jpg',
+                expected_image_id='img-1',
+                auto_reupload_allowed=False,
+            )
+            async_db_session.add(wb_pub)
+            await async_db_session.commit()
+
+            drv_rb, own_page_rb, _ = make_writeback_cdp_driver(
+                item_id='100000000002',
+                uploaded_src=f'{CDN_BASE}/O1CN01slot1_!!100000000002.jpg',
+            )
+            own_page_rb.context.pages = [user_tab, own_page_rb]
+            app.dependency_overrides[wiring.get_session_connector] = lambda: (
+                lambda _port: drv_rb
+            )
+            rb_resp = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/100000000002/readback',
+                json={'candidate_id': cand_rb.candidate_id},
+            )
+            assert rb_resp.status_code == 200, rb_resp.text
+            rb_body = rb_resp.json()
+            assert rb_body['readback_status'] == 'matched'
+            assert rb_body['item']['status'] == 'done'
+            assert own_page_rb.closed is True
+            assert user_tab.closed is False
+        finally:
+            app.dependency_overrides.pop(wiring.get_browser_manager, None)
+            app.dependency_overrides.pop(wiring.get_session_connector, None)
 
     async def test_keepalive_tick_skips_external_browser_without_aborting_tick(
         self, async_db_session, tmp_path, monkeypatch

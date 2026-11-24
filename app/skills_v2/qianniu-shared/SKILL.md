@@ -269,7 +269,7 @@ directly with `VerifiedSession.external = True`.
 
 ### Hard safety rules (mandatory)
 
-- **绝不强杀、绝不关闭外部浏览器**：淘宝登录态是存内存的 session cookie，强杀或关闭外部浏览器进程等于登录丢失。运行时由两层防线兜底：（1）`BrowserManager._guard_stop_external` 拦截已接入的外部会话，解绑或调用 `stop_session` 仅解除绑定并提示「外部浏览器，请手动关闭」，绝不发送 `Browser.close`、终止进程、重启或清理 `--user-data-dir`；（2）`CdpSucaiDriver.close()` 仅关闭自己新建的标签页，同时 `wiring.py` 通过 `_ExternalGuardedSucaiTransport` 与 `session_provider.py` 在外部写回/清理路径调用 `assert_external_action_allowed` 闸口拒绝破坏性动作。
+- **绝不强杀、绝不关闭外部浏览器，且外部写入未验证账号身份前 fail-closed**：淘宝登录态是存内存的 session cookie，强杀或关闭外部浏览器进程等于登录丢失。运行时由两层防线兜底：（1）`BrowserManager._guard_stop_external` 拦截已接入的外部会话，解绑或调用 `stop_session` 仅解除绑定并提示「外部浏览器，请手动关闭」，绝不发送 `Browser.close`、终止进程、重启或清理 `--user-data-dir`；（2）`CdpSucaiDriver.close()` 仅关闭自己新建的标签页，`app/main_3_4/wiring.py`、`app/browser/external_writeback.py`（`ExternalWriteRefusedTransport`）与 `session_provider.py` 在外部会话路径调用 `assert_external_action_allowed`；由于外部浏览器尚无可靠的卖家账号身份验证来源，所有外部写回动作（`write_main_3_4` / `write_main_3_4_many`）均在写入前返回 `STORE_MISMATCH` 人工闸门（仅保留只读快照与自建标签页 `reload` 回读），绝不用店铺名称字符串代替账号身份校验。
 - **仅连本机 `127.0.0.1` 且拒绝通配/局域网监听与 `--remote-allow-origins`**：只接受 `127.0.0.1` 上 `1..65535` 端口，拒绝主机名和非回环地址，并校验 `/json/version` 返回的 `webSocketDebuggerUrl` 必须为 `ws://127.0.0.1:<port>/devtools/...`；若探测发现对端端口监听在 `0.0.0.0`、`::` 或局域网 IP（即使同时监听 `127.0.0.1`），一律判为 `unsafe_endpoint` 拒绝绑定并在界面提示局域网暴露风险。启动外部浏览器时**严禁**携带 `--remote-allow-origins=*`（避免任意网页经 CDP 窃取登录态）。
 - **不读、不写、不导出 cookie 内容**：外部端口探测只做只读 `GET /json/version` 与 `GET /json/list`，不导航、不点击、不读 cookie 值；工作台登录态判断仅保留现有 `is_driver_logged_in`（只看 cookie 名与域），绝不落盘或导出 cookie 内容。
 - **归属明示与脱敏**：绑定记录仅保存 `pid`、`--user-data-dir`、绑定时间与归属状态（`mine` / `other` / `unknown`），不记录完整命令行。外部浏览器归属通常为 `other` 或 `unknown`（未确认归属），两者均允许绑定并在界面显式标出。
