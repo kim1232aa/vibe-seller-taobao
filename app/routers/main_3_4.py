@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import re
 
@@ -328,12 +329,42 @@ async def request_writeback(
 
     snap = multi_candidate_snapshot(item, candidates)
     recorded_occ, occ_missing = parse_item_slot_occupancy(item)
+    if contract.channel == 'http':
+        if _user.role == AI_BOT_ROLE:
+            raise HTTPException(
+                status_code=403, detail='HTTP publish requires a human'
+            )
+        if (
+            snap.human_decision is None
+            or snap.human_decision.value != 'approve'
+        ):
+            raise HTTPException(
+                status_code=409, detail='Writeback requires human approval'
+            )
+        by_id = {candidate.candidate_id: candidate for candidate in candidates}
+        slot_targets = tuple([
+            replace(
+                target,
+                image_path=str(
+                    await asyncio.to_thread(
+                        repo.resolve_candidate_path,
+                        by_id[target.candidate_id],
+                        require_exists=True,
+                    )
+                ),
+            )
+            for target in slot_targets
+        ])
     req = WritebackRequest(
         store_id=store_id,
         store_name=store.name,
         item_id=item.item_id,
         candidate_id=primary.candidate_id,
-        candidate_image_path=primary.image_path,
+        candidate_image_path=(
+            slot_targets[0].image_path
+            if contract.channel == 'http'
+            else primary.image_path
+        ),
         state=snap,
         automatic=body.automatic,
         auto_reupload_allowed=not lock_state.locked,
@@ -471,6 +502,18 @@ async def request_readback(
         explicit_candidate_id=body.candidate_id,
     )
 
+    for locked_wb in all_wbs:
+        if (
+            locked_wb.writeback_id == lock_state.locked_writeback_id
+            and (repo.parse_json_dict(locked_wb.after_snapshot) or {}).get(
+                'write_mode'
+            )
+            == 'http'
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=locked_wb.error or 'Inspect HTTP readback in Qianniu',
+            )
     snap = multi_candidate_snapshot(item, candidates)
     before_snap = repo.baseline_before_snapshot(store, item, wb)
     expected_url = wb.expected_url if wb is not None else None

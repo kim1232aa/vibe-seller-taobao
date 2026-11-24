@@ -100,6 +100,15 @@ class AllSucaiWritebackTransport(WritebackTransport, Protocol):
 SessionProvider = Callable[[str], Awaitable[VerifiedSession | None]]
 
 
+class HttpWritebackExecutor(Protocol):
+    async def execute(
+        self,
+        request: WritebackRequest,
+        contract: WritebackContract,
+        targets: Sequence[WritebackSlotTarget],
+    ) -> WritebackOutcome: ...
+
+
 @dataclass(frozen=True)
 class WritebackContract:
     """Injected route + session + transport; defaults fail closed."""
@@ -112,6 +121,8 @@ class WritebackContract:
     _readback_locked_items: set[tuple[str, str]] = field(
         default_factory=set, repr=False, compare=False, hash=False
     )
+    channel: str = 'cdp'
+    http_transport: HttpWritebackExecutor | None = None
 
 
 @dataclass(frozen=True)
@@ -435,6 +446,15 @@ async def execute_writeback(
         candidate_image_paths=request.candidate_image_paths,
         slot_targets=request.slot_targets,
     )
+
+    if contract.channel == 'http':
+        if contract.http_transport is not None:
+            return await contract.http_transport.execute(
+                request, contract, targets
+            )
+        contract = WritebackContract(
+            manual_upload_url=contract.manual_upload_url
+        )
 
     session, gate_outcome = await _resolve_verified_session(
         request, contract, targets
