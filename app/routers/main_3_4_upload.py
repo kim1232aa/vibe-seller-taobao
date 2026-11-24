@@ -1,0 +1,370 @@
+"""Per-slot local image upload & withdraw routes for the 3:4 workbench."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from typing import Any
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth import get_current_user
+from app.config import AI_BOT_ROLE
+from app.database import get_db
+from app.main_3_4 import repository as repo
+from app.main_3_4.review import VisionReviewer, run_ai_review
+from app.main_3_4.schemas import CandidateOut, WorkbenchItemOut
+from app.main_3_4.state import AIOutcome, WorkbenchItemStatus
+from app.main_3_4.upload_intake import (
+    MAX_UPLOAD_BYTES,
+    UPLOAD_GENERATION_METHOD,
+    UPLOAD_PROMPT_VERSION,
+    UploadValidationError,
+    effective_slot_index,
+    extract_source_url,
+    read_upload_bytes_bounded,
+    save_uploaded_slot_image,
+    select_active_candidates_by_slot,
+    validate_item_id_segment,
+    validate_slot_index,
+    validate_upload_filename,
+    validate_uploaded_image_bytes,
+)
+from app.main_3_4.wiring import get_vision_reviewer, monotonic_iso_clock
+from app.models.main_3_4 import Main34Candidate
+from app.models.user import User
+
+upload_router = APIRouter()
+
+_LOCKED_ITEM_STATUSES = frozenset({
+    WorkbenchItemStatus.GENERATING.value,
+    WorkbenchItemStatus.WRITING.value,
+    WorkbenchItemStatus.PENDING_PUBLISH.value,
+    WorkbenchItemStatus.READBACK_CHECKING.value,
+})
+
+
+def _refuse_ai_bot(user: User, action: str) -> None:
+    if user.role == AI_BOT_ROLE:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f'Only a human user in the web UI can {action} a 3:4 slot image'
+            ),
+        )
+
+
+def _reference_for_slot(sources: list[Any], slot_index: int) -> list[str]:
+    if 1 <= slot_index <= len(sources):
+        url = extract_source_url(sources[slot_index - 1])
+        if url:
+            return [url]
+    return []
+
+
+async def _parse_auto_review_flag(request: Request, query_flag: bool) -> bool:
+    if query_flag:
+        return True
+    try:
+        form = await request.form()
+    except Exception:
+        return False
+    raw = form.get('auto_review')
+    return isinstance(raw, str) and raw.strip().lower() in (
+        '1',
+        'true',
+        'yes',
+        'on',
+    )
+
+
+async def _run_optional_slot_review(
+    image_path: Any,
+    *,
+    item_id: str,
+    title: str,
+    slot_index: int,
+    reference_images: list[str],
+    reviewer: VisionReviewer | None,
+):
+    kwargs: dict[str, Any] = {
+        'item_id': item_id,
+        'title': title,
+        'reference_images': reference_images,
+        'reviewer': reviewer,
+    }
+    try:
+        sig = inspect.signature(run_ai_review)
+        accepts_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+        for key, value in (
+            ('slot_index', slot_index),
+            ('generation_method', UPLOAD_GENERATION_METHOD),
+            ('strict_text_check', False),
+        ):
+            if key in sig.parameters or accepts_kw:
+                kwargs[key] = value
+    except (TypeError, ValueError):
+        pass
+    return await run_ai_review(image_path, **kwargs)
+
+
+def _build_candidate_record(
+    *,
+    workbench_item_id: str,
+    store_id: str,
+    item_id: str,
+    slot_index: int,
+    image_path: str,
+    reference_images: list[str],
+    ai_review_json: str | None,
+    generation_note: str,
+    risk: str,
+    created_at: str,
+) -> Main34Candidate:
+    cols = set(Main34Candidate.__table__.columns.keys())
+    kwargs: dict[str, Any] = {
+        'workbench_item_id': workbench_item_id,
+        'store_id': store_id,
+        'item_id': item_id,
+        'task_id': None,
+        'image_path': image_path,
+        'prompt_version': UPLOAD_PROMPT_VERSION,
+        'model': '',
+        'reference_images': json.dumps(reference_images, ensure_ascii=False),
+        'ai_review': ai_review_json,
+        'human_review': None,
+        'created_at': created_at,
+    }
+    if 'slot_index' in cols:
+        kwargs['slot_index'] = slot_index
+    if 'generation_method' in cols:
+        kwargs['generation_method'] = UPLOAD_GENERATION_METHOD
+    if 'generation_note' in cols:
+        kwargs['generation_note'] = generation_note
+    if 'risk' in cols:
+        kwargs['risk'] = risk
+    if 'retry_count' in cols:
+        kwargs['retry_count'] = 0
+    return Main34Candidate(**kwargs)
+
+
+def _status_after_withdraw(remaining: list[Main34Candidate]) -> str:
+    if not remaining:
+        return WorkbenchItemStatus.MISSING_3_4.value
+    for cand in remaining:
+        ai_data = repo.parse_json_dict(cand.ai_review) or {}
+        if ai_data.get('verdict') == AIOutcome.REJECT.value:
+            return WorkbenchItemStatus.AI_REJECTED.value
+    if all(
+        (repo.parse_json_dict(c.human_review) or {}).get('decision') == 'reject'
+        for c in remaining
+    ):
+        return WorkbenchItemStatus.HUMAN_REJECTED.value
+    return WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+
+
+@upload_router.post(
+    '/items/{item_id}/slots/{slot_index}/upload',
+    response_model=CandidateOut,
+)
+async def upload_slot_image(
+    store_id: str,
+    item_id: str,
+    slot_index: int,
+    request: Request,
+    file: UploadFile = File(...),
+    auto_review: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    reviewer: VisionReviewer | None = Depends(get_vision_reviewer),
+):
+    """Upload a local 3:4 image directly into one workbench slot (1..5)."""
+    _refuse_ai_bot(user, 'upload')
+    store = await repo.require_taobao_store(db, store_id)
+
+    try:
+        validate_slot_index(slot_index)
+        validate_item_id_segment(item_id)
+        validate_upload_filename(file.filename)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    item = await repo.find_item(db, store_id, item_id)
+    try:
+        validate_item_id_segment(item.item_id)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    if item.status in _LOCKED_ITEM_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'Cannot upload slot image while item is in {item.status} '
+                'status'
+            ),
+        )
+
+    try:
+        raw_bytes = await read_upload_bytes_bounded(
+            file, max_bytes=MAX_UPLOAD_BYTES
+        )
+        validated = await asyncio.to_thread(
+            validate_uploaded_image_bytes,
+            raw_bytes,
+            filename=file.filename,
+            max_bytes=MAX_UPLOAD_BYTES,
+        )
+        saved = await asyncio.to_thread(
+            save_uploaded_slot_image,
+            validated.data,
+            store=store,
+            item_id=item.item_id,
+            slot_index=slot_index,
+            image_format=validated.image_format,
+            vibe_seller_dir=repo.VIBE_SELLER_DIR,
+            contain_fn=repo.contain_candidate_path,
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    sources = repo.parse_json_list(item.source_images)
+    ref_images = _reference_for_slot(sources, slot_index)
+
+    effective_auto_review = await _parse_auto_review_flag(request, auto_review)
+    ai_review_json: str | None = None
+    next_status = WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+    next_error: str | None = None
+
+    if effective_auto_review:
+        review_result = await _run_optional_slot_review(
+            saved.path,
+            item_id=item.item_id,
+            title=item.title,
+            slot_index=slot_index,
+            reference_images=ref_images,
+            reviewer=reviewer,
+        )
+        ai_review_json = json.dumps(
+            review_result.model_dump(mode='json'), ensure_ascii=False
+        )
+        if review_result.verdict == AIOutcome.REJECT:
+            next_status = WorkbenchItemStatus.AI_REJECTED.value
+            next_error = '; '.join(review_result.reasons) or 'ai_rejected'
+
+    existing_latest = (
+        await db.execute(
+            select(Main34Candidate.created_at)
+            .where(Main34Candidate.workbench_item_id == item.id)
+            .order_by(Main34Candidate.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    now = monotonic_iso_clock(existing_latest)()
+
+    generation_note = validated.generation_note
+    candidate = _build_candidate_record(
+        workbench_item_id=item.id,
+        store_id=store_id,
+        item_id=item.item_id,
+        slot_index=slot_index,
+        image_path=str(saved.path),
+        reference_images=ref_images,
+        ai_review_json=ai_review_json,
+        generation_note=generation_note,
+        risk=validated.risk,
+        created_at=now,
+    )
+    db.add(candidate)
+    item.status = next_status
+    item.last_error = next_error
+    item.updated_at = now
+    await db.commit()
+    await db.refresh(candidate)
+
+    return repo.candidate_to_out(
+        store_id,
+        candidate,
+        dims=(validated.width, validated.height, validated.size_bytes),
+        slot_index=slot_index,
+        generation_note=generation_note,
+        risk=validated.risk,
+    )
+
+
+@upload_router.delete(
+    '/items/{item_id}/slots/{slot_index}/candidate',
+    response_model=WorkbenchItemOut,
+)
+async def withdraw_slot_candidate(
+    store_id: str,
+    item_id: str,
+    slot_index: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Withdraw workbench candidate(s) for one slot without touching Qianniu."""
+    _refuse_ai_bot(user, 'withdraw')
+    await repo.require_taobao_store(db, store_id)
+    try:
+        validate_slot_index(slot_index)
+        validate_item_id_segment(item_id)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    item = await repo.find_item(db, store_id, item_id)
+    if item.status in _LOCKED_ITEM_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'Cannot withdraw slot candidate while item is in '
+                f'{item.status} status'
+            ),
+        )
+
+    all_cands = list(
+        (
+            await db.execute(
+                select(Main34Candidate)
+                .where(Main34Candidate.workbench_item_id == item.id)
+                .order_by(Main34Candidate.created_at.asc())
+            )
+        ).scalars()
+    )
+    to_remove = [
+        c for c in all_cands if (effective_slot_index(c) or 1) == slot_index
+    ]
+    if not to_remove:
+        raise HTTPException(
+            status_code=404,
+            detail=f'No workbench candidate found in slot #{slot_index}',
+        )
+
+    remove_ids = {c.candidate_id for c in to_remove}
+    for cand in to_remove:
+        await db.delete(cand)
+
+    remaining = select_active_candidates_by_slot([
+        c for c in all_cands if c.candidate_id not in remove_ids
+    ])
+    item.status = _status_after_withdraw(remaining)
+    item.last_error = None
+    item.updated_at = repo.now_iso()
+    await db.commit()
+    await db.refresh(item)
+    return (await repo.hydrate_items(db, [item]))[0]

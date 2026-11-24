@@ -137,12 +137,20 @@ function extractCandidateReasons(cand: CandidateOut | null, aiReview: AIReviewRe
   return typeof legacyReject === 'string' && legacyReject.trim() ? [legacyReject.trim()] : []
 }
 
-function inferCandidateSlotIndex(cand: CandidateOut, fallbackPos: number): number {
+const SLOT_FILENAME_RE = /^1_.+_([1-5])(?:_[A-Za-z0-9]+)?\.(?:jpg|jpeg|png|webp)$/i
+
+export function inferCandidateSlotIndex(cand: CandidateOut, fallbackPos: number): number {
   if (typeof cand.slot_index === 'number' && cand.slot_index >= 1 && cand.slot_index <= MAX_MAIN_SLOTS) {
     return cand.slot_index
   }
   if (typeof cand.source_index === 'number' && cand.source_index >= 1 && cand.source_index <= MAX_MAIN_SLOTS) {
     return cand.source_index
+  }
+  // Legacy backends without slot_states: Qianniu naming rule 1_<itemId>_<n>.<ext>.
+  if (cand.image_path) {
+    const base = cand.image_path.replace(/\\/g, '/').split('/').pop() || ''
+    const m = SLOT_FILENAME_RE.exec(base)
+    if (m) return Number(m[1])
   }
   return Math.min(MAX_MAIN_SLOTS, Math.max(1, fallbackPos + 1))
 }

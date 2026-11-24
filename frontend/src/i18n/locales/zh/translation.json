@@ -1493,7 +1493,11 @@
     "aiLoop": {
       "reviewing": "{{title}}：正在 AI 审核…",
       "reviewingSlots": "{{title}}：正在 AI 审核（{{count}} 格）…",
-      "autoRetrying": "{{title}}：AI 驳回，自动重试 {{retry}}/{{max}}{{reason}}，正在重新审核…"
+      "autoRetrying": "{{title}}：AI 驳回，自动重试 {{retry}}/{{max}}{{reason}}，正在重新审核…",
+      "needsHumanNotice": "AI 审核暂不可用（{{reason}}），已转为待人工看图",
+      "passedNotice": "AI 审核通过，请点击「去看图」进行人工确认",
+      "rejectedNotice": "AI 驳回{{detail}}",
+      "parkedNotice": "AI 驳回，已自动重试 {{retry}}/{{max}} 次仍未通过，已停在「AI 驳回」等待人工处理{{detail}}"
     },
     "batchNotice": {
       "partial": "已提交 {{submitted}} 件，跳过 {{skipped}} 件（状态不允许）",
@@ -1603,6 +1607,47 @@
       "mismatched": "不一致",
       "before": "补图前快照",
       "after": "回读后快照"
+    },
+    "slotUpload": {
+      "uploadLocalImage": "上传本地图片",
+      "generateFromSource": "用第 {{index}} 张原图生成",
+      "generateNoSourceHint": "第 {{index}} 格暂无 1:1 原图",
+      "viewLarge": "看大图",
+      "viewLargeAria": "查看第 {{index}} 格大图，当前状态：{{state}}",
+      "editSlot": "改图",
+      "editSlotAria": "编辑第 {{index}} 格（{{state}}）：换图、撤掉、确认或重做",
+      "replaceImage": "换一张",
+      "withdrawSlot": "撤掉这一格",
+      "confirmThisSlot": "确认这张",
+      "rejectAndRedo": "退回重做",
+      "redoThisSlot": "重做这一格",
+      "uploadedBadge": "上传",
+      "uploadedLabel": "用户上传",
+      "uploading": "上传中 {{percent}}%",
+      "processing": "处理中…",
+      "dropHint": "松开上传",
+      "multiDropSummary": "已按顺序填第 {{slots}} 格",
+      "multiDropOverflow": "已按顺序填第 {{slots}} 格（另有 {{skipped}} 张超出可用空位未上传）",
+      "dismissError": "关闭错误提示",
+      "slotAriaLabel": "第 {{index}} 格 3:4 主图，当前状态：{{state}}",
+      "slotStateEmpty": "空位，可上传或生成",
+      "slotStateNoSource": "无原图，可上传本地图片",
+      "slotStateQianniu": "千牛已有",
+      "slotStateUnverified": "已填但规格待确认",
+      "slotStateApproved": "候选图已确认",
+      "slotStateRejected": "候选图已退回",
+      "slotStateCandidate": "候选图待审核",
+      "precheckTitle": "本地预检发现规格不符（第 #{{index}} 格）",
+      "precheckSubtitle": "文件「{{filename}}」{{meta}} 未通过本地规格预检，是否仍然上传？",
+      "precheckConfirm": "仍然上传（我确认）",
+      "precheckCancel": "取消",
+      "precheckFormat": "格式不是 JPG/PNG（实测：{{value}}）",
+      "precheckSize": "文件大小超过 20MB（实测 {{actual}}，上限 20MB）",
+      "precheckAspect": "图片比例不是 3:4（实测 {{width}}×{{height}}，比例 {{ratio}}，要求 3:4 约 0.71~0.79）",
+      "precheckDimensions": "图片尺寸小于 750×1000（实测 {{width}}×{{height}}）",
+      "precheckDecode": "无法读取图片宽高（文件可能已损坏或格式不受支持）",
+      "lightboxTitle": "大图预览 · 第 #{{index}} 格",
+      "lightboxResolution": "分辨率：{{value}}"
     }
   }
 }

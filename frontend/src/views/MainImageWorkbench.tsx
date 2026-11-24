@@ -21,6 +21,7 @@ import { ReasonModal, EvidenceModal } from '../components/mainImageWorkbench/Wor
 import { WorkbenchTable } from '../components/mainImageWorkbench/WorkbenchTable'
 import { WorkbenchToolbar } from '../components/mainImageWorkbench/WorkbenchToolbar'
 import { countItemTargetSlots } from '../components/mainImageWorkbench/statusConfig'
+import { applyStatusDeltaToCounts } from '../components/mainImageWorkbench/slotUploadHelpers'
 
 const INITIAL_COUNTS: Main34Counts = {
   missing_3_4: 0, generating: 0, ai_rejected: 0,
@@ -207,9 +208,22 @@ export function MainImageWorkbench({
   }
 
   const patchItemInList = useCallback((updated: Main34Item) => {
-    setItems(prev => prev.map(row => (row.id === updated.id ? updated : row)))
+    setItems(prev => {
+      const old = prev.find(row => row.id === updated.id)
+      if (old && old.status !== updated.status) {
+        setCounts(c => applyStatusDeltaToCounts(c, old.status, updated.status))
+      }
+      return prev.map(row => (row.id === updated.id ? updated : row))
+    })
     setReviewState(prev => (prev && prev.item.id === updated.id ? { ...prev, item: updated } : prev))
   }, [])
+
+  // M39: slot upload / withdraw / per-slot confirm from a row updates the row
+  // in place and refreshes the top stat cards without a full manual reload.
+  const handleRowItemUpdated = useCallback((updated: Main34Item) => {
+    patchItemInList(updated)
+    void loadData()
+  }, [patchItemInList, loadData])
 
   const updateReviewLoop = useCallback((itemId: string, entry: Main34ReviewLoopEntry | null) => {
     setReviewLoops(prev => {
@@ -577,6 +591,7 @@ export function MainImageWorkbench({
         onOpenTask={onOpenTask}
         onViewReason={setReasonItem}
         onOpenReview={openReviewPanel}
+        onItemUpdated={handleRowItemUpdated}
         onOpenLightbox={(targetItem, slotIdx) => setLightboxState({ item: targetItem, slotIndex: slotIdx })}
         onWriteback={handleWriteback}
         onReadback={handleReadback}

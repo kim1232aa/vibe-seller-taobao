@@ -493,16 +493,25 @@ export type SlotStateKind =
   | 'empty'
   | 'no_source'
 
-export type GenerationMethod = 'extend' | 'ai'
+export type GenerationMethod = 'extend' | 'ai' | 'upload'
 export type AiGenerationMode = 'crop_recomposite' | 'full_image'
 
 export interface CandidateOut {
   candidate_id: string
   item_id: string
+  slot_index?: number | null
+  source_index?: number | null
   task_id: string | null
   image_path: string
   prompt_version: string
   model: string
+  generation_method?: GenerationMethod | string | null
+  generation_note?: string | null
+  risk?: string | null
+  retry_count?: number
+  width?: number | null
+  height?: number | null
+  size_bytes?: number | null
   reference_images: unknown[]
   ai_review: AIReviewResult | Record<string, unknown> | null
   human_review: {
@@ -514,15 +523,6 @@ export interface CandidateOut {
   } | null
   download_url: string
   created_at: string
-  slot_index?: number | null
-  source_index?: number | null
-  generation_method?: GenerationMethod | string | null
-  generation_note?: string | null
-  risk?: string | null
-  retry_count?: number
-  width?: number | null
-  height?: number | null
-  size_bytes?: number | null
   // Aliases for compatibility
   id?: string
   image_url?: string
