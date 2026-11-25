@@ -21,7 +21,8 @@ src/
     EditScheduleModal.tsx     # Schedule edit modal; wraps ScheduleForm, PUTs /api/schedules/:id
     ScheduleForm.tsx          # Shared controlled form for create/edit (one prompt box — the title is derived server-side, cadence, hour/minute selects, timezone)
     TimezoneSelect.tsx        # Native <select> backed by Intl.supportedValuesOf('timeZone') (no hardcoded list)
-    QuestionBanner.tsx        # Agent question/answer banner
+    QuestionBanner.tsx        # Agent question card: one pick per question, several for a `multiSelect` one (picks + typed text sent joined, `A, B, text`); once answered it is drawn as the answer card, and only a question replied to in chat instead keeps a summary line
+    AttentionBanner.tsx       # ONE top bar for what waits on the user: replies > planner questions > task plans > schedule plans
     ui/
       StatusBadge.tsx         # Task status pill
       EventStatusBadge.tsx    # Event status pill
@@ -31,15 +32,15 @@ src/
       WsFileItem.tsx          # Workspace file tree item
       index.ts                # Barrel re-export
     conversation/
-      ConversationStream.tsx  # Scrollable conversation timeline with render-time tool call grouping
-      PlanCard.tsx            # Plan card with confirm/request-changes buttons, compact superseded style
-      MessageBubble.tsx       # Single agent or user message bubble (user attachments → AttachmentThumbs)
+      ConversationStream.tsx  # Scrollable conversation timeline; folds each run of consecutive thinking + tool calls into one ActivityGroup at render time
+      PlanCard.tsx            # Plan card with confirm/request-changes buttons; full only while awaiting confirmation, else one expandable line; superseded versions are a thin marker
+      MessageBubble.tsx       # Single agent or user message bubble (user attachments → AttachmentThumbs; answers to an agent's questions → AnswerBubble: each question, then its answer — a live answer is its own `answer` row, a parked one the user's resumed turn)
       AttachmentThumbs.tsx    # Thumbnails / PDF chips for a user message's `![name](url)` attachments
       NoticeBanner.tsx        # Backend-authored transcript notice (role `notice`, e.g. images the model cannot see)
       TaskStartCard.tsx       # Plan-mode opening message card (title, collapsible details, create-time attachments)
       ExecutionSeparator.tsx  # Visual divider between plan and execution phases
-      ToolCallCard.tsx        # Compact tool call line + ToolCallGroup (grouped consecutive tool calls)
-      ThinkingBlock.tsx       # Streaming/collapsed thinking display + WorkingIndicator fallback
+      ToolCallCard.tsx        # ActivityGroup: one summary line per run ("Read notes.md, called the Ads API 2 times"), a live label on the in-flight run ("Running …", "Waiting for your answer"), expanding to purpose-named rows + thoughts; ToolCallLine for a lone call
+      ThinkingBlock.tsx       # A lone thought: "Thinking..." + preview while streaming, its first line as narration once finished; WorkingIndicator fallback
   views/
     TasksView.tsx             # Task list + task detail + agent session
     EventsView.tsx            # Event list + detail + activities
@@ -47,8 +48,10 @@ src/
     WorkspaceAssistantView.tsx  # Workspace AI chat interface
     SettingsView.tsx          # Stores, general, AI, email, account, integrations tabs (delegates to components/settings/*Panel.tsx)
   lib/
+    activity.ts               # Plain-language names for the agent's steps (pure): describeStep, summarizeRun, buildRows, liveLabel; Vibe Seller tools named by what they do (Ads API, email, result…); zh/en strings under `activity.*`
     userContent.ts            # parseUserContent: split a stored user message into text + attachments (app/attachment_markdown.py encoding)
     notice.ts                 # parseNotice: the JSON body of a `notice` transcript row (app/ai/unseen_images.py)
+    answerBubble.ts           # parseAnswerBubble: a user turn of `Q:` / `A:` pairs, the answers to an agent's questions, live (role `answer`) or parked (the user's turn) (app/question_park.py answered_lines); anything else is an ordinary message
   hooks/
     useSSE.ts                 # SSE event listener hook
     useUpdateFlow.ts          # the in-app update UI state (poll + modal + restart)
@@ -67,7 +70,7 @@ src/
 
 1. **Left sidebar** (`Sidebar.tsx`): Nav tabs (Tasks, Events, Workspace, Settings), store list, workspace file tree
 2. **Middle panel**: Task/event list for selected context + chat input
-3. **Right panel**: Conversation-first task detail — a unified scrollable timeline showing thinking blocks, grouped tool calls, the plan (via `PlanCard`), an `ExecutionSeparator`, then all agent/user messages (via `MessageBubble`), with a chat input at the bottom. Header shows step progress bar (`Step 2/5 ●●○○○`) clickable to scroll to plan. Both the header counter and the PlanCard step list use `TodoWrite` items as the single source of truth for step progress.
+3. **Right panel**: Conversation-first task detail — a unified scrollable timeline in which each run of the agent's thinking + tool calls folds into one line saying what was done (expand for the steps), with each plan version (via `PlanCard`) at the point it was written and an `ExecutionSeparator` right after the current plan, between the agent/user messages (via `MessageBubble`), with a chat input at the bottom. A plan is shown in full only while it waits for the user's confirmation (status `planned`, review mode, not a schedule); otherwise it is one line (`Plan v2 · Plan updated · Revised from v1 · View plan ›`) the user can open and hide. A turn whose `result` is empty (a turn-end signal with nothing to say) draws no result card. Header shows step progress bar (`Step 2/5 ●●○○○`) clickable to scroll to plan. Both the header counter and the PlanCard step list use `TodoWrite` items as the single source of truth for step progress.
 
 ## Views
 
@@ -75,7 +78,7 @@ src/
 - **EventsView**: Event list with status filters, event detail with activity timeline
 - **WorkspaceView**: File editor for knowledge/skills files, file history viewer
 - **WorkspaceAssistantView**: AI chat for workspace organization (default when entering Workspace)
-- **SettingsView**: Tabbed settings — Stores, General (cross-cutting defaults: default execution mode [Auto/Review segmented control], task retention, max concurrency, default schedule timezone via `TimezoneSelect`, fanout/single schedule default, telemetry opt-out), AI (backend status + AI profiles), Email (email accounts), Account (auth toggle, profile, password, users), Integrations (API keys first — `ApiTokensPanel.tsx`, personal API keys for external agents: list, mint with a name and expiry [never by default], revoke behind a confirm; the plaintext is shown once, in `ApiTokenCreatedModal.tsx`, next to copy-paste configs for Claude Code / Codex / WorkBuddy / Qoder / Hermes Agent / Pi built by `lib/apiTokenSnippets.ts` — then Google Workspace toggle with prereq check, chat bots (WeCom/DingTalk/Feishu/Slack, `ChatBotSection.tsx` — live platform badge from `/api/chat-bots/platforms`, and a per-platform security section built ONLY from the registry's `security_options`/`security_required`: DingTalk requires at least one of 加签 / 自定义关键词 / IP 地址段, Feishu offers the same three all-optional, WeCom/Slack show none — each ticked option reveals its own field; the edit form holds the server's MASKS for the webhook URL + secret — untouched means keep, typing a new value replaces — and admins get Show/Copy buttons via `SecretReveal.tsx` → `POST /api/secrets/reveal`), Dida365/TickTick). Masked-secret handling is app-wide: the profile modal (`ProfileModal.tsx`) shows masked env keys, sends `profile_id` with the validate probe so untouched keys probe the stored secret, and offers admin reveal; the vision panel, email-account rows and the Ziniao account form (Sidebar) carry the same admin Show/Copy. Each tab's body is a separate `components/settings/*Panel.tsx` component. The `SettingsTab` union type is exported from `SettingsView.tsx` and reused by `App.tsx`; each tab has a URL slug in `lib/route.ts` (`ai` ↔ `aiAgent`); the retired `api-tokens` slug redirects to Integrations, where the API-key card lives.
+- **SettingsView**: Tabbed settings — Stores, General (cross-cutting defaults: default execution mode [Auto/Review segmented control], task retention, max concurrency, default schedule timezone via `TimezoneSelect`, fanout/single schedule default, telemetry opt-out), AI (backend status + AI profiles), Email (email accounts), Account (auth toggle, profile, password, users), Integrations (API keys first — `ApiTokensPanel.tsx`, personal API keys for external agents: list, mint with a name and expiry [never by default], revoke behind a confirm; the plaintext is shown once, in `ApiTokenCreatedModal.tsx`, next to copy-paste configs for Claude Code / Codex / WorkBuddy / Qoder / Hermes Agent / Pi built by `lib/apiTokenSnippets.ts` — then Google Workspace toggle with prereq check, chat bots (WeCom/DingTalk/Feishu/Slack, `ChatBotSection.tsx` — live platform badge from `/api/chat-bots/platforms`, and a per-platform security section built ONLY from the registry's `security_options`/`security_required`: DingTalk requires at least one of 加签 / 自定义关键词 / IP 地址段, Feishu offers the same three all-optional, WeCom/Slack show none — each ticked option reveals its own field; the edit form holds the server's MASKS for the webhook URL + secret — untouched means keep, typing a new value replaces — and admins get Show/Copy buttons via `SecretReveal.tsx` → `POST /api/secrets/reveal`), Dida365/TickTick, then custom MCP servers — `CustomMcpPanel.tsx`: admins paste a vendor's MCP config and give it a name — required by the panel, any text (「西柚MCP」); the row shows that name and, when it differs, the ASCII key the AI's tool names use (derived from the domain), Save connects first and shows the tool list (a server that does not connect is not saved), and each row has Test / Turn off / Delete; config and connection errors arrive with codes the panel says in the UI language (`customMcp.configErrors.*`, `customMcp.reasons.*`), falling back to the server's sentence; members see the list only). Masked-secret handling is app-wide: the profile modal (`ProfileModal.tsx`) shows masked env keys, sends `profile_id` with the validate probe so untouched keys probe the stored secret, and offers admin reveal; the vision panel, email-account rows and the Ziniao account form (Sidebar) carry the same admin Show/Copy. Each tab's body is a separate `components/settings/*Panel.tsx` component. The `SettingsTab` union type is exported from `SettingsView.tsx` and reused by `App.tsx`; each tab has a URL slug in `lib/route.ts` (`ai` ↔ `aiAgent`); the retired `api-tokens` slug redirects to Integrations, where the API-key card lives.
 
 ## In-app update UI
 
@@ -256,7 +259,7 @@ text goes in `groupLabel`. The frontend keeps no preset translation table, and
 |-------|---------|
 | `task_created` | Prepend new task to list when its `store_id` matches the active view (or null + All-stores). Deduped by id so the originating tab — which already inserts the task from the POST response — doesn't double-add. |
 | `task_update` | Update task status in list |
-| `task_message` | Route by role: `delta` → streaming bubble, `assistant` → agent message, `tool_use` → tool call card, `thinking`/`thinking_delta` → thinking block, `result` → result card (every turn's; it replaces the agent message right before it when that is the same text — Claude Code's `result` repeats the turn's last assistant text — via `appendResult` in `lib/conversation.ts`, which the history rebuild uses too, so one answer renders once live and on reload). **Also reconciles status**: a task streaming output can't be `queued`/`pending`, so any of these promotes it to `running` (or `designing` when `plan_mode`) — defensive against a missed/clobbered `task_update(running)` (the `pending→queued→running` race); never disturbs terminal/active states. |
+| `task_message` | Route by role: `delta` → streaming bubble, `assistant` → agent message, `tool_use` → tool call card, `thinking`/`thinking_delta` → thinking block, `result` → result card (every turn's; it replaces the agent message right before it when that is the same text — Claude Code's `result` repeats the turn's last assistant text — via `appendResult` in `lib/conversation.ts`, which the history rebuild uses too, so one answer renders once live and on reload; the card sent when the agent records its result (`provisional`) is replaced by the turn's own result, keeping the recorded text, via `addLiveResult`), `answer` → question-and-answer card. **Also reconciles status**: a task streaming output can't be `queued`/`pending`, so any of these promotes it to `running` (or `designing` when `plan_mode`) — defensive against a missed/clobbered `task_update(running)` (the `pending→queued→running` race); never disturbs terminal/active states. |
 | `task_todos` | Update todo progress bar |
 | `task_usage` | Patch the usage fields (list, schedule list, open task) — drives the footer's `TaskUsageMeter` (context bar + cost) |
 | `task_questions` | Show question banner |

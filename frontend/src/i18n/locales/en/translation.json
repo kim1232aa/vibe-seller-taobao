@@ -133,6 +133,8 @@
     "continueMessage": "Continue the previous task — resume now, reuse the progress and data already on disk, and do not restart from scratch.",
     "rerun": "Re-run",
     "error_agent_loop": "The AI kept repeating the same steps and was stopped automatically. Please retry.",
+    "error_wait_timeout": "No reply came in time, so the task stopped. Reply below and the AI picks up where it left off (Retry starts over from scratch).",
+    "unansweredQuestion": "You haven't answered this yet. Reply in the box below and the AI will carry on from here.",
     "copyAll": "Copy All",
     "copied": "Copied!",
     "scheduled": "Scheduled",
@@ -161,6 +163,7 @@
     "interruptedQuestions": "You replied instead — not answered",
     "other": "Other...",
     "typeAnswer": "Type your answer...",
+    "multiSelectHint": "Pick any that apply",
     "dismissQuestions": "Type freely instead",
     "backToOptions": "Back to options",
     "freeTextPlaceholder": "Type your response...",
@@ -198,8 +201,6 @@
     "modePlan": "Review",
     "modeAutoDesc": "Skip review, run immediately",
     "modePlanDesc": "Draft a plan, run after approval",
-    "modeTooltipForced": "This task type always shows a plan for review before running.",
-    "planModeLabel": "Review plan first",
     "executePlan": "Execute Plan",
     "approvePlan": "Approve & Execute",
     "planReadyConfirm": "Plan is ready. Review above, then approve or edit.",
@@ -228,6 +229,10 @@
     "revisedFrom": "Revised from v{{version}}",
     "stepProgress": "Step {{completed}}/{{total}}",
     "viewPlan": "View Plan",
+    "answerBubbleQuestion": "Question",
+    "answerBubbleAnswer": "Answer",
+    "hidePlan": "Hide",
+    "planUpdated": "Plan updated",
     "planFeedbackHint": "Send feedback to revise the plan, or confirm to execute",
     "planFeedbackPlaceholder": "Suggest changes...",
     "wakeMessagePlaceholder": "Send a message to resume...",
@@ -614,7 +619,7 @@
     "visionMagpieHttpsRequired": "Must use https:// (http:// redirects fail on POST requests).",
     "visionKeepExistingKeyHint": "Leave key blank to keep the existing stored key.",
     "yuehulianNoAccount": "No account configured",
-    "yuehulianAddAccount": "Add account",
+    "addAccount": "Add account",
     "yuehulianOneAccount": "悦互联 supports only one account per machine. Delete all 悦互联 stores in Settings, then add the new account.",
     "ziniaoLocalOnlyNote": "Your login is stored only on this computer, never uploaded.",
     "ziniaoLoadingHint": "If Ziniao is closed or was opened by hand, Vibe Seller restarts it for you. This can take a minute or two.",
@@ -734,7 +739,7 @@
         "gws_auth": "Open the link below and choose the Google account to connect. When Google says “Google hasn't verified this app”, that is the app you just created yourself: click Continue, then Continue again, then tick Select all and click Continue. Once you see “Success!”, you can close that page."
       },
       "notice": {
-        "feishu_missing_scopes": "Connected. Your Feishu admin has restricted these permissions, so the features that need them won't work yet: {{detail}}. Nothing else is affected. If you need those features, ask your Feishu admin to allow these permissions, then click {{button}}.",
+        "feishu_missing_scopes": "Connected. Everything works except {{detail}}, which needs your Feishu admin to approve it. To turn it on, read the guide, then click {{button}} once approved.",
         "feishu_no_refresh_token": "Connected, but this sign-in can't renew itself: what the AI does as your Feishu account stops working at {{detail}}, and you will have to sign in again; what it does as the Feishu app is not affected. To keep the sign-in working, ask the admin of the Feishu app to open the link below, turn on \"Refresh user_access_token\" in the app's security settings, create and publish a new version, then click {{button}}.",
         "dingtalk_cli_access": "DingTalk hasn't allowed Vibe Seller to use your organization's data yet. An admin of your DingTalk organization has to turn it on in the DingTalk developer console; clicking {{button}} again won't fix it. Ask the admin to:"
       },
@@ -796,7 +801,15 @@
         "gws_moved": "Google Workspace is now connected right here, with no need to install anything yourself. A Google Workspace tool you installed on this computer before is left as it is, but the AI no longer uses it. Click Connect to connect once more."
       },
       "signInExpired": "Sign-in expired",
-      "enabledNeedsSignIn": "The AI can't use it until you click Sign in again"
+      "enabledNeedsSignIn": "The AI can't use it until you click Sign in again",
+      "guideLink": {
+        "feishu_missing_scopes": "Setup guide"
+      },
+      "scopeFeature": {
+        "meetingScreenshot": "video meeting screenshots"
+      },
+      "scopeWithCode": "{{feature}} ({{scope}})",
+      "listSeparator": ", "
     }
   },
   "stores": {
@@ -959,7 +972,7 @@
     "resolved": "Resolved",
     "closed": "Closed",
     "designing": "Planning",
-    "planned": "Planned",
+    "pending_approval": "Needs your approval",
     "queued": "Queued"
   },
   "schedules": {
@@ -980,6 +993,7 @@
     "time": "Time",
     "dayOfWeek": "Day of Week",
     "dayOfMonth": "Day of Month",
+    "dayNotSet": "(no day set)",
     "active": "Active",
     "paused": "Paused",
     "system": "System",
@@ -1107,8 +1121,11 @@
     "noWaiting": "No tasks waiting",
     "autoEmail": "Auto: Email",
     "manual": "Manual",
+    "subtasks": "Subtasks",
+    "subtasksHint": "Continues by itself once every subtask has finished. The results are collected here.",
     "wakeMessage": "Optional message for the AI...",
     "daysRemaining": "{{days}}d remaining",
+    "deadlineAt": "(stops automatically at {{time}} if there is no reply)",
     "hours": "{{hours}}h"
   },
   "email": {
@@ -1203,7 +1220,9 @@
     "wrongAccountHere": "⚠ Check the seller account you are signed in to is this store’s — otherwise the wrong account gets bound to it.",
     "checking": "Checking…",
     "authorizedDone": "✓ {{store}} authorized: {{markets}}",
-    "notYetAuthorized": "No authorization for this store yet. Finish the Amazon consent in Ziniao or the store’s browser and wait for the success page, then click again.",
+    "notYetAuthorized": "Authorization not completed. Finish the Amazon consent in Ziniao or the store’s browser, then come back here and click “Done authorizing”.",
+    "noAdPermission": "Authorization failed: this Amazon account has no access to the advertising console. Switch accounts, then get a new authorization link and authorize again.",
+    "consentFailed": "Authorization failed: Amazon is not responding right now. Please try authorizing again a little later.",
     "unbind": "Revoke",
     "unbindTitle": "Revoke authorization for {{store}}",
     "unbindExplain": "The Ads API service will stop managing this store's ads from this computer, and the AI goes back to using the browser. You can authorize it again at any time.",
@@ -1269,6 +1288,60 @@
     "copy": "Copy",
     "copied": "Copied",
     "done": "Done"
+  },
+  "customMcp": {
+    "title": "Custom MCP servers",
+    "description": "Connect outside tools and data for every task.",
+    "add": "Add MCP",
+    "configLabel": "MCP config",
+    "configHint": "Paste the JSON config or server URL the service gives you.",
+    "configRequired": "Paste the config first",
+    "nameLabel": "Name",
+    "empty": "No custom MCP yet.",
+    "enabled": "On",
+    "disabled": "Off",
+    "enable": "Turn on",
+    "disable": "Turn off",
+    "test": "Test",
+    "testing": "Testing…",
+    "testOk": "Connected to {{server}} — {{count}} tools",
+    "testFailed": "Test failed: {{error}}",
+    "showTools": "Show tools",
+    "hideTools": "Hide tools",
+    "headers": "Headers",
+    "envVars": "Environment",
+    "typeStdio": "Local command",
+    "invalid": "Tasks skip this server: {{problem}}",
+    "appliesNote": "Changes apply from a task's next run.",
+    "adminOnly": "Only an admin can add or change custom MCP servers.",
+    "replaceConfirm": "A server named {{names}} already exists. Replace it with the pasted config?",
+    "deleteConfirm": "Delete the MCP server “{{name}}”? Tasks will no longer have its tools.",
+    "namePlaceholder": "e.g. Xiyou MCP",
+    "connecting": "Connecting…",
+    "connectFailed": "Couldn't connect to {{name}}, so it wasn't saved: {{why}}",
+    "reasons": {
+      "unauthorized": "the token is wrong or no longer valid",
+      "not_found": "there is no MCP server at this address",
+      "unreachable": "can't reach this address — check the URL and the network",
+      "timeout": "the service took too long to answer",
+      "command_missing": "the program to run isn't installed on this computer",
+      "exited": "the program quit right after starting"
+    },
+    "configErrors": {
+      "bad_json": "That doesn't look like an MCP config — paste the JSON or server URL the service gives you.",
+      "placeholder": "A header still has the sample text — replace it with your real token.",
+      "variable": "The config has a ${…} variable — replace it with the real token.",
+      "masked": "That's a masked token — copy the full one from the service.",
+      "oauth": "This service needs a browser sign-in, which tasks can't do — use the service's token option instead.",
+      "reserved_name": "\"{{name}}\" is a reserved name — pick another.",
+      "invalid_name": "Names use letters, digits, - and _ only.",
+      "bad_url": "The server address must start with http:// or https://.",
+      "unsupported": "This connection type isn't supported yet.",
+      "bad_config": "The config needs a server URL (url) or a command to run (command).",
+      "name_missing": "Give it a name."
+    },
+    "nameRequired": "Give it a name, e.g. Xiyou MCP.",
+    "keyHint": "The name the AI uses for its tools"
   },
   "secrets": {
     "showValue": "Show",
@@ -1336,6 +1409,14 @@
     "upgradeNotes": "Upgrade notes",
     "expandRest": "Show {{count}} more",
     "viewFullChangelog": "View the full changelog on GitHub"
+  },
+  "waitingTaskBanner": {
+    "message_one": "{{count}} task is waiting for your reply",
+    "message_other": "{{count}} tasks are waiting for your reply",
+    "action": "Open",
+    "plan_one": "{{count}} task has a plan waiting for your review",
+    "plan_other": "{{count}} tasks have a plan waiting for your review",
+    "review": "Review"
   },
   "planApprovalBanner": {
     "message_one": "{{count}} scheduled task has a plan waiting for your approval",
@@ -1686,6 +1767,211 @@
       "precheckDecode": "Could not read image dimensions locally (file may be corrupt or unsupported)",
       "lightboxTitle": "Image Preview · Slot #{{index}}",
       "lightboxResolution": "Resolution: {{value}}"
+    }
+  },
+  "activity": {
+    "sep": ", ",
+    "more": ", and {{count}} more",
+    "andMore": " and {{count}} more",
+    "thought_one": "Thought for a moment",
+    "thought_other": "Thought {{count}} times",
+    "done": {
+      "read_one": "read {{target}}",
+      "read_other": "read {{count}} files",
+      "search_one": "searched for {{target}}",
+      "search_other": "ran {{count}} searches",
+      "edit_one": "edited {{target}}",
+      "edit_other": "edited {{count}} files",
+      "run_one": "ran a command",
+      "run_other": "ran {{count}} commands",
+      "browse_one": "used the browser",
+      "browse_other": "used the browser {{count}} times",
+      "web_one": "searched the web",
+      "web_other": "searched the web {{count}} times",
+      "agent_one": "ran a helper agent",
+      "agent_other": "ran {{count}} helper agents",
+      "todo_one": "updated the to-do list",
+      "todo_other": "updated the to-do list",
+      "mcp_one": "used {{target}}",
+      "mcp_other": "used {{target}} ({{count}} calls)",
+      "other_one": "used {{target}}",
+      "other_other": "used {{target}} ×{{count}}",
+      "skill_one": "loaded the {{target}} skill",
+      "skill_other": "loaded {{count}} skills",
+      "ask_one": "asked you a question",
+      "ask_other": "asked you {{count}} questions",
+      "plan_one": "wrote a plan",
+      "plan_other": "wrote {{count}} plans",
+      "tools_one": "loaded tools",
+      "tools_other": "loaded tools {{count}} times"
+    },
+    "row": {
+      "read": "Read {{target}}",
+      "edit": "Edited {{target}}",
+      "search": "Searched for {{target}}",
+      "web": "Looked up {{target}}",
+      "run": "Ran {{target}}",
+      "browse": "Browser: {{target}}",
+      "agent": "Helper agent: {{target}}",
+      "todo": "Updated the to-do list",
+      "other": "Used {{target}}",
+      "skill": "Loaded skill {{target}}",
+      "ask": "Asked you a question",
+      "plan": "Wrote a plan",
+      "tools": "Loaded tools"
+    },
+    "live": {
+      "read": "Reading {{target}}",
+      "search": "Searching for {{target}}",
+      "edit": "Editing {{target}}",
+      "run": "Running {{target}}",
+      "browse": "Using the browser: {{target}}",
+      "web": "Looking up {{target}}",
+      "agent": "Helper agent: {{target}}",
+      "todo": "Updating the to-do list",
+      "mcp": "Using {{target}}",
+      "other": "Using {{target}}",
+      "skill": "Loading skill {{target}}",
+      "ask": "Waiting for your answer",
+      "plan": "Waiting for plan review",
+      "tools": "Loading tools"
+    },
+    "tool": {
+      "ads": {
+        "done_one": "called the Ads API",
+        "done_other": "called the Ads API {{count}} times",
+        "doneTarget": "called the Ads API: {{target}}",
+        "row": "Ads API: {{target}}",
+        "rowBare": "Called the Ads API",
+        "live": "Calling the Ads API: {{target}}",
+        "liveBare": "Calling the Ads API"
+      },
+      "emailRead": {
+        "done_one": "checked email",
+        "done_other": "checked email {{count}} times",
+        "doneTarget": "checked email: {{target}}",
+        "row": "Email: {{target}}",
+        "rowBare": "Checked email",
+        "live": "Checking email: {{target}}",
+        "liveBare": "Checking email"
+      },
+      "emailSend": {
+        "done_one": "sent an email",
+        "done_other": "sent {{count}} emails",
+        "doneTarget": "sent the email “{{target}}”",
+        "row": "Sent email: {{target}}",
+        "rowBare": "Sent an email",
+        "live": "Sending email: {{target}}",
+        "liveBare": "Sending an email"
+      },
+      "declareAd": {
+        "done_one": "declared the ad task",
+        "done_other": "declared the ad task {{count}} times",
+        "doneTarget": "declared the ad task ({{target}})",
+        "row": "Declared the ad task: {{target}}",
+        "rowBare": "Declared the ad task",
+        "live": "Declaring the ad task: {{target}}",
+        "liveBare": "Declaring the ad task"
+      },
+      "declareReport": {
+        "done_one": "declared the monthly report run",
+        "done_other": "declared the report run {{count}} times",
+        "doneTarget": "declared the {{target}} report run",
+        "row": "Declared the report run: {{target}}",
+        "rowBare": "Declared the report run",
+        "live": "Declaring the report run: {{target}}",
+        "liveBare": "Declaring the report run"
+      },
+      "subtask": {
+        "done_one": "created a sub-task",
+        "done_other": "created {{count}} sub-tasks",
+        "doneTarget": "created the sub-task “{{target}}”",
+        "row": "Sub-task: {{target}}",
+        "rowBare": "Created a sub-task",
+        "live": "Creating sub-task: {{target}}",
+        "liveBare": "Creating a sub-task"
+      },
+      "tasks": {
+        "done_one": "listed tasks",
+        "done_other": "listed tasks {{count}} times",
+        "doneTarget": "listed tasks",
+        "row": "Listed tasks",
+        "rowBare": "Listed tasks",
+        "live": "Listing tasks",
+        "liveBare": "Listing tasks"
+      },
+      "stores": {
+        "done_one": "listed stores",
+        "done_other": "listed stores {{count}} times",
+        "doneTarget": "listed stores",
+        "row": "Listed stores",
+        "rowBare": "Listed stores",
+        "live": "Listing stores",
+        "liveBare": "Listing stores"
+      },
+      "result": {
+        "done_one": "submitted the result",
+        "done_other": "submitted the result {{count}} times",
+        "doneTarget": "submitted the result",
+        "row": "Submitted the result",
+        "rowBare": "Submitted the result",
+        "live": "Submitting the result",
+        "liveBare": "Submitting the result"
+      },
+      "error": {
+        "done_one": "reported a failure",
+        "done_other": "reported a failure {{count}} times",
+        "doneTarget": "reported a failure: {{target}}",
+        "row": "Reported a failure: {{target}}",
+        "rowBare": "Reported a failure",
+        "live": "Reporting a failure: {{target}}",
+        "liveBare": "Reporting a failure"
+      },
+      "chat": {
+        "done_one": "sent a chat message",
+        "done_other": "sent {{count}} chat messages",
+        "doneTarget": "sent a chat message: {{target}}",
+        "row": "Chat: {{target}}",
+        "rowBare": "Sent a chat message",
+        "live": "Sending chat message: {{target}}",
+        "liveBare": "Sending a chat message"
+      },
+      "image": {
+        "done_one": "generated an image",
+        "done_other": "generated {{count}} images",
+        "doneTarget": "generated the image {{target}}",
+        "row": "Image: {{target}}",
+        "rowBare": "Generated an image",
+        "live": "Generating image: {{target}}",
+        "liveBare": "Generating an image"
+      },
+      "scheduleState": {
+        "done_one": "used the schedule's saved progress",
+        "done_other": "used the schedule's progress {{count}} times",
+        "doneTarget": "used schedule progress: {{target}}",
+        "row": "Schedule progress: {{target}}",
+        "rowBare": "Used the schedule's progress",
+        "live": "Reading schedule progress: {{target}}",
+        "liveBare": "Reading schedule progress"
+      },
+      "cron": {
+        "done_one": "managed scheduled jobs",
+        "done_other": "managed scheduled jobs {{count}} times",
+        "doneTarget": "added the scheduled job “{{target}}”",
+        "row": "Scheduled job: {{target}}",
+        "rowBare": "Listed scheduled jobs",
+        "live": "Adding scheduled job: {{target}}",
+        "liveBare": "Checking scheduled jobs"
+      },
+      "skills": {
+        "done_one": "managed skills",
+        "done_other": "managed skills {{count}} times",
+        "doneTarget": "saved the skill {{target}}",
+        "row": "Skill: {{target}}",
+        "rowBare": "Listed skills",
+        "live": "Saving skill: {{target}}",
+        "liveBare": "Checking skills"
+      }
     }
   }
 }

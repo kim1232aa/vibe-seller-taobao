@@ -11,42 +11,43 @@ import { TaskStartCard } from './TaskStartCard'
 import { MessageBubble } from './MessageBubble'
 import { NoticeBanner } from './NoticeBanner'
 import { ExecutionSeparator } from './ExecutionSeparator'
-import { ToolCallGroup } from './ToolCallCard'
+import { ActivityGroup, ToolCallLine } from './ToolCallCard'
 import { ThinkingBlock, WorkingIndicator } from './ThinkingBlock'
 import { QuestionBanner } from '../QuestionBanner'
 import { ImageRequestCard } from './ImageRequestCard'
 import { GeneratedImageCard } from './GeneratedImageCard'
 import { StepIcon } from '../ui'
 import type { ConversationItem, TodoItem, TaskStep, Task } from '../../types'
+import { daysLeft, parseWaitCondition, waitBadgeKey, waitDeadline } from '../../lib/waitCondition'
 
 type DisplayItem =
   | { kind: 'item'; item: ConversationItem }
-  | { kind: 'tool_group'; items: ConversationItem[] }
+  | { kind: 'activity'; items: ConversationItem[] }
 
-/** Group consecutive tool_call items at render time. */
+const isWorkStep = (item: ConversationItem) =>
+  item.type === 'tool_call' || item.type === 'thinking'
+
+/** Fold each run of consecutive working steps (thinking + tool calls)
+ *  into one collapsible activity line; a lone step renders as itself. */
 function groupItems(items: ConversationItem[]): DisplayItem[] {
   const result: DisplayItem[] = []
-  let toolBuf: ConversationItem[] = []
+  let buf: ConversationItem[] = []
 
-  const flushTools = () => {
-    if (toolBuf.length === 0) return
-    if (toolBuf.length === 1) {
-      result.push({ kind: 'tool_group', items: [...toolBuf] })
-    } else {
-      result.push({ kind: 'tool_group', items: [...toolBuf] })
-    }
-    toolBuf = []
+  const flush = () => {
+    if (buf.length === 1) result.push({ kind: 'item', item: buf[0] })
+    else if (buf.length > 1) result.push({ kind: 'activity', items: buf })
+    buf = []
   }
 
   for (const item of items) {
-    if (item.type === 'tool_call') {
-      toolBuf.push(item)
+    if (isWorkStep(item)) {
+      buf.push(item)
     } else {
-      flushTools()
+      flush()
       result.push({ kind: 'item', item })
     }
   }
-  flushTools()
+  flush()
   return result
 }
 
@@ -159,6 +160,7 @@ interface ConversationStreamProps {
   otherInputs: Record<string, string>
   showOtherInput: Record<string, boolean>
   onSelectAnswer: (questionText: string, answer: string) => void
+  onSetAnswer: (questionText: string, answer: string) => void
   onToggleOther: (questionText: string) => void
   onSetOtherAnswer: (questionText: string, text: string) => void
   onSubmitAll: (overrideAnswers?: Record<string, string>) => void
@@ -208,6 +210,7 @@ export function ConversationStream({
   otherInputs,
   showOtherInput,
   onSelectAnswer,
+  onSetAnswer,
   onToggleOther,
   onSetOtherAnswer,
   onSubmitAll,
@@ -258,8 +261,14 @@ export function ConversationStream({
         let taskStartRendered = false
         const allPlanVersions = items.filter(i => i.type === 'plan' && i.plan).map(i => i.plan!)
         const renderDI = (di: DisplayItem, idx: number): ReactNode => {
-        if (di.kind === 'tool_group') {
-          return <ToolCallGroup key={`tg-${idx}`} items={di.items.map(i => i.toolCall!)} />
+        if (di.kind === 'activity') {
+          return (
+            <ActivityGroup
+              key={di.items[0].id}
+              items={di.items}
+              live={isActive && idx === displayItems.length - 1}
+            />
+          )
         }
         const item = di.item
         switch (item.type) {
@@ -299,6 +308,8 @@ export function ConversationStream({
             }
             return <MessageBubble key={item.id} role="user" content={item.message!.content} />
           }
+          case 'answer':
+            return <MessageBubble key={item.id} role="answer" content={item.message!.content} />
           case 'agent_message':
             return <MessageBubble key={item.id} role="assistant" content={item.message!.content} onOpenVisionSetup={onOpenVisionSetup} />
           case 'streaming':
@@ -307,6 +318,8 @@ export function ConversationStream({
             return <NoticeBanner key={item.id} notice={item.notice!} />
           case 'execution_separator':
             return <ExecutionSeparator key={item.id} />
+          case 'tool_call':
+            return <ToolCallLine key={item.id} {...item.toolCall!} />
           case 'thinking':
             return (
               <ThinkingBlock
@@ -316,6 +329,10 @@ export function ConversationStream({
               />
             )
           case 'result':
+            // An empty result only marks the end of a turn (kept for the
+            // turn-end signal, app/ai/claude_backend_stream.py) — there is
+            // nothing to show, and an empty card reads as a lost answer.
+            if (!(item.result ?? '').trim()) return null
             return <ResultCard key={item.id} result={item.result || ''} label={t('tasks.result')} />
           case 'question': {
             const isActive = pendingQuestions?.request_id === item.questions?.request_id
@@ -329,12 +346,15 @@ export function ConversationStream({
                   showOtherInput={showOtherInput}
                   otherInputs={otherInputs}
                   onSelectAnswer={onSelectAnswer}
+                  onSetAnswer={onSetAnswer}
                   onToggleOther={onToggleOther}
                   onSetOtherAnswer={onSetOtherAnswer}
                   onSubmitAll={onSubmitAll}
                 />
               )
             }
+            // Answered: the answer card on the user's side shows it.
+            if (!item.questionInterrupted) return null
             return (
               <AnsweredQuestions
                 key={item.id}
@@ -385,9 +405,10 @@ export function ConversationStream({
         // User messages, plans, results, separators and questions render
         // standalone at full column width.
         const isAssistantSide = (di: DisplayItem) =>
-          di.kind === 'tool_group' ||
+          di.kind === 'activity' ||
           (di.kind === 'item' &&
             (di.item.type === 'agent_message' ||
+              di.item.type === 'tool_call' ||
               di.item.type === 'streaming' ||
               di.item.type === 'thinking'))
 
@@ -424,38 +445,84 @@ export function ConversationStream({
       {pendingQuestions && pendingQuestions.questions.length > 0 &&
         !items.some(i => i.type === 'question' && i.questions?.request_id === pendingQuestions.request_id) && (
         <QuestionBanner
+          key={pendingQuestions.request_id}
           bannerRef={questionBannerRef}
           questions={pendingQuestions.questions}
           selectedAnswers={selectedAnswers}
           showOtherInput={showOtherInput}
           otherInputs={otherInputs}
           onSelectAnswer={onSelectAnswer}
+          onSetAnswer={onSetAnswer}
           onToggleOther={onToggleOther}
           onSetOtherAnswer={onSetOtherAnswer}
           onSubmitAll={onSubmitAll}
         />
       )}
 
+      {/* A question nobody answered before the wait ran out: shown, read-only,
+          so the reply the stop message asks for has something to answer. */}
+      {task.status === 'failed' && task.error_category === 'wait_timeout' && (() => {
+        const asked = parseWaitCondition(task.wait_condition)?.cond.pending_question as
+          { questions?: { header?: string; question: string; options?: { label: string }[] }[] } | undefined
+        if (!asked?.questions?.length) return null
+        return (
+          <div data-testid="unanswered-question" className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 space-y-2">
+            <p className="text-xs font-medium text-gray-500">{t('tasks.unansweredQuestion')}</p>
+            {asked.questions.map((q, i) => (
+              <div key={i} className="text-sm text-gray-800">
+                {q.header && <span className="px-1.5 py-0.5 bg-gray-200 text-gray-600 rounded text-[10px] font-semibold mr-2">{q.header}</span>}
+                <span>{q.question}</span>
+                {q.options && q.options.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {q.options.map((o, j) => (
+                      <span key={j} className="px-2 py-0.5 text-xs border border-gray-200 rounded bg-white text-gray-600">{o.label}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )
+      })()}
+
       {/* Waiting info card */}
-      {task.status === 'waiting' && task.wait_condition && (() => {
+      {task.status === 'waiting' && (() => {
+        const wait = parseWaitCondition(task.wait_condition)
+        if (!wait) return null
+        const badge = (
+          <span className={`px-1.5 py-0.5 text-[10px] rounded-full font-medium ${wait.kind === 'manual' ? 'bg-gray-100 text-gray-600' : 'bg-indigo-100 text-indigo-700'}`}>
+            {t(waitBadgeKey(wait.kind))}
+          </span>
+        )
+        if (wait.kind === 'children') {
+          // Ended only by the last sub-task finishing: no reason, no
+          // deadline, nothing for the user to do here.
+          return (
+            <div className="bg-amber-50 rounded-lg border border-amber-200 p-4" data-testid="waiting-subtasks">
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-amber-600 text-lg">&#9203;</span>
+                <h3 className="text-sm font-semibold text-amber-800">{t('status.waiting')}</h3>
+                {badge}
+              </div>
+              <p className="text-sm text-gray-700">{t('waiting.subtasksHint')}</p>
+            </div>
+          )
+        }
         try {
-          const cond = JSON.parse(task.wait_condition)
-          const strategy = cond.check_strategy || 'manual'
+          const cond = wait.cond as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
+          const strategy = wait.kind
           const waitingSince = cond.waiting_since ? new Date(cond.waiting_since) : null
           const nextCheck = cond.next_check_at ? new Date(cond.next_check_at) : null
-          const maxDays = cond.max_wait_days || 30
+          const deadline = waitDeadline(cond)
           // eslint-disable-next-line react-hooks/purity -- relative time display needs current time
-          const daysSince = waitingSince ? Math.floor((Date.now() - waitingSince.getTime()) / 86400000) : 0
-          const daysRemaining = Math.max(0, maxDays - daysSince)
+          const daysRemaining = deadline ? daysLeft(deadline, Date.now()) : Number(cond.max_wait_days || 30)
           const keywords: string[] = cond.keywords || []
           return (
             <div className="bg-amber-50 rounded-lg border border-amber-200 p-4">
               <div className="flex items-center gap-2 mb-3">
                 <span className="text-amber-600 text-lg">&#9203;</span>
                 <h3 className="text-sm font-semibold text-amber-800">{t('status.waiting')}</h3>
-                <span className={`px-1.5 py-0.5 text-[10px] rounded-full font-medium ${strategy === 'email' ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-100 text-gray-600'}`}>
-                  {strategy === 'email' ? t('waiting.autoEmail') : t('waiting.manual')}
-                </span>
+                {badge}
               </div>
               <div className="space-y-2 text-sm">
                 <div>
@@ -482,9 +549,12 @@ export function ConversationStream({
                     ))}</span>
                   </div>
                 )}
-                <div>
+                <div data-testid="waiting-deadline">
                   <span className="text-amber-700 font-medium">{t('waiting.maxDays')}:</span>
                   <span className="ml-2 text-gray-600">{t('waiting.daysRemaining', { days: daysRemaining })}</span>
+                  {deadline && (
+                    <span className="ml-1 text-gray-500">{t('waiting.deadlineAt', { time: deadline.toLocaleString() })}</span>
+                  )}
                 </div>
               </div>
             </div>

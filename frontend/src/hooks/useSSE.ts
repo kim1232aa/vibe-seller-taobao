@@ -6,7 +6,7 @@ import { uuid } from '../uuid'
 import { patchById } from '../lib/patchById'
 import { NOTICE_ROLE, parseNotice } from '../lib/notice'
 import { ATTENTION_EVENT } from './useScheduleAttention'
-import { appendResult } from '../lib/conversation'
+import { addLiveResult, refreshLatestResult } from '../lib/conversation'
 
 /** Finalize any streaming thinking block — set isStreaming to false. */
 function _finalizeThinking(items: ConversationItem[]): ConversationItem[] {
@@ -125,11 +125,48 @@ export function useSSE({
           return
         }
         if (data.type === 'task_update') {
-          const patch: Partial<Task> = { status: data.status, error: data.error }
+          // An error and its category travel together: the view shows the
+          // category's message (tasks.error_<category>), so a live update
+          // that set only `error` showed the raw backend text until reload.
+          const patch: Partial<Task> = { status: data.status, error: data.error, error_category: data.error_category }
           if (data.plan !== undefined) patch.plan = data.plan
+          if (typeof data.result === 'string' && data.result) {
+            // A result set by the server, not an agent message — e.g. a
+            // parent completed with its subtasks' combined answer.
+            patch.result = data.result
+            if (selectedTaskIdRef.current === data.task_id) {
+              const result: string = data.result
+              setConversationItems(items => refreshLatestResult(items, result))
+            }
+          }
           setTasks(prev => patchById(prev, data.task_id, t => ({ ...t, ...patch })))
           if (setScheduleTasks) {
             setScheduleTasks(prev => patchById(prev, data.task_id, t => ({ ...t, ...patch })))
+          }
+          if (
+            (data.status === 'failed' || data.status === 'completed')
+            && selectedTaskIdRef.current === data.task_id
+          ) {
+            // A finished task asks nothing (the server's pending_question_for
+            // agrees). A parked question has no agent left to send
+            // agent_done, so when the wait runs out or someone stops the
+            // task, this is what retires its card — else a dead "Submit
+            // Answers" stayed until reload.
+            setPendingQuestions(null)
+            setSelectedAnswers({})
+            setOtherInputs({})
+            setShowOtherInput({})
+          }
+          if (data.status === 'waiting') {
+            // The event names the status only; what the task waits for
+            // (its subtasks, a reply, an email) lives on the row, and the
+            // badge and waiting card are drawn from it.
+            const taskId: string = data.task_id
+            api.get(`/api/tasks/${taskId}`).then((t: Task) => {
+              const wait = { wait_condition: t.wait_condition }
+              setTasks(prev => patchById(prev, taskId, x => ({ ...x, ...wait })))
+              setSelectedTask(prev => (prev && prev.id === taskId ? { ...prev, ...wait } : prev))
+            }).catch(() => {})
           }
 
           setSelectedTask(prev => {
@@ -274,6 +311,15 @@ export function useSSE({
                     }]
                   })
                 }
+              } else if (data.role === 'answer') {
+                if (selectedTaskIdRef.current === data.task_id) {
+                  setConversationItems(items => [...items, {
+                    id: `answer-${uuid()}`,
+                    type: 'answer' as const,
+                    timestamp: new Date().toISOString(),
+                    message: { role: 'answer', content: data.content },
+                  }])
+                }
               } else if (data.role === 'user') {
                 setAgentMessages(p => [...p, { role: data.role, content: data.content }])
                 // Append user message if not already there (optimistic add)
@@ -298,12 +344,12 @@ export function useSSE({
                   // Every turn's result is a result card, as on reload
                   // (lib/conversation.ts); it replaces the same text
                   // just shown as a plain message.
-                  setConversationItems(items => appendResult(_finalizeThinking(items), {
+                  setConversationItems(items => addLiveResult(_finalizeThinking(items), {
                     id: `result-${uuid()}`,
                     type: 'result' as const,
                     timestamp: new Date().toISOString(),
                     result: data.content,
-                  }))
+                  }, data.provisional === true))
                 }
               } else if (data.role === NOTICE_ROLE) {
                 const notice = parseNotice(data.content)

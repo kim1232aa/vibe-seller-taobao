@@ -267,7 +267,7 @@ export interface ImageModelOption {
 export type ConversationItemType =
   | 'plan' | 'user_message' | 'agent_message'
   | 'streaming' | 'question' | 'execution_separator'
-  | 'result' | 'tool_call' | 'thinking'
+  | 'result' | 'tool_call' | 'thinking' | 'answer'
   | 'image_request' | 'generated_image' | 'notice'
 
 export interface PlanVersion {
@@ -294,6 +294,9 @@ export interface ConversationItem {
   // the card is retired as "you replied instead", not "answered".
   questionInterrupted?: boolean
   result?: string
+  // A result card shown before the turn's own result arrives (the agent
+  // recorded its result); that result takes its place.
+  provisionalResult?: boolean
   toolCall?: { tool: string; input?: Record<string, unknown> }
   thinking?: { content: string; isStreaming: boolean }
   notice?: TaskNotice
@@ -394,6 +397,18 @@ export interface PlannerQuestionItem {
   title: string
   store_id: string | null
   task_id: string
+}
+
+/** A task that moves on only when a person acts (GET /api/tasks/attention):
+ * a question to answer, any other wait only a reply ends, or a plan-mode
+ * task's plan to review. */
+export interface WaitingTaskItem {
+  task_id: string
+  title: string
+  store_id: string | null
+  kind: 'question' | 'reply' | 'plan'
+  since: string | null
+  deadline: string | null
 }
 
 // ─── API tokens (external-agent access) ───────────────

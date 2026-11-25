@@ -249,7 +249,7 @@ async def test_answer_resumes_parked_task_to_completed(
     msgs = (await admin_client.get(f'/api/tasks/{task_id}/messages')).json()
     users = [m['content'] for m in msgs if m['role'] == 'user']
     # The opening prompt once, then the answer as the user's turn.
-    assert users[-1] == 'Which shipping option? → Express'
+    assert users[-1] == 'Q: Which shipping option?\nA: Express'
     assert not any('earlier AskUserQuestion' in u for u in users)
 
 
@@ -266,6 +266,25 @@ async def test_answer_before_timeout_keeps_in_process_path(
     done = await _wait_status(admin_client, task_id, 'completed')
     assert done['result'] == 'Chose: Express'
     assert len(fake.get_calls(task_id, 'run')) == 1
+
+
+async def test_a_live_answer_is_shown_as_question_and_answer(
+    admin_client, install_fake_agent, monkeypatch
+):
+    fake = install_fake_agent
+    monkeypatch.setenv('VIBE_QUESTION_ANSWER_TIMEOUT_S', '5')
+    store_id = await _store(admin_client)
+    task_id = await _create(admin_client, fake, store_id, 'Ask', _asking())
+    await _wait_question(admin_client, task_id)
+    assert (await _answer(admin_client, task_id)).json() == {'ok': True}
+    await _wait_status(admin_client, task_id, 'completed')
+    msgs = (await admin_client.get(f'/api/tasks/{task_id}/messages')).json()
+    shown = [m['content'] for m in msgs if m['role'] == 'answer']
+    assert shown == ['Q: Which shipping option?\nA: Express']
+    # Not a user turn.
+    assert not [
+        m for m in msgs if m['role'] == 'user' and 'Express' in m['content']
+    ]
 
 
 async def test_answer_during_parking_window_resumes(

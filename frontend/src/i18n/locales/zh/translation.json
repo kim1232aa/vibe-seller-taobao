@@ -133,6 +133,8 @@
     "continueMessage": "继续之前的任务，现在重试；复用磁盘上已有的进度和数据，不要从头重写。",
     "rerun": "重新运行",
     "error_agent_loop": "AI 一直在重复同样的操作，已自动停止，请重试。",
+    "error_wait_timeout": "一直没等到回复，任务已自动停止。在下方输入框回复，AI 会从停下的地方接着做；点「重试」会从头再来。",
+    "unansweredQuestion": "你还没回答这个问题。直接在下方输入框回复，AI 会接着往下做。",
     "copyAll": "全部复制",
     "copied": "已复制!",
     "scheduled": "已计划",
@@ -161,6 +163,7 @@
     "interruptedQuestions": "你改为发送了消息（未作答）",
     "other": "其他...",
     "typeAnswer": "输入您的回答...",
+    "multiSelectHint": "可多选",
     "dismissQuestions": "自由输入回复",
     "backToOptions": "返回选项",
     "freeTextPlaceholder": "输入您的回复...",
@@ -198,8 +201,6 @@
     "modePlan": "先审核",
     "modeAutoDesc": "跳过审核，立即执行",
     "modePlanDesc": "先生成方案，确认后执行",
-    "modeTooltipForced": "此类任务在执行前会始终展示方案供你审阅。",
-    "planModeLabel": "先审方案",
     "executePlan": "执行计划",
     "approvePlan": "确认执行",
     "planReadyConfirm": "计划已就绪，请审核后确认执行或编辑修改。",
@@ -230,6 +231,10 @@
     "revisedFrom": "修订自 v{{version}}",
     "stepProgress": "步骤 {{completed}}/{{total}}",
     "viewPlan": "查看计划",
+    "answerBubbleQuestion": "问题",
+    "answerBubbleAnswer": "回答",
+    "hidePlan": "收起",
+    "planUpdated": "计划已更新",
     "planFeedbackHint": "发送反馈修改计划，或确认执行",
     "planFeedbackPlaceholder": "建议修改...",
     "wakeMessagePlaceholder": "发送消息以恢复任务...",
@@ -616,7 +621,7 @@
     "visionMagpieHttpsRequired": "需使用 https://（http:// 重定向会导致 POST 请求失败）。",
     "visionKeepExistingKeyHint": "密钥留空保存不会清空已存储的密钥。",
     "yuehulianNoAccount": "未配置账号",
-    "yuehulianAddAccount": "添加账号",
+    "addAccount": "添加账号",
     "yuehulianOneAccount": "悦互联一台机器只支持一个账号，请先在设置页面删除所有悦互联店铺，再添加新账号。",
     "ziniaoLocalOnlyNote": "账号密码只保存在这台电脑上，不会上传。",
     "ziniaoLoadingHint": "紫鸟没打开或是手动打开的，Vibe Seller 会自动帮你重新打开，可能要一两分钟。",
@@ -736,7 +741,7 @@
         "gws_auth": "打开下面的链接，选择要连接的 Google 账号。Google 提示「Google 尚未验证此应用」时，那是你刚才自己创建的应用，点「继续」；再点一次「继续」；然后勾选「全选」，点「继续」。看到「Success!」就可以关掉那个页面。"
       },
       "notice": {
-        "feishu_missing_scopes": "已经连接好了。不过飞书管理员限制了下面这些权限，用到它们的功能暂时不能用：{{detail}}。其他功能不受影响。如果需要这些功能，请飞书管理员放开这些权限，然后回来点「{{button}}」。",
+        "feishu_missing_scopes": "已经开通完毕。除{{detail}}需要飞书管理员授权才能使用外，其余功能不受影响。如需开通，请阅读文档，授权后点「{{button}}」。",
         "feishu_no_refresh_token": "已经连接好了，但这次登录不能自动续期：用你的飞书账号做的操作到 {{detail}} 就会失效，之后需要重新登录；以飞书应用身份做的操作不受影响。要让登录一直有效，请飞书应用的管理员打开下面的链接，在「安全设置」里开启「刷新 user_access_token」，创建并发布新版本，然后回来点「{{button}}」。",
         "dingtalk_cli_access": "钉钉还没有允许 Vibe Seller 使用你们组织的数据。这要钉钉组织的管理员在钉钉开发者后台打开，再点「{{button}}」解决不了。请管理员按下面的步骤操作："
       },
@@ -798,7 +803,15 @@
         "gws_moved": "Google Workspace 现在可以直接在这里开通，不用再自己安装任何东西。之前在这台电脑上自己安装的 Google Workspace 工具保持原样，但 AI 不再使用它。请点「开通」重新连接一次。"
       },
       "signInExpired": "登录已失效",
-      "enabledNeedsSignIn": "AI 暂时用不了，请点「重新登录」"
+      "enabledNeedsSignIn": "AI 暂时用不了，请点「重新登录」",
+      "guideLink": {
+        "feishu_missing_scopes": "开通说明"
+      },
+      "scopeFeature": {
+        "meetingScreenshot": "视频会议截图"
+      },
+      "scopeWithCode": "{{feature}}（{{scope}}）",
+      "listSeparator": "、"
     }
   },
   "stores": {
@@ -961,7 +974,7 @@
     "resolved": "已解决",
     "closed": "已关闭",
     "designing": "规划中",
-    "planned": "已规划",
+    "pending_approval": "待审批",
     "queued": "排队中"
   },
   "schedules": {
@@ -982,6 +995,7 @@
     "time": "时间",
     "dayOfWeek": "星期",
     "dayOfMonth": "日期",
+    "dayNotSet": "（未设日期）",
     "active": "运行中",
     "paused": "已暂停",
     "system": "系统",
@@ -1109,8 +1123,11 @@
     "noWaiting": "没有等待中的任务",
     "autoEmail": "自动: 邮件",
     "manual": "手动",
+    "subtasks": "等待子任务",
+    "subtasksHint": "所有子任务结束后会自动继续，并在这里汇总结果。",
     "wakeMessage": "给 AI 的补充信息（可选）...",
     "daysRemaining": "剩余 {{days}} 天",
+    "deadlineAt": "（到 {{time}} 还没回复，会自动停止）",
     "hours": "{{hours}} 小时"
   },
   "email": {
@@ -1205,7 +1222,9 @@
     "wrongAccountHere": "⚠ 注意检查登录的卖家账号是不是这个店铺的，不然会绑定到别的账号去。",
     "checking": "检查中…",
     "authorizedDone": "✓ {{store}} 已授权：{{markets}}",
-    "notYetAuthorized": "还没有看到这个店铺的授权。请确认已在紫鸟或对应的浏览器里完成 Amazon 授权，看到「授权成功」页面后再点。",
+    "notYetAuthorized": "授权未完成，请确认已在紫鸟或对应的浏览器里完成亚马逊授权，回到这里再点「授权完成」。",
+    "noAdPermission": "授权失败：当前亚马逊账号无广告页面权限，请切换账号并重新获取授权链接授权。",
+    "consentFailed": "授权失败：亚马逊服务暂时无响应，请稍后重新授权。",
     "unbind": "取消授权",
     "unbindTitle": "取消 {{store}} 的授权",
     "unbindExplain": "取消后，广告 API 服务将不再为本机操作这个店铺的广告，AI 会改用浏览器操作。之后可以随时重新授权。",
@@ -1271,6 +1290,60 @@
     "copy": "复制",
     "copied": "已复制",
     "done": "完成"
+  },
+  "customMcp": {
+    "title": "自定义 MCP",
+    "description": "连接外部工具和数据，所有任务都能用。",
+    "add": "添加 MCP",
+    "configLabel": "MCP 配置",
+    "configHint": "粘贴服务商提供的 JSON 配置或服务地址。",
+    "configRequired": "请先粘贴配置",
+    "nameLabel": "名称",
+    "empty": "还没有添加自定义 MCP。",
+    "enabled": "已启用",
+    "disabled": "已停用",
+    "enable": "启用",
+    "disable": "停用",
+    "test": "测试连接",
+    "testing": "正在测试…",
+    "testOk": "已连接 {{server}}，共 {{count}} 个工具",
+    "testFailed": "测试失败：{{error}}",
+    "showTools": "查看工具",
+    "hideTools": "收起工具",
+    "headers": "请求头",
+    "envVars": "环境变量",
+    "typeStdio": "本地命令",
+    "invalid": "任务会跳过这个服务：{{problem}}",
+    "appliesNote": "改动从任务下次运行开始生效。",
+    "adminOnly": "只有管理员可以添加或修改自定义 MCP。",
+    "replaceConfirm": "已经有名为 {{names}} 的服务，要用刚粘贴的配置替换它吗？",
+    "deleteConfirm": "删除 MCP 服务「{{name}}」？删除后任务将不能再使用它的工具。",
+    "namePlaceholder": "例如 西柚MCP",
+    "connecting": "正在连接…",
+    "connectFailed": "连不上 {{name}}，没有保存：{{why}}",
+    "reasons": {
+      "unauthorized": "Token 不对或已失效",
+      "not_found": "这个地址上没有 MCP 服务",
+      "unreachable": "连不上这个地址，请检查网址和网络",
+      "timeout": "服务太久没有响应",
+      "command_missing": "这台电脑上没有找到要运行的程序，请先安装",
+      "exited": "程序启动后马上退出了"
+    },
+    "configErrors": {
+      "bad_json": "没认出这段内容，请粘贴服务商提供的 JSON 配置或服务地址。",
+      "placeholder": "请求头里还是示例文字，请换成真实的 Token。",
+      "variable": "配置里有 ${…} 变量，请换成真实的 Token。",
+      "masked": "这是打码后的 Token，请从服务商那里复制完整的。",
+      "oauth": "这个服务要在浏览器里登录授权，任务没法用。请改用服务商提供的 Token 接入。",
+      "reserved_name": "「{{name}}」是系统保留的名称，请换一个。",
+      "invalid_name": "名称只能用字母、数字、- 和 _。",
+      "bad_url": "服务地址要以 http:// 或 https:// 开头。",
+      "unsupported": "暂不支持这种连接方式。",
+      "bad_config": "配置里要有服务地址（url）或启动命令（command）。",
+      "name_missing": "请填写名称。"
+    },
+    "nameRequired": "请填写名称，例如 西柚MCP。",
+    "keyHint": "AI 调用工具时用的名字"
   },
   "secrets": {
     "showValue": "显示",
@@ -1338,6 +1411,14 @@
     "upgradeNotes": "升级须知",
     "expandRest": "展开其余 {{count}} 条",
     "viewFullChangelog": "在 GitHub 查看完整更新日志"
+  },
+  "waitingTaskBanner": {
+    "message_one": "{{count}} 个任务在等你回复",
+    "message_other": "{{count}} 个任务在等你回复",
+    "action": "去处理",
+    "plan_one": "{{count}} 个任务的方案待你审核",
+    "plan_other": "{{count}} 个任务的方案待你审核",
+    "review": "去审核"
   },
   "planApprovalBanner": {
     "message_one": "{{count}} 个定时任务的方案待你审批",
@@ -1688,6 +1769,211 @@
       "precheckDecode": "无法读取图片宽高（文件可能已损坏或格式不受支持）",
       "lightboxTitle": "大图预览 · 第 #{{index}} 格",
       "lightboxResolution": "分辨率：{{value}}"
+    }
+  },
+  "activity": {
+    "sep": "，",
+    "more": "，等另外 {{count}} 项",
+    "andMore": " 等 {{count}} 个",
+    "thought_one": "思考了一下",
+    "thought_other": "思考了 {{count}} 次",
+    "done": {
+      "read_one": "读取 {{target}}",
+      "read_other": "读取 {{count}} 个文件",
+      "search_one": "搜索 {{target}}",
+      "search_other": "搜索 {{count}} 次",
+      "edit_one": "编辑 {{target}}",
+      "edit_other": "编辑 {{count}} 个文件",
+      "run_one": "运行 1 条命令",
+      "run_other": "运行 {{count}} 条命令",
+      "browse_one": "操作浏览器 1 次",
+      "browse_other": "操作浏览器 {{count}} 次",
+      "web_one": "联网搜索 1 次",
+      "web_other": "联网搜索 {{count}} 次",
+      "agent_one": "派出 1 个助手",
+      "agent_other": "派出 {{count}} 个助手",
+      "todo_one": "更新待办",
+      "todo_other": "更新待办",
+      "mcp_one": "使用 {{target}}",
+      "mcp_other": "使用 {{target}}（{{count}} 次）",
+      "other_one": "使用 {{target}}",
+      "other_other": "使用 {{target}} ×{{count}}",
+      "skill_one": "加载技能 {{target}}",
+      "skill_other": "加载 {{count}} 个技能",
+      "ask_one": "向你提问",
+      "ask_other": "向你提问 {{count}} 次",
+      "plan_one": "提交计划",
+      "plan_other": "提交计划 {{count}} 次",
+      "tools_one": "加载工具",
+      "tools_other": "加载工具 {{count}} 次"
+    },
+    "row": {
+      "read": "读取 {{target}}",
+      "edit": "编辑 {{target}}",
+      "search": "搜索 {{target}}",
+      "web": "查阅 {{target}}",
+      "run": "运行：{{target}}",
+      "browse": "浏览器：{{target}}",
+      "agent": "助手：{{target}}",
+      "todo": "更新待办",
+      "other": "使用 {{target}}",
+      "skill": "加载技能 {{target}}",
+      "ask": "向你提问",
+      "plan": "提交计划",
+      "tools": "加载工具"
+    },
+    "live": {
+      "read": "正在读取 {{target}}",
+      "search": "正在搜索 {{target}}",
+      "edit": "正在编辑 {{target}}",
+      "run": "正在运行：{{target}}",
+      "browse": "正在操作浏览器：{{target}}",
+      "web": "正在查阅 {{target}}",
+      "agent": "助手：{{target}}",
+      "todo": "正在更新待办",
+      "mcp": "正在使用 {{target}}",
+      "other": "正在使用 {{target}}",
+      "skill": "正在加载技能 {{target}}",
+      "ask": "等待你的回复",
+      "plan": "等待审核计划",
+      "tools": "正在加载工具"
+    },
+    "tool": {
+      "ads": {
+        "done_one": "调用广告 API",
+        "done_other": "调用广告 API {{count}} 次",
+        "doneTarget": "调用广告 API：{{target}}",
+        "row": "广告 API：{{target}}",
+        "rowBare": "调用广告 API",
+        "live": "正在调用广告 API：{{target}}",
+        "liveBare": "正在调用广告 API"
+      },
+      "emailRead": {
+        "done_one": "查看邮件",
+        "done_other": "查看邮件 {{count}} 次",
+        "doneTarget": "查看邮件：{{target}}",
+        "row": "邮件：{{target}}",
+        "rowBare": "查看邮件",
+        "live": "正在查看邮件：{{target}}",
+        "liveBare": "正在查看邮件"
+      },
+      "emailSend": {
+        "done_one": "发送邮件",
+        "done_other": "发送 {{count}} 封邮件",
+        "doneTarget": "发送邮件「{{target}}」",
+        "row": "发送邮件：{{target}}",
+        "rowBare": "发送邮件",
+        "live": "正在发送邮件：{{target}}",
+        "liveBare": "正在发送邮件"
+      },
+      "declareAd": {
+        "done_one": "声明广告任务",
+        "done_other": "声明广告任务 {{count}} 次",
+        "doneTarget": "声明广告任务（{{target}}）",
+        "row": "声明广告任务：{{target}}",
+        "rowBare": "声明广告任务",
+        "live": "正在声明广告任务：{{target}}",
+        "liveBare": "正在声明广告任务"
+      },
+      "declareReport": {
+        "done_one": "声明月度报表",
+        "done_other": "声明月度报表 {{count}} 次",
+        "doneTarget": "声明 {{target}} 月度报表",
+        "row": "声明月度报表：{{target}}",
+        "rowBare": "声明月度报表",
+        "live": "正在声明月度报表：{{target}}",
+        "liveBare": "正在声明月度报表"
+      },
+      "subtask": {
+        "done_one": "创建子任务",
+        "done_other": "创建 {{count}} 个子任务",
+        "doneTarget": "创建子任务「{{target}}」",
+        "row": "子任务：{{target}}",
+        "rowBare": "创建子任务",
+        "live": "正在创建子任务：{{target}}",
+        "liveBare": "正在创建子任务"
+      },
+      "tasks": {
+        "done_one": "查看任务列表",
+        "done_other": "查看任务列表 {{count}} 次",
+        "doneTarget": "查看任务列表",
+        "row": "查看任务列表",
+        "rowBare": "查看任务列表",
+        "live": "正在查看任务列表",
+        "liveBare": "正在查看任务列表"
+      },
+      "stores": {
+        "done_one": "查看店铺列表",
+        "done_other": "查看店铺列表 {{count}} 次",
+        "doneTarget": "查看店铺列表",
+        "row": "查看店铺列表",
+        "rowBare": "查看店铺列表",
+        "live": "正在查看店铺列表",
+        "liveBare": "正在查看店铺列表"
+      },
+      "result": {
+        "done_one": "提交结果",
+        "done_other": "提交结果 {{count}} 次",
+        "doneTarget": "提交结果",
+        "row": "提交结果",
+        "rowBare": "提交结果",
+        "live": "正在提交结果",
+        "liveBare": "正在提交结果"
+      },
+      "error": {
+        "done_one": "报告失败",
+        "done_other": "报告失败 {{count}} 次",
+        "doneTarget": "报告失败：{{target}}",
+        "row": "报告失败：{{target}}",
+        "rowBare": "报告失败",
+        "live": "正在报告失败：{{target}}",
+        "liveBare": "正在报告失败"
+      },
+      "chat": {
+        "done_one": "发送群消息",
+        "done_other": "发送 {{count}} 条群消息",
+        "doneTarget": "发送群消息：{{target}}",
+        "row": "群消息：{{target}}",
+        "rowBare": "发送群消息",
+        "live": "正在发送群消息：{{target}}",
+        "liveBare": "正在发送群消息"
+      },
+      "image": {
+        "done_one": "生成图片",
+        "done_other": "生成 {{count}} 张图片",
+        "doneTarget": "生成图片 {{target}}",
+        "row": "生成图片：{{target}}",
+        "rowBare": "生成图片",
+        "live": "正在生成图片：{{target}}",
+        "liveBare": "正在生成图片"
+      },
+      "scheduleState": {
+        "done_one": "读写定时进度",
+        "done_other": "读写定时进度 {{count}} 次",
+        "doneTarget": "读写定时进度：{{target}}",
+        "row": "定时进度：{{target}}",
+        "rowBare": "读写定时进度",
+        "live": "正在读写定时进度：{{target}}",
+        "liveBare": "正在读写定时进度"
+      },
+      "cron": {
+        "done_one": "管理定时任务",
+        "done_other": "管理定时任务 {{count}} 次",
+        "doneTarget": "添加定时任务「{{target}}」",
+        "row": "定时任务：{{target}}",
+        "rowBare": "查看定时任务",
+        "live": "正在添加定时任务：{{target}}",
+        "liveBare": "正在查看定时任务"
+      },
+      "skills": {
+        "done_one": "管理技能",
+        "done_other": "管理技能 {{count}} 次",
+        "doneTarget": "保存技能 {{target}}",
+        "row": "技能：{{target}}",
+        "rowBare": "查看技能列表",
+        "live": "正在保存技能：{{target}}",
+        "liveBare": "正在查看技能"
+      }
     }
   }
 }

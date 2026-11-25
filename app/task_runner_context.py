@@ -4,7 +4,6 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,10 +14,14 @@ from app.browser.base import antidetect_display_name, is_antidetect
 from app.browser.bookmarks import read_bookmarks, read_ziniao_bookmarks
 from app.browser.manager import store_slug as _store_slug
 from app.database import async_session
+from app.email.access import (
+    MailboxAccess,
+    all_mailboxes_line,
+    mailboxes_for,
+    store_prompt_section,
+)
 from app.events_system.syncer import load_backend_config
-from app.models.email_account import EmailAccount
 from app.models.store import Store
-from app.models.store_email_link import StoreEmailLink
 from app.models.task import Task
 from app.prompts import (
     DUAL_BROWSER_PROMPT,
@@ -58,50 +61,6 @@ PARALLEL_WORKER_PROMPT = (
     'still running. Do NOT set or regenerate `VIBE_TASK_ID`, and do not '
     'invent session names — the wrapper owns those.\n'
 )
-
-
-class Mailbox(NamedTuple):
-    """A linked email account as the prompt sees it."""
-
-    email: str
-    allow_send: bool = True
-
-
-def send_policy_note(mailboxes: Sequence[Mailbox]) -> str:
-    """Which mailboxes the agent may send from, in one line.
-
-    Advisory only — the server refuses a send from any other mailbox
-    (``app.email.sender.ensure_send_allowed``). Telling the agent up
-    front just saves it a refused call.
-    """
-    sendable = [m.email for m in mailboxes if m.allow_send]
-    blocked = [m.email for m in mailboxes if not m.allow_send]
-    if not blocked:
-        return 'Sending is allowed from: ' + ', '.join(sendable) + '.'
-    note = (
-        'Read/draft only (sending turned off by the user): '
-        + ', '.join(blocked)
-        + '. Do not call vibe_seller_send_email for these — it is '
-        'refused. Draft the email and show it to the user instead, and '
-        'tell them they can turn it back on with that mailbox\'s "Email '
-        'sending permission" switch in Settings → Email.'
-    )
-    if sendable:
-        note = 'Sending is allowed from: ' + ', '.join(sendable) + '. ' + note
-    return note
-
-
-async def get_store_emails(db: AsyncSession, store_id: str) -> list[Mailbox]:
-    """The mailboxes linked to a store, with their send permission."""
-    result = await db.execute(
-        select(EmailAccount.email, EmailAccount.allow_send)
-        .join(
-            StoreEmailLink,
-            StoreEmailLink.email_account_id == EmailAccount.id,
-        )
-        .where(StoreEmailLink.store_id == store_id)
-    )
-    return [Mailbox(email, bool(allow)) for email, allow in result.all()]
 
 
 # ── Context builders ────────────────────────────────────────
@@ -168,7 +127,7 @@ def _get_platform_sites() -> dict[str, dict[str, str]]:
 
 def build_store_context(
     store: Store,
-    mailboxes: Sequence[Mailbox] | None = None,
+    mailboxes: Sequence[MailboxAccess] | None = None,
     task_platform: str | None = None,
     task_country: str | None = None,
 ) -> str:
@@ -384,42 +343,7 @@ def build_store_context(
             'ask the user.'
         )
 
-    # Inject email tool context
-    if mailboxes:
-        n = len(mailboxes)
-        emails_str = ', '.join(m.email for m in mailboxes)
-        ctx += (
-            f'\n\n## Email System\n'
-            f'This store has {n} connected email account(s): '
-            f'{emails_str}.\n'
-            f'Emails are synced to local SQLite DBs every '
-            f'5 minutes automatically.\n\n'
-            f'**To get DB paths and schema**, call:\n'
-            f'  vibe_seller_email_info('
-            f'store_id="{store.id}")\n'
-            f'Then query directly via sqlite3 CLI, e.g.:\n'
-            f'  sqlite3 <db_path> "SELECT subject, sender, '
-            f"date FROM emails WHERE folder='INBOX' "
-            f'ORDER BY date DESC LIMIT 20"\n\n'
-            f'Available columns: message_id, folder, '
-            f'subject, sender, recipient, date, body_text, '
-            f'body_html, raw_headers, attachments, flags, '
-            f'fetched_at, email_account\n\n'
-            f'**To sync emails immediately** (instead of '
-            f'waiting for the 5-min auto-sync), call:\n'
-            f'  vibe_seller_sync_email_now('
-            f'account_email="<email>")\n'
-            f'Then query the DB as usual.\n\n'
-            f'**To send email**, call:\n'
-            f'  vibe_seller_send_email('
-            f'account_email="...", to="...", '
-            f'subject="...", body="...")\n'
-            f'{send_policy_note(mailboxes)}\n\n'
-            f'Prefer reading and analyzing email content '
-            f'yourself using your language understanding '
-            f'over writing scripts or regex to '
-            f'classify/filter emails.'
-        )
+    ctx += store_prompt_section(list(mailboxes or []))
 
     return ctx
 
@@ -527,57 +451,11 @@ async def build_system_context(task: Task) -> str:
                     'timestamp is available.'
                 )
 
-        if is_store_task:
-            # Store tasks already get email info via store context
-            pass
-        else:
-            # Fetch all emails + linked store names in one query
-            result = await db.execute(
-                select(EmailAccount).order_by(EmailAccount.email)
-            )
-            all_emails = result.scalars().all()
-            if all_emails:
-                # Batch-fetch all store links
-                link_rows = await db.execute(
-                    select(
-                        StoreEmailLink.email_account_id,
-                        Store.name,
-                    ).join(
-                        Store,
-                        Store.id == StoreEmailLink.store_id,
-                    )
-                )
-                # Group by email_account_id
-                links_map: dict[str, list[str]] = {}
-                for eid, sname in link_rows.all():
-                    links_map.setdefault(eid, []).append(sname)
-
-                email_lines = []
-                for ea in all_emails:
-                    store_names = links_map.get(ea.id, [])
-                    if store_names:
-                        stores_str = ', '.join(store_names)
-                        email_lines.append(f'  {ea.email} → {stores_str}')
-                    else:
-                        email_lines.append(
-                            f'  {ea.email} (not linked to any store)'
-                        )
-                integrations.append(
-                    f'Email: {len(all_emails)} account(s) '
-                    f'(synced to SQLite DBs every 5 min):\n'
-                    + '\n'.join(email_lines)
-                    + '\n  Use vibe_seller_email_info('
-                    'store_id=...) to get DB paths, then '
-                    'query via sqlite3 CLI.\n'
-                    '  Use vibe_seller_sync_email_now('
-                    'account_email=...) for immediate sync.\n'
-                    '  Use vibe_seller_send_email(...) to '
-                    'send emails. '
-                    + send_policy_note([
-                        Mailbox(ea.email, bool(ea.allow_send))
-                        for ea in all_emails
-                    ])
-                )
+        if not is_store_task:
+            # A store task's mailboxes are in its store context.
+            line = all_mailboxes_line(await mailboxes_for(db, None))
+            if line:
+                integrations.append(line)
 
     if integrations:
         lines.append('')
@@ -726,9 +604,14 @@ async def build_all_stores_context(
         'sub-task.',
         '',
         'IMPORTANT: You cannot wait for sub-task results '
-        'in this session. Create sub-tasks with clear '
-        'instructions. Check results later via '
-        '`vibe_seller_list_tasks(parent_task_id=<your_id>)`.',
+        'in this session. Create the sub-tasks with clear '
+        'instructions, then END YOUR TURN with a short note of what '
+        'you delegated. This task then waits and completes by itself '
+        "with every sub-task's result. Do not poll, sleep or monitor "
+        'for them here — this session cannot see them finish sooner, '
+        'and it holds a run slot the sub-tasks may be waiting for. '
+        '(`vibe_seller_list_tasks(parent_task_id=<your_id>)` is for a '
+        'later turn, e.g. when the user asks about them.)',
         '',
         'Do NOT create no-store sub-tasks. '
         'Every sub-task MUST have a store_id.',

@@ -47,6 +47,7 @@ real_sleep = asyncio.sleep
 # at module level — must be patched so they all use the test DB.
 ASYNC_SESSION_MODULES = [
     'app.database',
+    'app.custom_mcp',
     'app.rest_secret_guard',
     'app.routers.secrets',
     'app.routers.tasks',
@@ -62,6 +63,8 @@ ASYNC_SESSION_MODULES = [
     'app.routers.schedule_planning',
     'app.schedule_plan_review',
     'app.routers.email_accounts',
+    # Records each mailbox sync's outcome (sync_and_record).
+    'app.scheduler.email_sync',
     'app.ai.claude_backend',
     'app.ai.claude_backend_manager',
     # Whether a run may wait on a person reads the task row.
@@ -85,6 +88,7 @@ ASYNC_SESSION_MODULES = [
     'app.scheduler.finalize_reaper',
     'app.scheduler.stall_reaper',
     'app.scheduler.queue_reconciler',
+    'app.scheduler.waiting',
     'app.routers.workspace_assistant',
     'app.browser.daemon_reaper',
     'app.telemetry_tasks',

@@ -110,48 +110,38 @@ scratch.
 
 ## Install
 
-**🪟 Windows — native installer (recommended)**: download
-**`VibeSeller-Setup.exe`** from the [latest release](https://github.com/zpoint/vibe-seller/releases/latest)
-and run it, or install in one PowerShell line:
+**🪟 Windows**: download [VibeSeller-Setup.exe](https://github.com/zpoint/vibe-seller/releases/latest),
+double-click it, and when it's done your default browser opens
+<http://localhost:7777>. Later, click Vibe Seller in the Start menu, or go to
+that address in your browser yourself.
 
-```powershell
-irm https://raw.githubusercontent.com/zpoint/vibe-seller/main/installer/windows/install.ps1 | iex
-```
-
-**🍎 macOS / 🐧 Linux**: two lines in a terminal —
+**🍎 macOS / 🐧 Linux**: open a terminal, run these two lines, then open
+<http://localhost:7777> in your browser:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/zpoint/vibe-seller/main/install.sh | bash
 vibe-seller start
 ```
 
-Then open <http://localhost:7777>. Teammates on the same network just
-browse to `http://<your-host-ip>:7777` — nothing to install.
-
-> **⚠️ Before using Ziniao**
->
-> The Ziniao main (BOSS) account must first enable developer mode on the [Ziniao Open Platform](https://open.ziniao.com/docSupport?docId=99) and tick "WebDriver login" for the sub-account, or Ziniao rejects the login when you bind a store.
-> The setup steps, and fixes for the two common errors ("无权限通过 webdriver 登录" and "检测到您在新终端登录"), are on [Ziniao: Setup & Common Errors](ziniao.en.md).
-
-Everything else — WSL2, installing from source, upgrade and
-uninstall, running it as an always-on service — is on the
-[Installation](install.en.md) page. First time using it? Follow the
-[Quickstart](quickstart.en.md).
+Step-by-step pictures, upgrading and uninstalling, WSL2 and installing
+from source: [Installation](install.en.md).
 
 ## Quickstart
 
-Once it's installed, these four steps get your first task running; the
+Once it's installed, three steps get your first task running; the
 illustrated walkthrough is the [Quickstart](quickstart.en.md):
 
-1. **Open the web app** at <http://localhost:7777> — no login by default;
-2. **Configure an AI model**: in **Settings → AI**, click **Create Profile**,
-   pick a provider and paste its API key (how to get one:
-   [Configure AI Models](llm-keys.en.md));
-3. **Bind a store**: click **+ New Store**, choose the Ziniao or Chrome browser
-   backend and sign in to Seller Central once in the browser that opens (see
-   [Stores and browsers](stores.en.md));
-4. **Create your first task**: select the store, click **+ New Task** and say
-   what you want in one sentence, e.g. “Export the last 7 days' sales report”.
+1. **Set up AI**: in **Settings → AI**, click **Add Model**, pick a
+   provider, paste its API key and click **Create**. No key yet? DeepSeek
+   is the easiest first choice; how to get one from each provider:
+   [Configure AI Models](llm-keys.en.md);
+2. **Add a store**: click **+ New Store**. If your store uses Ziniao or
+   Yuehulian, pick that browser; otherwise pick Chrome. Using Ziniao? Its
+   main account has to grant access first; see
+   [Ziniao: Prerequisites](ziniao.en.md#prerequisites-developer-mode-and-webdriver-login);
+3. **Create a task**: select the store, click **+ New Task**, say what you
+   want in one sentence, e.g. “Export the last 7 days' sales report”, and
+   click **Create & Run**.
 
 ## What you can do with it
 
@@ -186,11 +176,11 @@ description to copy, the settings screenshots and the finished result — see
 | | |
 |---|---|
 | **Getting started** | [Installation](install.en.md) · [Quickstart](quickstart.en.md) · [Configure AI Models](llm-keys.en.md) · [Core Concepts](concepts.en.md) |
-| **Browsers** | [Browsers Overview](browsers.en.md) · [Ziniao: Setup & Common Errors](ziniao.en.md) · [Yuehulian: Setup Guide](yuehulian.en.md) |
+| **Browsers** | [Browsers Overview](browsers.en.md) · [Store Browser & Auxiliary Browser](store-and-aux-browser.en.md) · [Ziniao: Setup & Common Errors](ziniao.en.md) · [Yuehulian: Setup Guide](yuehulian.en.md) |
 | **Integrations** | [Overview](integrations.en.md) · [MCP setup](mcp.en.md) · [Amazon Ads API](ads-api.en.md) · [Email](email.en.md) · [Chat bots](chat-bots.en.md) · [WeCom / Feishu / DingTalk](workplace-cli.en.md) · [TickTick / Dida365](ticktick.en.md) · [Google Workspace](google-workspace.en.md) |
 | **Examples** | [All Examples](examples.en.md) · [Daily email digest to WeCom](example-email-wecom.en.md) · [Analyse ad ACOS and apply fixes](example-ads-acos.en.md) · [Weekly listing check](example-listing-check.en.md) · [Monthly sales report](example-daily-report.en.md) · [Export a Ziniao store's finances with Codex](example-mcp.en.md) |
 | **User guide** | [Stores & Browsers](stores.en.md) · [Tasks](using-tasks.en.md) · [Schedules](schedules.en.md) · [Knowledge & Skills](knowledge.en.md) |
-| **FAQ** | [About Vibe Seller](faq-about.en.md) · [Cost & Model Choice](faq-cost.en.md) · [Login & Accounts](faq-login.en.md) · [Deployment & Data](faq-data.en.md) · [All Questions](faq.en.md) |
+| **FAQ** | [Cost & Model Choice](faq-cost.en.md) · [Login & Accounts](faq-login.en.md) · [Deployment & Data](faq-data.en.md) · [All Questions](faq.en.md) |
 | **Community** | [Community & Feedback](community.en.md): the WeChat group, Slack, and how to report a problem or suggest a feature |
 | **Developer (English)** | [Developer Guide](dev-guide.md) · [Task Internals](tasks.md) · [Browser Internals](browser.md) · [Subsystems](subsystems.md) · [External Agents (MCP API)](agents.md) · [Windows + WSL2 service](windows-setup.md) · [macOS service](macos-setup.md) |
 
@@ -205,6 +195,7 @@ directly — everything is hooked up under **Settings → Integrations**,
 no code:
 
 - **MCP** — drive Vibe Seller from the AI tool you already use — Claude, Codex, WorkBuddy, Qoder, Hermes Agent, Pi: create tasks, follow them, answer questions, review plans. [Setup guide](mcp.en.md)
+    - The other way round: connect an outside MCP service such as Xiyou Insight to Vibe Seller, and the AI in your tasks uses its tools directly. [Add a custom MCP server](mcp-custom.en.md)
 - **Amazon Ads API** — Amazon ad tasks call the API instead of clicking through the seller console; in our test the same ad task went from 147 minutes to 11. [Setup and measured comparison](ads-api.en.md)
 - **Email** (IMAP/SMTP) — read your linked store mailboxes, sort and summarize, draft and send replies (sending can be turned off per mailbox). Works with 163 / QQ / Gmail and more. [Setup guide](email.en.md)
 - **Group chat bots** (WeCom / DingTalk / Feishu / Slack) — have the AI post results, reports and reminders straight into a group; WeCom bots can send files too. [Setup guide](chat-bots.en.md)

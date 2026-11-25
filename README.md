@@ -26,7 +26,7 @@
 
 🔥 *最新动态* 🔥
 
-- [2026 年 11 月] **让 AI 使用企业微信 / 飞书 / 钉钉**：点「开通」扫码或授权，AI 就能写文档和表格、发消息、排日程：[**详情**](https://docs.vibe-sellers.com/workplace-cli/)
+- [2026 年 11 月] **让 AI 使用企业微信 / 飞书 / 钉钉**：点<kbd>开通</kbd>扫码或授权，AI 就能写文档和表格、发消息、排日程：[**详情**](https://docs.vibe-sellers.com/workplace-cli/)
 - [2026 年 11 月] **MCP 接入**：在 Claude、Codex、WorkBuddy、Qoder 这些 AI 工具里，一句话让 Vibe Seller 干活：[**详情**](https://docs.vibe-sellers.com/mcp/)
 - [2026 年 11 月] **亚马逊广告直连 Ads API**：同一个广告优化任务从 147 分钟缩短到 11 分钟，人工介入更少：[**详情**](https://docs.vibe-sellers.com/ads-api/)
 
@@ -74,40 +74,28 @@ flowchart LR
 
 ## 安装
 
-**🪟 Windows（原生安装包，推荐）**：到 [最新 release](https://github.com/zpoint/vibe-seller/releases/latest) 下载 `VibeSeller-Setup.exe` 双击运行；或在 PowerShell 中执行一条命令完成安装：
+**🪟 Windows**：下载 [VibeSeller-Setup.exe](https://github.com/zpoint/vibe-seller/releases/latest)，双击安装，装完会自动用默认浏览器打开 <http://localhost:7777>。以后点开始菜单里的 Vibe Seller，或者自己在浏览器访问这个网址都可以。
 
-```powershell
-irm https://raw.githubusercontent.com/zpoint/vibe-seller/main/installer/windows/install.ps1 | iex
-```
-
-**🍎 macOS / 🐧 Linux**：在终端执行两行命令——
+**🍎 macOS / 🐧 Linux**：打开终端，执行下面两行，然后在浏览器打开 <http://localhost:7777>：
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/zpoint/vibe-seller/main/install.sh | bash
 vibe-seller start
 ```
 
-打开 <http://localhost:7777>；同事在浏览器里输入 `http://<这台电脑的IP>:7777` 即可一起使用。
-
-> **⚠️ 用紫鸟之前**
->
-> 紫鸟需要先由主账号（BOSS 账号）在[紫鸟开放平台](https://open.ziniao.com/docSupport?docId=99)开通开发者模式，并给子账号勾选「WebDriver 登录」，否则绑定店铺时会被紫鸟拒绝。
-> 开通步骤，以及「无权限通过 webdriver 登录」「检测到您在新终端登录」这两个常见报错的解决办法，见 [紫鸟：开通与常见报错](https://docs.vibe-sellers.com/ziniao/)。
-
-完整说明（WSL2、源码安装、升级卸载、常驻服务）见 [安装](https://docs.vibe-sellers.com/install/)；第一次使用请看 [快速开始](https://docs.vibe-sellers.com/quickstart/)。
+图文步骤、升级和卸载、WSL2 与源码安装，见 [安装](https://docs.vibe-sellers.com/install/)。
 
 ## 快速开始
 
-装好之后，按这四步跑通第一个任务，图文步骤见[快速开始](https://docs.vibe-sellers.com/quickstart/)：
+装好之后三步跑通第一个任务，图文步骤见 [快速开始](https://docs.vibe-sellers.com/quickstart/)：
 
-1. **打开网页**：浏览器访问 <http://localhost:7777>，默认不需要登录；
-2. **配置 AI 模型**：进入「设置 → AI」，点击「创建配置文件」，选择供应商并粘贴 API 密钥（各家怎么获取见[配置 AI 模型](https://docs.vibe-sellers.com/llm-keys/)）；
-3. **绑定店铺**：点击「+ 新建店铺」，选择浏览器后端「紫鸟」或「Chrome」，在打开的浏览器里登录一次卖家后台（见[店铺与浏览器](https://docs.vibe-sellers.com/stores/)）；
-4. **创建第一个任务**：选中店铺，点击「+ 新建任务」，用一句话写清要做的事，比如“导出过去 7 天的销售报表”。
+1. **配置 AI**：进入<kbd>设置 › AI</kbd>，点<kbd>添加模型</kbd>，选服务商、粘贴 API 密钥，点<kbd>创建</kbd>。还没有 Key？第一次用推荐 DeepSeek，各家怎么申请见 [配置 AI 模型](https://docs.vibe-sellers.com/llm-keys/)；
+2. **新建店铺**：点<kbd>+ 新建店铺</kbd>，店铺用的是紫鸟或悦互联，就选对应的浏览器；都没有就选 Chrome。用紫鸟的话，先让主账号开通权限，见 [紫鸟：开通前提](https://docs.vibe-sellers.com/ziniao/#开通前提开发者模式与-webdriver-登录)；
+3. **创建任务**：选中店铺，点<kbd>+ 新建任务</kbd>，用一句话写清要做的事，比如“导出过去 7 天的销售报表”，点<kbd>创建并运行</kbd>。
 
 ## 能干什么
 
-Vibe Seller 是一个 **AI 自动化框架**，浏览器只是它的工具之一。AI 能浏览页面、读你的邮件、发企业微信、写滴答清单、改 Google 文档——只要一件事符合「看了 → 判断 → 操作」，能用浏览器就走浏览器，有接口就直接调用接口。
+Vibe Seller 是一个 **AI 自动化框架**，浏览器只是它的工具之一。AI 能浏览页面、读你的邮件、发企业微信、写滴答清单、改 Google 文档——只要一件事符合 **看了 → 判断 → 操作**，能用浏览器就走浏览器，有接口就直接调用接口。
 
 跨境场景里常见的几类任务：
 
@@ -131,11 +119,11 @@ Vibe Seller 是一个 **AI 自动化框架**，浏览器只是它的工具之一
 | | |
 |---|---|
 | **入门** | [安装](https://docs.vibe-sellers.com/install/) · [快速开始](https://docs.vibe-sellers.com/quickstart/) · [配置 AI 模型](https://docs.vibe-sellers.com/llm-keys/) · [核心概念](https://docs.vibe-sellers.com/concepts/) |
-| **浏览器** | [浏览器总览](https://docs.vibe-sellers.com/browsers/) · [紫鸟：开通与常见报错](https://docs.vibe-sellers.com/ziniao/) · [悦互联：配置指南](https://docs.vibe-sellers.com/yuehulian/) |
+| **浏览器** | [浏览器总览](https://docs.vibe-sellers.com/browsers/) · [店铺浏览器与辅助浏览器](https://docs.vibe-sellers.com/store-and-aux-browser/) · [紫鸟：开通与常见报错](https://docs.vibe-sellers.com/ziniao/) · [悦互联：配置指南](https://docs.vibe-sellers.com/yuehulian/) |
 | **集成** | [集成总览](https://docs.vibe-sellers.com/integrations/) · [MCP 接入](https://docs.vibe-sellers.com/mcp/) · [广告 API 绑定](https://docs.vibe-sellers.com/ads-api/) · [邮件](https://docs.vibe-sellers.com/email/) · [群机器人](https://docs.vibe-sellers.com/chat-bots/) · [企业微信 / 飞书 / 钉钉](https://docs.vibe-sellers.com/workplace-cli/) · [滴答清单 / TickTick](https://docs.vibe-sellers.com/ticktick/) · [Google Workspace](https://docs.vibe-sellers.com/google-workspace/) |
 | **使用示例** | [全部示例](https://docs.vibe-sellers.com/examples/) · [每天把重要邮件发到企业微信](https://docs.vibe-sellers.com/example-email-wecom/) · [分析广告 ACOS 并执行优化](https://docs.vibe-sellers.com/example-ads-acos/) · [每周巡检 Listing](https://docs.vibe-sellers.com/example-listing-check/) · [每月导出销售报表](https://docs.vibe-sellers.com/example-daily-report/) · [用 Codex 导出紫鸟店铺财务数据进行分析](https://docs.vibe-sellers.com/example-mcp/) |
 | **使用指南** | [店铺与浏览器](https://docs.vibe-sellers.com/stores/) · [任务](https://docs.vibe-sellers.com/using-tasks/) · [定时任务](https://docs.vibe-sellers.com/schedules/) · [知识库与 Skill](https://docs.vibe-sellers.com/knowledge/) |
-| **常见问题** | [了解 Vibe Seller](https://docs.vibe-sellers.com/faq-about/) · [费用与模型选择](https://docs.vibe-sellers.com/faq-cost/) · [登录与账号](https://docs.vibe-sellers.com/faq-login/) · [部署与数据](https://docs.vibe-sellers.com/faq-data/) · [全部问题](https://docs.vibe-sellers.com/faq/) |
+| **常见问题** | [费用与模型选择](https://docs.vibe-sellers.com/faq-cost/) · [登录与账号](https://docs.vibe-sellers.com/faq-login/) · [部署与数据](https://docs.vibe-sellers.com/faq-data/) · [全部问题](https://docs.vibe-sellers.com/faq/) |
 | **加入社区** | [加入社区与问题反馈](https://docs.vibe-sellers.com/community/)：微信群、Slack，以及怎么反馈问题、提建议 |
 | **开发者文档（英文）** | [开发者指南](https://docs.vibe-sellers.com/dev-guide/) · [任务内核](https://docs.vibe-sellers.com/tasks/) · [浏览器内核](https://docs.vibe-sellers.com/browser/) · [子系统](https://docs.vibe-sellers.com/subsystems/) · [外部 Agent（MCP API）](https://docs.vibe-sellers.com/agents/) · [Windows + WSL2 部署](https://docs.vibe-sellers.com/windows-setup/) · [macOS 常驻服务](https://docs.vibe-sellers.com/macos-setup/) |
 
@@ -143,17 +131,18 @@ Vibe Seller 是一个 **AI 自动化框架**，浏览器只是它的工具之一
 
 ## 集成
 
-除了浏览器，AI 还能直接调用这些外部服务，全部在「设置 → 集成」里配置，不需要写代码：
+除了浏览器，AI 还能直接调用这些外部服务，全部在<kbd>设置 › 集成</kbd>里配置，不需要写代码：
 
 - **MCP 接入**——在 Claude、Codex、WorkBuddy、Qoder、Hermes Agent、Pi 等 AI 工具里直接指挥 Vibe Seller，[接入步骤](https://docs.vibe-sellers.com/mcp/)
+    - 反过来也行：把西柚洞察这类外部 MCP 服务接进 Vibe Seller，任务里的 AI 直接用它的工具，[添加自定义 MCP](https://docs.vibe-sellers.com/mcp-custom/)
 - **Amazon Ads API**——广告任务直连接口，不再逐页操作卖家后台；实测同一个任务从 147 分钟缩短到 11 分钟，[绑定步骤和实测对比](https://docs.vibe-sellers.com/ads-api/)
 - **邮件**（IMAP/SMTP）——读取绑定的店铺邮箱，分类、整理、起草并发送回复，支持 163、QQ、Gmail 等，[接入步骤](https://docs.vibe-sellers.com/email/)
 - **群机器人**（企业微信、钉钉、飞书、Slack）——让 AI 把结果、报表、提醒直接发到群里，企业微信还支持发送文件，[接入步骤](https://docs.vibe-sellers.com/chat-bots/)
 - **企业微信 / 飞书 / 钉钉**——用三家的官方程序，AI 直接写文档和表格、发消息、排日程、建待办，扫码或授权就能开通，[开通步骤](https://docs.vibe-sellers.com/workplace-cli/)
 - **滴答清单 / TickTick**——自动创建待办（追单、跟进、定期检查），[接入步骤](https://docs.vibe-sellers.com/ticktick/)
-- **Google Workspace**——用 Google 官方程序，AI 收发 Gmail、读写表格和文档、上传到云端硬盘、安排日历，点「开通」按步骤登录 Google 即可，[开通步骤](https://docs.vibe-sellers.com/google-workspace/)
+- **Google Workspace**——用 Google 官方程序，AI 收发 Gmail、读写表格和文档、上传到云端硬盘、安排日历，点<kbd>开通</kbd>按步骤登录 Google 即可，[开通步骤](https://docs.vibe-sellers.com/google-workspace/)
 
-一个任务可以同时使用浏览器和这些服务。例如“找出所有店铺滞销的 SKU”可以这样安排：浏览器读取库存 → 生成 Google Sheet 报表 → 把摘要发到企业微信 → 在滴答清单里创建「下周降价」待办。全部集成见 [集成总览](https://docs.vibe-sellers.com/integrations/)。
+一个任务可以同时使用浏览器和这些服务。例如“找出所有店铺滞销的 SKU”可以这样安排：浏览器读取库存 → 生成 Google Sheet 报表 → 把摘要发到企业微信 → 在滴答清单里创建<kbd>下周降价</kbd>待办。全部集成见 [集成总览](https://docs.vibe-sellers.com/integrations/)。
 
 ## 支持的平台
 
@@ -171,7 +160,7 @@ Vibe Seller 是一个 **AI 自动化框架**，浏览器只是它的工具之一
 其他平台没有专门的 Skill，AI 照样通过紫鸟或普通浏览器完成店铺后台和前台的操作。第一次可能要多试
 几步；走通的路径它会记进这家店的知识库，下次直接照着做，几轮之后就稳定了。你也可以把自己的操作
 步骤写成 Skill 装进来（见[导入已有的 Skill](https://docs.vibe-sellers.com/knowledge/#导入已有的-skill)），或者整理好提交给
-项目（见下文「贡献代码」）。
+项目（见下文 [贡献代码](#贡献代码)）。
 
 ## 贡献代码
 

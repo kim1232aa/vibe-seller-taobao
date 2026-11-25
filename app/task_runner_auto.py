@@ -9,6 +9,7 @@ from app.ai.turn_hold_budget import reset_ledger
 from app.browser.manager import browser_manager, store_slug as _store_slug
 from app.config import VIBE_SELLER_DIR
 from app.database import async_session
+from app.email.access import MailboxAccess, mailboxes_for
 from app.env_options import Options
 from app.events.bus import event_bus
 from app.knowledge_contract import L2_SCOPE, cleanup_scope
@@ -27,10 +28,8 @@ from app.task_finalize import (
 )
 from app.task_owners import holds_task
 from app.task_runner import (
-    Mailbox,
     TaskHeader,
     build_system_extra,
-    get_store_emails,
     maybe_inject_pending_answers,
 )
 from app.task_session_lifecycle import (
@@ -38,9 +37,9 @@ from app.task_session_lifecycle import (
 )
 from app.task_states import (
     TaskStatus,
-    assert_transition,
     can_transition,
 )
+from app.task_status_cas import transition_if
 from app.telemetry_harness import send_cleanup_finished
 from app.workspace.actor import clear_request_actor
 from app.workspace.knowledge_sync import knowledge_sync
@@ -87,11 +86,11 @@ async def auto_run_task(task_id: str, store: Store | None):
         # 0. Write MCP config (no browser start — agent does that lazily).
         # Store tasks get their per-store wrapper; no-store tasks get the
         # store-less "web" wrapper. Also query linked email addresses.
-        store_emails: list[Mailbox] = []
+        store_emails: list[MailboxAccess] = []
         async with async_session() as db:
             await browser_manager.write_task_browser_config(store, db)
             if store:
-                store_emails = await get_store_emails(db, store.id)
+                store_emails = await mailboxes_for(db, store.id)
 
         # 1. Join any remote sync still in flight before reading the
         # skills/knowledge trees. The central sync scheduler owns the
@@ -217,27 +216,31 @@ async def auto_run_task(task_id: str, store: Store | None):
         bundle = await maybe_inject_pending_answers(task_id, bundle)
 
         async def _on_start() -> bool:
-            """Transition status after concurrency slot acquired."""
+            """Transition status after concurrency slot acquired.
+
+            Compare-and-set (``transition_if``): a stop/abort that
+            failed the row while this launch waited must win, not be
+            overwritten by a read-then-write that saw ``pending``.
+            """
+            to = TaskStatus.DESIGNING if task.plan_mode else TaskStatus.RUNNING
+            extra = (
+                {}
+                if task.plan_mode
+                else {'started_at': datetime.now(UTC).isoformat()}
+            )
             async with async_session() as db2:
-                t = await db2.get(Task, task_id)
-                if not t or t.status not in (
-                    TaskStatus.PENDING,
-                    TaskStatus.QUEUED,
-                ):
-                    return False
-                if t.plan_mode:
-                    assert_transition(t.status, TaskStatus.DESIGNING)
-                    t.status = TaskStatus.DESIGNING
-                else:
-                    assert_transition(t.status, TaskStatus.RUNNING)
-                    t.status = TaskStatus.RUNNING
-                    t.started_at = datetime.now(UTC).isoformat()
-                t.updated_at = datetime.now(UTC).isoformat()
-                await db2.commit()
-                await event_bus.emit(
-                    'task_update',
-                    {'task_id': task_id, 'status': t.status},
+                moved = await transition_if(
+                    db2,
+                    task_id,
+                    (TaskStatus.PENDING, TaskStatus.QUEUED),
+                    to,
+                    **extra,
                 )
+            if not moved:
+                return False
+            await event_bus.emit(
+                'task_update', {'task_id': task_id, 'status': to}
+            )
             return True
 
         await refresh_token_if_needed()

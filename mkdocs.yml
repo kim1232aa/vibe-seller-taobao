@@ -43,6 +43,10 @@ theme:
     repo: fontawesome/brands/github
   features:
     - content.code.copy
+    # Tabs with the same label switch together and the choice is kept:
+    # a reader who picks "macOS" on Install sees the macOS tab in
+    # Quickstart too, and an MCP page's "界面操作" choice carries to the next.
+    - content.tabs.link
     - content.action.edit
     - content.tooltips
     - navigation.tracking
@@ -108,6 +112,7 @@ plugins:
             Core Concepts: 核心概念
             Browsers: 浏览器
             Browsers Overview: 浏览器总览
+            Store Browser & Auxiliary Browser: 店铺浏览器与辅助浏览器
             Examples: 使用示例
             All Examples: 全部示例
             Daily Email Digest to WeCom: 每天把重要邮件发到企业微信
@@ -121,7 +126,6 @@ plugins:
             Schedules: 定时任务
             Knowledge & Skills: 知识库与 Skill
             FAQ: 常见问题
-            About Vibe Seller: 了解 Vibe Seller
             "Ziniao: Setup & Common Errors": 紫鸟：开通与常见报错
             "Yuehulian: Setup Guide": 悦互联：配置指南
             Cost & Model Choice: 费用与模型选择
@@ -132,6 +136,7 @@ plugins:
             Integrations: 集成
             Overview: 集成总览
             MCP Setup: MCP 接入
+            Custom MCP Servers: 添加自定义 MCP
             Amazon Ads API: 广告 API 绑定
             Email: 邮件
             Chat Bots: 群机器人
@@ -199,6 +204,7 @@ nav:
           - Keep It Running 24/7: always-on.md
       - Browsers:
           - Browsers Overview: browsers.md
+          - Store Browser & Auxiliary Browser: store-and-aux-browser.md
           - "Ziniao: Setup & Common Errors": ziniao.md
           - "Yuehulian: Setup Guide": yuehulian.md
       - Integrations:
@@ -221,6 +227,9 @@ nav:
               - Hermes Agent: mcp-hermes.md
               - Pi: mcp-pi.md
               - Claude: mcp-claude.md
+              # The opposite direction (tasks calling an outside MCP),
+              # kept next to MCP setup so the two are found together.
+              - Custom MCP Servers: mcp-custom.md
           - Chat Bots:
               - Chat Bot Overview: chat-bots.md
               - WeCom: chat-bots-wecom.md
@@ -245,7 +254,6 @@ nav:
           - Schedules: schedules.md
           - Knowledge & Skills: knowledge.md
       - FAQ:
-          - About Vibe Seller: faq-about.md
           - Cost & Model Choice: faq-cost.md
           - Login & Accounts: faq-login.md
           - Deployment & Data: faq-data.md

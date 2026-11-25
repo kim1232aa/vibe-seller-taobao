@@ -4,6 +4,7 @@ import { api } from '../api'
 import { sendEvent, ageBucket } from '../lib/telemetry'
 import { FrontendEvent } from '../lib/telemetryEvents'
 import { formatScheduleBadge } from '../lib/scheduleBadge'
+import { awaitsPlanReview } from '../lib/taskBadge'
 import { StatusBadge } from '../components/ui'
 import { ConversationStream } from '../components/conversation/ConversationStream'
 import { useChatUploads } from '../hooks/useChatUploads'
@@ -29,6 +30,7 @@ import {
   formatTasksDate as formatDate,
   useTasksViewNavigation,
 } from '../components/mainImageWorkbenchGuide/guideHelpers'
+import { parseWaitCondition, waitBadgeKey } from '../lib/waitCondition'
 
 export interface TasksViewProps {
   isMobile: boolean
@@ -65,7 +67,9 @@ export interface TasksViewProps {
   stopAgent: () => Promise<void> | void; retryTask: (taskId: string) => Promise<void> | void
   continueTask: (taskId: string) => Promise<void> | void; deleteTask: (taskId: string) => void
   selectAnswer: (questionText: string, answer: string) => void
-  toggleOtherInput: (questionText: string) => void; setOtherAnswer: (questionText: string, text: string) => void
+  setAnswer: (questionText: string, answer: string) => void
+  toggleOtherInput: (questionText: string) => void
+  setOtherAnswer: (questionText: string, text: string) => void
   submitAllAnswers: (overrideAnswers?: Record<string, string>) => void
   submitImageDecision: (requestId: string, action: 'confirm' | 'cancel', prompt: string, model: string, addedReferences: string[], aspectRatio?: string, provider?: string) => void
   sendChatMessage: () => Promise<void> | void
@@ -122,6 +126,7 @@ export function TasksView({
   continueTask,
   deleteTask,
   selectAnswer,
+  setAnswer,
   toggleOtherInput,
   setOtherAnswer,
   submitAllAnswers,
@@ -201,7 +206,7 @@ export function TasksView({
   // Placeholder changes by state
   const getPlaceholder = () => {
     if (!selectedTask) return t('tasks.chatPlaceholder')
-    if (selectedTask.status === 'planned') return t('tasks.planFeedbackPlaceholder')
+    if (awaitsPlanReview(selectedTask)) return t('tasks.planFeedbackPlaceholder')
     if (selectedTask.status === 'waiting') return t('tasks.wakeMessagePlaceholder')
     if (selectedTask.status === 'completed' || selectedTask.status === 'failed') return t('tasks.followupPlaceholder')
     return t('tasks.chatPlaceholder')
@@ -326,17 +331,15 @@ export function TasksView({
                       <div className="font-medium text-sm truncate">{task.title}</div>
                       {task.description && <div className="text-xs text-gray-400 truncate">{task.description}</div>}
                       <div className="flex items-center gap-2 mt-1 min-w-0">
-                        <StatusBadge status={task.status} />
-                        {task.status === 'waiting' && task.wait_condition && (() => {
-                          try {
-                            const cond = JSON.parse(task.wait_condition)
-                            const strategy = cond.check_strategy || 'manual'
-                            return (
-                              <span className={`text-[10px] px-1 py-0.5 rounded whitespace-nowrap shrink-0 ${strategy === 'email' ? 'bg-indigo-50 text-indigo-600' : 'bg-gray-100 text-gray-500'}`}>
-                                {strategy === 'email' ? t('waiting.autoEmail') : t('waiting.manual')}
-                              </span>
-                            )
-                          } catch { return null }
+                        <StatusBadge task={task} />
+                        {task.status === 'waiting' && (() => {
+                          const wait = parseWaitCondition(task.wait_condition)
+                          if (!wait) return null
+                          return (
+                            <span className={`text-[10px] px-1 py-0.5 rounded whitespace-nowrap shrink-0 ${wait.kind === 'manual' ? 'bg-gray-100 text-gray-500' : 'bg-indigo-50 text-indigo-600'}`}>
+                              {t(waitBadgeKey(wait.kind))}
+                            </span>
+                          )
                         })()}
                         <span className="text-xs text-gray-400 truncate min-w-0 flex-1">{task.created_by_name || 'admin'}</span>
                         <span className="text-xs text-gray-400 whitespace-nowrap shrink-0">{formatDate(task.created_at)}</span>
@@ -433,7 +436,7 @@ export function TasksView({
                   </button>
                 )}
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-                  <StatusBadge status={selectedTask.status} />
+                  <StatusBadge task={selectedTask} />
                   {selectedTask.description ? (
                     <button
                       type="button"
@@ -495,7 +498,7 @@ export function TasksView({
                     )}
                   </div>
                 )}
-                <SubtaskList parentTaskId={selectedTask.id} onSelect={selectTask} stores={stores} />
+                <SubtaskList parentTaskId={selectedTask.id} parentStatus={selectedTask.status} onSelect={selectTask} stores={stores} />
                 <div className="mt-2 flex gap-2 flex-wrap">
                   {getUI(selectedTask.status).isActive && (
                     <span className="text-xs text-indigo-600 animate-pulse self-center">
@@ -622,6 +625,7 @@ export function TasksView({
                   otherInputs={otherInputs}
                   showOtherInput={showOtherInput}
                   onSelectAnswer={selectAnswer}
+                  onSetAnswer={setAnswer}
                   onToggleOther={toggleOtherInput}
                   onSetOtherAnswer={setOtherAnswer}
                   onSubmitAll={submitAllAnswers}
@@ -705,7 +709,7 @@ export function TasksView({
                       // Only this task: the default lives in Settings → General.
                     })
                   }
-                  return selectedTask.store_id ? (
+                  return (
                     <div className="flex items-center gap-1.5 flex-shrink-0">
                       <div aria-busy={busy('mode')} className={`inline-flex items-center rounded-md border border-gray-200 bg-gray-50 p-0.5${busyCls('mode')}`}>
                         <button
@@ -727,13 +731,6 @@ export function TasksView({
                       </div>
                       <span className="text-[11px] text-gray-400 hidden md:inline">{description}</span>
                     </div>
-                  ) : (
-                    <span
-                      className="text-xs text-gray-500 flex-shrink-0"
-                      title={t('tasks.modeTooltipForced')}
-                    >
-                      {t('tasks.planModeLabel')}
-                    </span>
                   )
                 })()}
                 <TaskUsageMeter usage={selectedTask} />
@@ -754,7 +751,7 @@ export function TasksView({
               </div>
 
               {/* Plan feedback hint */}
-              {selectedTask.status === 'planned' && selectedTask.plan_mode && !selectedTask.schedule_id && (
+              {awaitsPlanReview(selectedTask) && (
                 <div className="text-xs text-indigo-500 mb-1">
                   {t('tasks.planFeedbackHint', 'Send feedback to revise the plan, or confirm to execute')}
                 </div>

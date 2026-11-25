@@ -51,6 +51,7 @@ from app.routers.channels import router as channels_router
 from app.routers.chat_bots import router as chat_bots_router
 from app.routers.cli_integrations import router as cli_integrations_router
 from app.routers.cron import router as cron_router
+from app.routers.custom_mcp import router as custom_mcp_router
 from app.routers.dida365_oauth import (
     refresh_token_if_needed as _refresh_dida365_token,
     router as dida365_oauth_router,
@@ -69,10 +70,12 @@ from app.routers.sse import router as sse_router
 from app.routers.stores import router as stores_router
 from app.routers.sync import router as sync_router
 from app.routers.system import router as system_router
+from app.routers.task_mailboxes import router as task_mailboxes_router
 from app.routers.tasks import router as tasks_router
 from app.routers.tasks_ad_declaration import (
     router as tasks_ad_declaration_router,
 )
+from app.routers.tasks_attention import router as tasks_attention_router
 from app.routers.tasks_conversation import router as tasks_conversation_router
 from app.routers.tasks_files import router as tasks_files_router
 from app.routers.tasks_report_declaration import (
@@ -100,6 +103,7 @@ from app.sync.scheduler import REASON_BOOT, sync_scheduler
 from app.sync.state import clear_restart_flags
 from app.telemetry_events import TelemetryEvent
 from app.uploads import UploadBodyLimitMiddleware
+from app.url_redact import install_log_redaction
 from app.version import get_version
 from app.workspace.claude_memory_cleanup import purge_on_boot
 from app.workspace.knowledge_sync import knowledge_sync
@@ -118,6 +122,9 @@ logging.basicConfig(
         logging.StreamHandler(),
     ],
 )
+# httpx logs every request URL at INFO, and a URL can carry a key
+# (webhook ?key=, an MCP server's ?mcp_token=).
+install_log_redaction()
 
 
 logger = logging.getLogger(__name__)
@@ -410,12 +417,16 @@ app.include_router(app_settings_router)
 app.include_router(users_router)
 app.include_router(stores_router)
 app.include_router(sync_router)
+# Before tasks_router: GET /api/tasks/attention must not be captured by
+# GET /api/tasks/{task_id}.
+app.include_router(tasks_attention_router)
 app.include_router(tasks_router)
 app.include_router(tasks_conversation_router)
 app.include_router(tasks_ad_declaration_router)
 app.include_router(tasks_files_router)
 app.include_router(tasks_report_declaration_router)
 app.include_router(tasks_schedule_state_router)
+app.include_router(task_mailboxes_router)
 app.include_router(telemetry_router)
 app.include_router(browser_router)
 app.include_router(sse_router)
@@ -440,6 +451,7 @@ app.include_router(dida365_oauth_router)
 app.include_router(ws_assistant_router)
 app.include_router(chat_bots_router)
 app.include_router(cli_integrations_router)
+app.include_router(custom_mcp_router)
 app.include_router(system_router)
 app.include_router(vision_router)
 app.include_router(main_3_4_router)

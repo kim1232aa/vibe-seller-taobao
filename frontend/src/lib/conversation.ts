@@ -17,17 +17,55 @@ export interface RawMessage {
  * the turn's last assistant text, and both are persisted and streamed
  * (role ``assistant``, then role ``result``). One answer must render
  * once: when the item right before is that same text as a plain agent
- * message, the result card takes its place. Used by the history rebuild
- * and the live SSE path alike, so a reload and a live view agree.
+ * message, the result card takes its place; an empty result adds no
+ * card. Used by the history rebuild and the live SSE path alike, so a
+ * reload and a live view agree.
  */
 export function appendResult(
   items: ConversationItem[],
   item: ConversationItem & { type: 'result' },
 ): ConversationItem[] {
+  // An empty result says nothing: a run stopped while it waited on a
+  // question (parked) ends with one, and drew an empty "Result" card.
+  if (!(item.result ?? '').trim()) return items
   const prev = items[items.length - 1]
   const same = prev?.type === 'agent_message'
     && (prev.message?.content ?? '').trim() === (item.result ?? '').trim()
   return same ? [...items.slice(0, -1), item] : [...items, item]
+}
+
+/**
+ * Place an item where it happened. Messages are already in time order; a
+ * plan appended after all of them showed a plan written yesterday below
+ * today's conversation, as if it had just been written again.
+ */
+function insertByTime(items: ConversationItem[], item: ConversationItem): ConversationItem[] {
+  const at = Date.parse(item.timestamp)
+  if (Number.isNaN(at)) return [...items, item]
+  const idx = items.findIndex(i => Date.parse(i.timestamp) > at)
+  return idx < 0 ? [...items, item] : [...items.slice(0, idx), item, ...items.slice(idx)]
+}
+
+/**
+ * Add a live result card. The agent recording its result shows a card at
+ * once (``provisional``). The turn's own result then takes that card's
+ * place and keeps the recorded text, which is ``task.result`` — what a
+ * reload shows (``refreshLatestResult``). An empty turn result leaves the
+ * recorded card where it is.
+ */
+export function addLiveResult(
+  items: ConversationItem[],
+  item: ConversationItem & { type: 'result' },
+  provisional: boolean,
+): ConversationItem[] {
+  if (provisional) return appendResult(items, { ...item, provisionalResult: true })
+  const pending = items.findIndex(i => i.type === 'result' && i.provisionalResult)
+  if (pending < 0) return appendResult(items, item)
+  if (!(item.result ?? '').trim()) {
+    return items.map((i, n) => (n === pending ? { ...i, provisionalResult: false } : i))
+  }
+  const merged = appendResult(items.filter((_, n) => n !== pending), item)
+  return refreshLatestResult(merged, items[pending].result ?? '')
 }
 
 export function buildConversationItems(
@@ -39,6 +77,8 @@ export function buildConversationItems(
     const ts = m.created_at || new Date().toISOString()
     if (m.role === 'user') {
       convItems.push({ id: `hist-user-${convItems.length}`, type: 'user_message', timestamp: ts, message: { role: 'user', content: m.content } })
+    } else if (m.role === 'answer') {
+      convItems.push({ id: `hist-answer-${convItems.length}`, type: 'answer', timestamp: ts, message: { role: 'answer', content: m.content } })
     } else if (m.role === 'assistant') {
       convItems.push({ id: `hist-asst-${convItems.length}`, type: 'agent_message', timestamp: ts, message: { role: 'assistant', content: m.content } })
     } else if (m.role === 'result') {
@@ -73,55 +113,71 @@ export function buildConversationItems(
     try {
       const history = JSON.parse(task.plan_history) as { version: number; content: string; created_at: string }[]
       for (const h of history) {
-        convItems.push({ id: `hist-plan-${h.version}`, type: 'plan', timestamp: h.created_at, plan: { version: h.version, content: h.content, isCurrent: h.version === history.length } })
+        convItems = insertByTime(convItems, { id: `hist-plan-${h.version}`, type: 'plan', timestamp: h.created_at, plan: { version: h.version, content: h.content, isCurrent: h.version === history.length } })
       }
     } catch { /* fallback below */ }
   }
   if (!convItems.some(i => i.type === 'plan') && task.plan) {
     convItems.push({ id: `hist-plan-1`, type: 'plan', timestamp: new Date().toISOString(), plan: { version: 1, content: task.plan, isCurrent: true } })
   }
-  // Execution separator for tasks already in the execute phase.
+  // Execution separator for tasks already in the execute phase: execution
+  // starts from the current plan, so the separator follows that plan.
   const execPhaseStatuses = ['running', 'waiting', 'completed', 'failed']
   if (execPhaseStatuses.includes(task.status) && task.plan) {
-    convItems.push({ id: `hist-exec-sep`, type: 'execution_separator', timestamp: new Date().toISOString() })
+    const at = convItems.findIndex(i => i.type === 'plan' && i.plan?.isCurrent)
+    const sep: ConversationItem = { id: `hist-exec-sep`, type: 'execution_separator', timestamp: at < 0 ? new Date().toISOString() : convItems[at].timestamp }
+    convItems = at < 0 ? [...convItems, sep] : [...convItems.slice(0, at + 1), sep, ...convItems.slice(at + 1)]
   }
   // task.result is authoritative (may be resolved from a file pointer by
   // set_task_result, which emits an SSE result but persists no message).
   // The persisted role='result' messages are short transcript snippets
   // and must not win over task.result on history rebuild.
-  if (task.result) {
-    // `task.result` is the LATEST turn's deliverable — authoritative, and
-    // possibly resolved from a file pointer that was never persisted as a
-    // message. So it refreshes the LAST result item, not the first.
-    //
-    // Replacing the FIRST one is what drew the newest answer above the
-    // question that asked for it: on a two-turn task the turn-2 ad-audit
-    // result rendered between turn 1's question and turn 2's, reading as
-    // though it answered "how much did we sell today?". The earlier
-    // turn's own answer was displaced to the bottom of the thread as
-    // loose prose.
-    let lastIdx = -1
-    for (let i = convItems.length - 1; i >= 0; i--) {
-      if (convItems[i].type === 'result') { lastIdx = i; break }
-    }
-    if (lastIdx >= 0) {
-      // Keep the replaced item's timestamp: it is when this result
-      // actually landed — stamping "now" here would re-date the answer
-      // to whenever the history happened to be rebuilt.
-      convItems[lastIdx] = {
-        id: 'hist-result-final',
-        type: 'result' as const,
-        timestamp: convItems[lastIdx].timestamp,
-        result: task.result,
-      }
-    } else {
-      convItems.push({
-        id: 'hist-result-final',
-        type: 'result' as const,
-        timestamp: new Date().toISOString(),
-        result: task.result,
-      })
-    }
-  }
+  if (task.result) convItems = refreshLatestResult(convItems, task.result)
   return convItems
+}
+
+/**
+ * Show `result` — the task's authoritative latest deliverable — in the
+ * thread. Used on history rebuild and when a live task_update carries a
+ * new `result` (a parent whose subtasks finished gets their combined
+ * answer with no agent message), so both paths draw the same thing.
+ *
+ * It refreshes the LAST result item, not the first. Replacing the FIRST
+ * one is what drew the newest answer above the question that asked for
+ * it: on a two-turn task the turn-2 ad-audit result rendered between
+ * turn 1's question and turn 2's, reading as though it answered "how
+ * much did we sell today?". The earlier turn's own answer was displaced
+ * to the bottom of the thread as loose prose.
+ */
+export function refreshLatestResult(
+  items: ConversationItem[],
+  result: string,
+): ConversationItem[] {
+  let lastIdx = -1
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].type === 'result') { lastIdx = i; break }
+  }
+  if (lastIdx < 0) {
+    return [...items, {
+      id: 'hist-result-final',
+      type: 'result' as const,
+      timestamp: new Date().toISOString(),
+      result,
+    }]
+  }
+  if (items[lastIdx].result === result) return items
+  const next = [...items]
+  // Keep the replaced item's timestamp: it is when this result actually
+  // landed — stamping "now" here would re-date the answer to whenever
+  // the history happened to be rebuilt. Keep its id too: it is the
+  // card's React key, and a fixed id gave every turn's card the same
+  // key once a second turn's result was refreshed — React then keeps
+  // stale copies of a card, showing one turn's result several times.
+  next[lastIdx] = {
+    id: items[lastIdx].id,
+    type: 'result' as const,
+    timestamp: items[lastIdx].timestamp,
+    result,
+  }
+  return next
 }

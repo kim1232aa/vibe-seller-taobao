@@ -9,7 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import knowledge_contract, vision
 from app.browser.manager import store_slug as _store_slug
+from app.custom_mcp import load_prompt_servers, prompt_note
 from app.database import async_session
+from app.email.access import MailboxAccess, mailboxes_for
 from app.events.bus import event_bus
 from app.knowledge_contract import cleanup_scope
 from app.models.schedule import Schedule
@@ -30,14 +32,13 @@ from app.prompts import (
     render_prompt,
 )
 from app.question_answers import expand_free_text_answers
+from app.subtask_results import aggregate_child_results
 from app.task_runner_context import (
-    Mailbox,
     ads_store_note,
     build_all_stores_context,
     build_store_context,
     build_system_context,
     detect_language_hint,
-    get_store_emails,
     ticktick_context,
 )
 from app.task_states import TaskStatus, assert_transition
@@ -128,7 +129,7 @@ async def build_system_extra(
     store: 'Store | None',
     *,
     header: TaskHeader = TaskHeader.AUTO,
-    store_emails: list[Mailbox] | None = None,
+    store_emails: list[MailboxAccess] | None = None,
     extra_context: str = '',
     schedule: 'Schedule | None' = None,
 ) -> PromptBundle:
@@ -201,7 +202,7 @@ async def build_system_extra(
         emails = store_emails
         if emails is None:
             async with async_session() as db:
-                emails = await get_store_emails(db, store.id)
+                emails = await mailboxes_for(db, store.id)
         parts.append(
             build_store_context(
                 store,
@@ -217,6 +218,7 @@ async def build_system_extra(
             parts.append(ctx)
 
     parts.append(ticktick_context())
+    parts.append(prompt_note(await load_prompt_servers()) or '')
     parts.append(await build_system_context(task))
 
     # Image-gen breadcrumb — same gate the MCP server uses to hide the
@@ -686,7 +688,7 @@ async def maybe_wait_for_children(
     pending = [k for k in kids if k.status not in _TERMINAL]
     if not pending:
         # All children done — aggregate results into parent
-        _aggregate_child_results(task, kids)
+        aggregate_child_results(task, kids)
         return False
 
     # Children still running — wait
@@ -706,32 +708,32 @@ async def check_parent_completion(
     task: 'Task',
     db: AsyncSession,
 ) -> None:
-    """If task's parent is WAITING on children, check siblings.
+    """If task's parent is WAITING on children, check siblings."""
+    if task.parent_task_id:
+        parent = await db.get(Task, task.parent_task_id)
+        await complete_if_children_done(parent, db)
 
-    When ALL siblings are terminal, auto-complete the parent
-    with aggregated results.
-    """
-    if not task.parent_task_id:
-        return
-    parent = await db.get(Task, task.parent_task_id)
+
+async def complete_if_children_done(parent, db: AsyncSession) -> None:
+    """A parent WAITING on its children completes, with their results
+    aggregated, once every child is terminal. Called after each child's
+    run AND by the waiting checker (``app/scheduler/waiting.py``), so a
+    child ended by a path that skipped the first cannot strand it."""
     if not parent or parent.status != TaskStatus.WAITING:
         return
     try:
         cond = json.loads(parent.wait_condition or '{}')
     except (json.JSONDecodeError, TypeError):
         return
-    if cond.get('strategy') != 'children':
+    if not isinstance(cond, dict) or cond.get('strategy') != 'children':
         return
-
     result = await db.execute(
-        select(Task).where(Task.parent_task_id == task.parent_task_id)
+        select(Task).where(Task.parent_task_id == parent.id)
     )
     siblings = list(result.scalars().all())
-    if not all(k.status in _TERMINAL for k in siblings):
+    if not siblings or not all(k.status in _TERMINAL for k in siblings):
         return
-
-    # All children done — complete parent
-    _aggregate_child_results(parent, siblings)
+    aggregate_child_results(parent, siblings)
     assert_transition(parent.status, TaskStatus.COMPLETED)
     parent.status = TaskStatus.COMPLETED
     parent.completed_at = datetime.now(UTC).isoformat()
@@ -783,14 +785,3 @@ async def reopen_parent_if_child_active(
             'task_update',
             {'task_id': parent.id, 'status': TaskStatus.WAITING},
         )
-
-
-def _aggregate_child_results(parent: 'Task', children: list['Task']) -> None:
-    """Build a summary of child task results into parent.result."""
-    lines: list[str] = []
-    for k in children:
-        icon = '\u2713' if k.status == TaskStatus.COMPLETED else '\u2717'
-        title = k.title or k.id[:8]
-        detail = (k.result or k.error or '')[:200]
-        lines.append(f'{icon} {title}: {detail}')
-    parent.result = '\n'.join(lines)

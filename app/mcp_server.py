@@ -10,10 +10,10 @@ Tools provided:
   - create_task: Create a new task
   - list_cron_jobs: List scheduled cron jobs
   - add_cron_job: Add a new cron job
-  - email_info: Get email DB paths + schema for a store
+  - email_info: This task's mailboxes, what each can do, DB paths + schema
   - get_new_emails: Scheduled sweep — only emails since the cursor
-  - send_email: Send email via configured account
-  - sync_email_now: Trigger immediate IMAP sync for one account
+  - send_email: Send from one of this task's mailboxes
+  - sync_email_now: Trigger immediate IMAP sync for one of its mailboxes
   - write_workspace_file: Write file via relative path (stores/, knowledge/)
   - list_chat_bots / send_chat_message: Post to a group chat via a
     chat bot webhook (WeCom / DingTalk / Feishu / Slack)
@@ -41,6 +41,16 @@ from app.taobao_publish import pipeline as taobao_publish
 from app.taobao_publish.descriptions import DescBackfillRequest
 from app.taobao_publish.models import PublishDraft
 from app.text_utils import sanitize_json
+
+# Returned with every sub-task a parent creates. The parent completes by
+# itself with its sub-tasks' results once its turn ends; a parent that
+# polls instead holds a run slot its own sub-tasks may be queued for.
+SUBTASK_NEXT = (
+    'Sub-task created; it runs on its own. Once all your sub-tasks are '
+    'created, end your turn with a short note of what you delegated: '
+    "this task then waits and completes by itself with every sub-task's "
+    'result. Do not poll, sleep or monitor for them in this session.'
+)
 
 # ``--tools`` sets a hard allowlist for non-task sessions: the
 # workspace assistant gets the skill tools and NOTHING task-only
@@ -271,6 +281,8 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                     'description': arguments.get('description'),
                 },
             )
+            if arguments.get('parent_task_id') and 'id' in result:
+                result = {**result, 'next': SUBTASK_NEXT}
         elif name == 'vibe_seller_list_cron_jobs':
             result = await call_api('GET', '/api/cron/jobs')
         elif name == 'vibe_seller_add_cron_job':
@@ -285,10 +297,13 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                 },
             )
         elif name == 'vibe_seller_email_info':
-            store_id = arguments['store_id']
+            # The task's own mailboxes, scoped on the server; store_id
+            # only narrows a no-store task (app/routers/task_mailboxes.py).
+            store = arguments.get('store_id')
             result = await call_api(
                 'GET',
-                f'/api/email-accounts/info-by-store/{store_id}',
+                f'/api/tasks/{_config["task_id"]}/mailboxes'
+                + (f'?{urlencode({"store_id": store})}' if store else ''),
             )
         elif name == 'vibe_seller_get_new_emails':
             qs = ''
@@ -299,33 +314,23 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                 f'/api/tasks/{_config["task_id"]}/new-emails{qs}',
             )
         elif name == 'vibe_seller_send_email':
-            account_email = arguments['account_email']
-            # Look up account by email to get its ID
-            all_accounts = await call_api('GET', '/api/email-accounts')
-            account_id = None
-            for acct in all_accounts:
-                if acct.get('email') == account_email:
-                    account_id = acct['id']
-                    break
-            if not account_id:
-                result = {'error': (f'No account found for {account_email}')}
-            else:
-                send_body: dict[str, str] = {
-                    'to': arguments['to'],
-                    'subject': arguments['subject'],
-                    'body': arguments['body'],
-                }
-                if arguments.get('body_html'):
-                    send_body['body_html'] = arguments['body_html']
-                result = await call_api(
-                    'POST',
-                    f'/api/email-accounts/{account_id}/send',
-                    send_body,
-                )
+            send_body: dict[str, str] = {
+                'account_email': arguments['account_email'],
+                'to': arguments['to'],
+                'subject': arguments['subject'],
+                'body': arguments['body'],
+            }
+            if arguments.get('body_html'):
+                send_body['body_html'] = arguments['body_html']
+            result = await call_api(
+                'POST',
+                f'/api/tasks/{_config["task_id"]}/mailboxes/send',
+                send_body,
+            )
         elif name == 'vibe_seller_sync_email_now':
             result = await call_api(
                 'POST',
-                '/api/email-accounts/sync-now',
+                f'/api/tasks/{_config["task_id"]}/mailboxes/sync',
                 {'account_email': arguments['account_email']},
             )
         elif name == 'vibe_seller_write_workspace_file':

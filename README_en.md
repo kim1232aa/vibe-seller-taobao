@@ -106,48 +106,38 @@ scratch.
 
 ## Install
 
-**🪟 Windows — native installer (recommended)**: download
-**`VibeSeller-Setup.exe`** from the [latest release](https://github.com/zpoint/vibe-seller/releases/latest)
-and run it, or install in one PowerShell line:
+**🪟 Windows**: download [VibeSeller-Setup.exe](https://github.com/zpoint/vibe-seller/releases/latest),
+double-click it, and when it's done your default browser opens
+<http://localhost:7777>. Later, click Vibe Seller in the Start menu, or go to
+that address in your browser yourself.
 
-```powershell
-irm https://raw.githubusercontent.com/zpoint/vibe-seller/main/installer/windows/install.ps1 | iex
-```
-
-**🍎 macOS / 🐧 Linux**: two lines in a terminal —
+**🍎 macOS / 🐧 Linux**: open a terminal, run these two lines, then open
+<http://localhost:7777> in your browser:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/zpoint/vibe-seller/main/install.sh | bash
 vibe-seller start
 ```
 
-Then open <http://localhost:7777>. Teammates on the same network just
-browse to `http://<your-host-ip>:7777` — nothing to install.
-
-> **⚠️ Before using Ziniao**
->
-> The Ziniao main (BOSS) account must first enable developer mode on the [Ziniao Open Platform](https://open.ziniao.com/docSupport?docId=99) and tick "WebDriver login" for the sub-account, or Ziniao rejects the login when you bind a store.
-> The setup steps, and fixes for the two common errors ("无权限通过 webdriver 登录" and "检测到您在新终端登录"), are on [Ziniao: Setup & Common Errors](https://docs.vibe-sellers.com/en/ziniao/).
-
-Everything else — WSL2, installing from source, upgrade and
-uninstall, running it as an always-on service — is on the
-[Installation](https://docs.vibe-sellers.com/en/install/) page. First time using it? Follow the
-[Quickstart](https://docs.vibe-sellers.com/en/quickstart/).
+Step-by-step pictures, upgrading and uninstalling, WSL2 and installing
+from source: [Installation](https://docs.vibe-sellers.com/en/install/).
 
 ## Quickstart
 
-Once it's installed, these four steps get your first task running; the
+Once it's installed, three steps get your first task running; the
 illustrated walkthrough is the [Quickstart](https://docs.vibe-sellers.com/en/quickstart/):
 
-1. **Open the web app** at <http://localhost:7777> — no login by default;
-2. **Configure an AI model**: in **Settings → AI**, click **Create Profile**,
-   pick a provider and paste its API key (how to get one:
-   [Configure AI Models](https://docs.vibe-sellers.com/en/llm-keys/));
-3. **Bind a store**: click **+ New Store**, choose the Ziniao or Chrome browser
-   backend and sign in to Seller Central once in the browser that opens (see
-   [Stores and browsers](https://docs.vibe-sellers.com/en/stores/));
-4. **Create your first task**: select the store, click **+ New Task** and say
-   what you want in one sentence, e.g. “Export the last 7 days' sales report”.
+1. **Set up AI**: in **Settings → AI**, click **Add Model**, pick a
+   provider, paste its API key and click **Create**. No key yet? DeepSeek
+   is the easiest first choice; how to get one from each provider:
+   [Configure AI Models](https://docs.vibe-sellers.com/en/llm-keys/);
+2. **Add a store**: click **+ New Store**. If your store uses Ziniao or
+   Yuehulian, pick that browser; otherwise pick Chrome. Using Ziniao? Its
+   main account has to grant access first; see
+   [Ziniao: Prerequisites](https://docs.vibe-sellers.com/en/ziniao/#prerequisites-developer-mode-and-webdriver-login);
+3. **Create a task**: select the store, click **+ New Task**, say what you
+   want in one sentence, e.g. “Export the last 7 days' sales report”, and
+   click **Create & Run**.
 
 ## What you can do with it
 
@@ -182,11 +172,11 @@ description to copy, the settings screenshots and the finished result — see
 | | |
 |---|---|
 | **Getting started** | [Installation](https://docs.vibe-sellers.com/en/install/) · [Quickstart](https://docs.vibe-sellers.com/en/quickstart/) · [Configure AI Models](https://docs.vibe-sellers.com/en/llm-keys/) · [Core Concepts](https://docs.vibe-sellers.com/en/concepts/) |
-| **Browsers** | [Browsers Overview](https://docs.vibe-sellers.com/en/browsers/) · [Ziniao: Setup & Common Errors](https://docs.vibe-sellers.com/en/ziniao/) · [Yuehulian: Setup Guide](https://docs.vibe-sellers.com/en/yuehulian/) |
+| **Browsers** | [Browsers Overview](https://docs.vibe-sellers.com/en/browsers/) · [Store Browser & Auxiliary Browser](https://docs.vibe-sellers.com/en/store-and-aux-browser/) · [Ziniao: Setup & Common Errors](https://docs.vibe-sellers.com/en/ziniao/) · [Yuehulian: Setup Guide](https://docs.vibe-sellers.com/en/yuehulian/) |
 | **Integrations** | [Overview](https://docs.vibe-sellers.com/en/integrations/) · [MCP setup](https://docs.vibe-sellers.com/en/mcp/) · [Amazon Ads API](https://docs.vibe-sellers.com/en/ads-api/) · [Email](https://docs.vibe-sellers.com/en/email/) · [Chat bots](https://docs.vibe-sellers.com/en/chat-bots/) · [WeCom / Feishu / DingTalk](https://docs.vibe-sellers.com/en/workplace-cli/) · [TickTick / Dida365](https://docs.vibe-sellers.com/en/ticktick/) · [Google Workspace](https://docs.vibe-sellers.com/en/google-workspace/) |
 | **Examples** | [All Examples](https://docs.vibe-sellers.com/en/examples/) · [Daily email digest to WeCom](https://docs.vibe-sellers.com/en/example-email-wecom/) · [Analyse ad ACOS and apply fixes](https://docs.vibe-sellers.com/en/example-ads-acos/) · [Weekly listing check](https://docs.vibe-sellers.com/en/example-listing-check/) · [Monthly sales report](https://docs.vibe-sellers.com/en/example-daily-report/) · [Export a Ziniao store's finances with Codex](https://docs.vibe-sellers.com/en/example-mcp/) |
 | **User guide** | [Stores & Browsers](https://docs.vibe-sellers.com/en/stores/) · [Tasks](https://docs.vibe-sellers.com/en/using-tasks/) · [Schedules](https://docs.vibe-sellers.com/en/schedules/) · [Knowledge & Skills](https://docs.vibe-sellers.com/en/knowledge/) |
-| **FAQ** | [About Vibe Seller](https://docs.vibe-sellers.com/en/faq-about/) · [Cost & Model Choice](https://docs.vibe-sellers.com/en/faq-cost/) · [Login & Accounts](https://docs.vibe-sellers.com/en/faq-login/) · [Deployment & Data](https://docs.vibe-sellers.com/en/faq-data/) · [All Questions](https://docs.vibe-sellers.com/en/faq/) |
+| **FAQ** | [Cost & Model Choice](https://docs.vibe-sellers.com/en/faq-cost/) · [Login & Accounts](https://docs.vibe-sellers.com/en/faq-login/) · [Deployment & Data](https://docs.vibe-sellers.com/en/faq-data/) · [All Questions](https://docs.vibe-sellers.com/en/faq/) |
 | **Community** | [Community & Feedback](https://docs.vibe-sellers.com/en/community/): the WeChat group, Slack, and how to report a problem or suggest a feature |
 | **Developer (English)** | [Developer Guide](https://docs.vibe-sellers.com/en/dev-guide/) · [Task Internals](https://docs.vibe-sellers.com/en/tasks/) · [Browser Internals](https://docs.vibe-sellers.com/en/browser/) · [Subsystems](https://docs.vibe-sellers.com/en/subsystems/) · [External Agents (MCP API)](https://docs.vibe-sellers.com/en/agents/) · [Windows + WSL2 service](https://docs.vibe-sellers.com/en/windows-setup/) · [macOS service](https://docs.vibe-sellers.com/en/macos-setup/) |
 
@@ -201,6 +191,7 @@ directly — everything is hooked up under **Settings → Integrations**,
 no code:
 
 - **MCP** — drive Vibe Seller from the AI tool you already use — Claude, Codex, WorkBuddy, Qoder, Hermes Agent, Pi: create tasks, follow them, answer questions, review plans. [Setup guide](https://docs.vibe-sellers.com/en/mcp/)
+    - The other way round: connect an outside MCP service such as Xiyou Insight to Vibe Seller, and the AI in your tasks uses its tools directly. [Add a custom MCP server](https://docs.vibe-sellers.com/en/mcp-custom/)
 - **Amazon Ads API** — Amazon ad tasks call the API instead of clicking through the seller console; in our test the same ad task went from 147 minutes to 11. [Setup and measured comparison](https://docs.vibe-sellers.com/en/ads-api/)
 - **Email** (IMAP/SMTP) — read your linked store mailboxes, sort and summarize, draft and send replies (sending can be turned off per mailbox). Works with 163 / QQ / Gmail and more. [Setup guide](https://docs.vibe-sellers.com/en/email/)
 - **Group chat bots** (WeCom / DingTalk / Feishu / Slack) — have the AI post results, reports and reminders straight into a group; WeCom bots can send files too. [Setup guide](https://docs.vibe-sellers.com/en/chat-bots/)
