@@ -87,7 +87,7 @@ export function MainImageWorkbenchGuide({
     setLaunching(true)
     setNotice(null)
     try {
-      await api.post(`/api/stores/${store.id}/browser/start`)
+      await api.post(`/api/stores/${store.id}/browser/start?open_home=1`)
       setNotice(t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'))
     } catch (err) {
       setNotice(err instanceof Error ? err.message : t('taobaoQuick.browserStartFailed', '启动店铺浏览器失败'))

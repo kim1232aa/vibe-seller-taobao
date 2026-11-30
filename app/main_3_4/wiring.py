@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from datetime import UTC, datetime, timedelta
 import json
 import logging
@@ -238,30 +244,48 @@ async def resolve_managed_mtop_cookies(
         return {}
     vault = cookie_vault.CookieVault(PROFILES_DIR)
     profile = PROFILES_DIR / store_slug(store.name, store.id)
+
+    def _with_expired_mtop_tokens(
+        jar_in: dict[str, str], raw_records: Sequence[Mapping[str, Any]]
+    ) -> dict[str, str]:
+        if _has_required_http_cookies(jar_in) or not jar_in.get('cookie2'):
+            return jar_in
+        all_tokens = _extract_http_cookies(raw_records, now=0)
+        for token_name in ('_m_h5_tk', '_m_h5_tk_enc'):
+            if not jar_in.get(token_name) and all_tokens.get(token_name):
+                jar_in[token_name] = all_tokens[token_name]
+        return jar_in
+
+    src_fn = getattr(manager, 'active_session_source', None)
+    get_context = getattr(manager, 'get_context', None)
+    get_browser = getattr(manager, 'get_browser', None)
+    if callable(src_fn) and src_fn(store.id) == 'managed':
+        context = get_context(store.id) if callable(get_context) else None
+        if context is None and callable(get_browser):
+            browser = get_browser(store.id)
+            contexts = getattr(browser, 'contexts', None) or ()
+            context = contexts[0] if contexts else None
+        if context is not None:
+            try:
+                live = await context.cookies()
+            except Exception:
+                live = []
+            live_jar = _with_expired_mtop_tokens(
+                _extract_http_cookies(live), live
+            )
+            if _has_required_http_cookies(live_jar):
+                try:
+                    await vault.save(profile, spec, live)
+                except (ValueError, cookie_vault.VaultUnavailableError):
+                    pass
+                return live_jar
     try:
         records = await vault.load(profile, spec)
     except (ValueError, cookie_vault.VaultUnavailableError):
         records = []
-    jar = _extract_http_cookies(records)
+    jar = _with_expired_mtop_tokens(_extract_http_cookies(records), records)
     if _has_required_http_cookies(jar):
         return jar
-    src_fn = getattr(manager, 'active_session_source', None)
-    get_browser = getattr(manager, 'get_browser', None)
-    if (
-        callable(src_fn)
-        and src_fn(store.id) == 'managed'
-        and callable(get_browser)
-    ):
-        browser = get_browser(store.id)
-        contexts = getattr(browser, 'contexts', None) or ()
-        if contexts:
-            try:
-                live = await contexts[0].cookies()
-            except Exception:
-                live = []
-            live_jar = _extract_http_cookies(live)
-            if _has_required_http_cookies(live_jar):
-                return live_jar
     return {}
 
 

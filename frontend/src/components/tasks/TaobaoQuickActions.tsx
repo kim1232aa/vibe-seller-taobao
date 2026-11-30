@@ -92,7 +92,7 @@ export function TaobaoQuickActions({
     setLaunchingBrowser(true)
     setBrowserMsg(null)
     try {
-      await api.post(`/api/stores/${store.id}/browser/start`)
+      await api.post(`/api/stores/${store.id}/browser/start?open_home=1`)
       setBrowserMsg({
         type: 'ok',
         text: t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'),

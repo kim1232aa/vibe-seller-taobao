@@ -81,6 +81,24 @@ def _valid_port(raw: Any) -> int | None:
     return None
 
 
+async def _keep_login_page_visible(
+    manager: Any, store_id: str, login_url: str
+) -> None:
+    if not login_url or manager is None:
+        return
+    get_ctx = getattr(manager, 'get_context', None)
+    ctx = get_ctx(store_id) if callable(get_ctx) else None
+    pages = list(getattr(ctx, 'pages', None) or ()) if ctx is not None else []
+    if pages and str(getattr(pages[0], 'url', '') or '') in (
+        '',
+        'about:blank',
+    ):
+        try:
+            await pages[0].goto(login_url, wait_until='commit', timeout=5000)
+        except Exception:
+            logger.debug('Keeping login redirect page visible failed', exc_info=True)
+
+
 async def _safe_close_driver(driver: Any) -> None:
     close_fn = getattr(driver, 'close', None)
     if not callable(close_fn):
@@ -269,6 +287,8 @@ async def open_verified_session(
                 'Verified session unavailable for store %s: login_redirect',
                 store.id,
             )
+            if not is_external:
+                await _keep_login_page_visible(manager, store.id, current_url)
             await _safe_close_driver(driver)
             fail('login_redirect')
             return None
@@ -281,6 +301,20 @@ async def open_verified_session(
             fail('login_unverified')
             return None
     except Exception as exc:
+        current_url = await _read_current_url(driver) or str(
+            getattr(exc, 'url', '') or ''
+        )
+        if is_login_redirect(current_url, platform_id):
+            logger.info(
+                'Verified session unavailable for store %s: login_redirect (%s)',
+                store.id,
+                type(exc).__name__,
+            )
+            if not is_external:
+                await _keep_login_page_visible(manager, store.id, current_url)
+            await _safe_close_driver(driver)
+            fail('login_redirect')
+            return None
         logger.info(
             'Verified session unavailable for store %s: navigation_failed (%s)',
             store.id,
@@ -289,6 +323,25 @@ async def open_verified_session(
         await _safe_close_driver(driver)
         fail('navigation_failed')
         return None
+
+    if not is_external:
+        try:
+            cookies = await _read_cookies(driver)
+            if cookies:
+                from app.browser import cookie_vault, taobao_auth  # noqa: PLC0415
+                from app.browser.chrome import PROFILES_DIR  # noqa: PLC0415
+                from app.browser.wrapper import store_slug  # noqa: PLC0415
+
+                spec = taobao_auth.platform_of(platform_id, 'seller')
+                if spec is not None:
+                    vault = cookie_vault.CookieVault(PROFILES_DIR)
+                    profile = PROFILES_DIR / store_slug(store.name, store.id)
+                    await vault.save(profile, spec, cookies)
+        except Exception:
+            logger.debug(
+                'Best-effort cookie vault snapshot after session check skipped',
+                exc_info=True,
+            )
 
     return OpenedSucaiSession(
         driver=driver,

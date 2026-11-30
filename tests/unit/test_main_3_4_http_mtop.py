@@ -150,3 +150,47 @@ def test_browser_client_headers_matches_platform():
     assert 'Macintosh' in mac['User-Agent']
     assert linux['sec-ch-ua-platform'] == '"Linux"'
     assert 'Linux x86_64' in linux['User-Agent']
+
+
+async def test_call_mtop_refreshes_expired_token_when_set_cookie_present():
+    calls = []
+
+    def respond(request):
+        calls.append(request.headers.get('cookie', ''))
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                headers=[
+                    (
+                        'set-cookie',
+                        '_m_h5_tk=fresh_1700000000000; Domain=.taobao.com; Path=/',
+                    ),
+                    (
+                        'set-cookie',
+                        '_m_h5_tk_enc=fresh-enc; Domain=.taobao.com; Path=/',
+                    ),
+                ],
+                json={'ret': ['FAIL_SYS_TOKEN_EXOIRED::令牌过期'], 'data': {}},
+            )
+        return httpx.Response(
+            200,
+            json={'ret': ['SUCCESS::调用成功'], 'data': {'ok': True}},
+        )
+
+    cookies = dict(COOKIES)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond)
+    ) as client:
+        response = await call_mtop(
+            'mtop.example',
+            '1.0',
+            {},
+            cookies,
+            client=client,
+            t_ms=1700000000000,
+        )
+    assert response.ok
+    assert response.data == {'ok': True}
+    assert len(calls) == 2
+    assert cookies['_m_h5_tk'] == 'fresh_1700000000000'
+    assert cookies['_m_h5_tk_enc'] == 'fresh-enc'

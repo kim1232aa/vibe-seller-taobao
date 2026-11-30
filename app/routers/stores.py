@@ -488,6 +488,7 @@ async def get_store_bookmarks(
 @router.post('/{store_id}/browser/start')
 async def start_browser(
     store_id: str,
+    open_home: bool = False,
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
@@ -517,6 +518,28 @@ async def start_browser(
             status_code=500,
             detail=f'Failed to start browser: {e}',
         ) from e
+    if open_home and is_taobao_store(store):
+        ctx = browser_manager.get_context(store_id)
+        pages = [
+            p
+            for p in (getattr(ctx, 'pages', None) or ())
+            if not getattr(p, 'is_closed', lambda: False)()
+        ]
+        if pages and all(
+            str(getattr(p, 'url', '') or '') in ('', 'about:blank')
+            for p in pages
+        ):
+            try:
+                await pages[0].goto(
+                    'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+                    wait_until='commit',
+                    timeout=8000,
+                )
+            except Exception:
+                logger.debug(
+                    'Best-effort Qianniu home navigation skipped',
+                    exc_info=True,
+                )
     return {'ok': True}
 
 

@@ -474,8 +474,9 @@ class _UpstreamMixin:
     ) -> Response | None:
         """Handle HTTP requests for CDP discovery endpoints."""
         path = request.path
+        clean_path = path.split('?', 1)[0].rstrip('/') or '/'
 
-        if path == '/json/version' or path == '/json':
+        if clean_path in ('/json/version', '/json'):
             data = await self._fetch_upstream_http('/json/version')
             if data:
                 # Rewrite wsDebuggerUrl to point at proxy
@@ -500,7 +501,7 @@ class _UpstreamMixin:
                 HTTPStatus.BAD_GATEWAY, 'Bad Gateway', websockets.Headers(), b''
             )
 
-        if path.split('?', 1)[0] == '/vibe/reset-tabs':
+        if clean_path == '/vibe/reset-tabs':
             # Wedged-tab recovery hook for the wrapper's self-healing
             # ``open``.  Closes orphan web tabs so the next daemon
             # attaches to a clean tab instead of hanging on a dead one.
@@ -520,7 +521,7 @@ class _UpstreamMixin:
                 body,
             )
 
-        if path == '/json/list':
+        if clean_path == '/json/list':
             data = await self._fetch_upstream_http('/json/list')
             if data is not None:
                 body = json.dumps(data).encode()

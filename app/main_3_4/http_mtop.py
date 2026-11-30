@@ -238,38 +238,82 @@ async def call_mtop(
         )
     stamp = time.time_ns() // 1_000_000 if t_ms is None else t_ms
     data = serialize_mtop_data(data_dict)
-    params = {
-        'jsv': '2.6.1',
-        'appKey': APP_KEY,
-        't': str(stamp),
-        'sign': compute_mtop_sign(token, stamp, APP_KEY, data),
-        'api': api,
-        'v': version,
-        'ttid': '11320@taobao_WEB_9.9.99',
-        'type': 'originaljson',
-        'dataType': 'json',
-    }
-    headers = {
-        'Accept': 'application/json',
-        'Origin': ORIGIN,
-        'Referer': f'{ORIGIN}/home.htm/SellManage/all_sucai?current=1&pageSize=20',
-        'Content-Type': 'application/x-www-form-urlencoded',
-        **browser_client_headers(),
-        'Cookie': format_cookie_header(session_cookies, required=SESSION_NAMES),
-    }
+    content = urlencode({'data': data}, quote_via=quote)
+    url = f'{BASE_URL}/{api}/{version}/'
+
+    def _build_req(
+        cookies: Mapping[str, str], ts: int
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        tok = cookies.get('_m_h5_tk', '').partition('_')[0]
+        params = {
+            'jsv': '2.6.1',
+            'appKey': APP_KEY,
+            't': str(ts),
+            'sign': compute_mtop_sign(tok, ts, APP_KEY, data),
+            'api': api,
+            'v': version,
+            'ttid': '11320@taobao_WEB_9.9.99',
+            'type': 'originaljson',
+            'dataType': 'json',
+        }
+        headers = {
+            'Accept': 'application/json',
+            'Origin': ORIGIN,
+            'Referer': f'{ORIGIN}/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            **browser_client_headers(),
+            'Cookie': format_cookie_header(cookies, required=SESSION_NAMES),
+        }
+        return params, headers
+
+    params, headers = _build_req(session_cookies, stamp)
     try:
         async with httpx.AsyncClient(trust_env=False) as default_client:
-            response = await (client or default_client).post(
-                f'{BASE_URL}/{api}/{version}/',
+            http = client or default_client
+            response = await http.post(
+                url,
                 params=params,
                 headers=headers,
-                content=urlencode({'data': data}, quote_via=quote),
+                content=content,
                 follow_redirects=False,
                 timeout=15,
             )
+            classified = classify_mtop_response(response)
+            new_tk = response.cookies.get('_m_h5_tk')
+            new_enc = response.cookies.get('_m_h5_tk_enc')
+            if (
+                classified.error_kind is MtopErrorKind.TOKEN_EXPIRED
+                and new_tk
+                and new_enc
+                and new_tk != session_cookies.get('_m_h5_tk')
+                and new_tk.partition('_')[0]
+            ):
+                if isinstance(session_cookies, dict):
+                    session_cookies['_m_h5_tk'] = new_tk
+                    session_cookies['_m_h5_tk_enc'] = new_enc
+                    refreshed: Mapping[str, str] = session_cookies
+                else:
+                    refreshed = {
+                        **session_cookies,
+                        '_m_h5_tk': new_tk,
+                        '_m_h5_tk_enc': new_enc,
+                    }
+                retry_stamp = (
+                    time.time_ns() // 1_000_000 if t_ms is None else t_ms
+                )
+                retry_params, retry_headers = _build_req(refreshed, retry_stamp)
+                response = await http.post(
+                    url,
+                    params=retry_params,
+                    headers=retry_headers,
+                    content=content,
+                    follow_redirects=False,
+                    timeout=15,
+                )
+                classified = classify_mtop_response(response)
     except (httpx.HTTPError, OSError) as exc:
         return MtopResponse(
             error_kind=MtopErrorKind.NETWORK_ERROR,
             error=f'MTOP network failure ({type(exc).__name__})',
         )
-    return classify_mtop_response(response)
+    return classified

@@ -442,10 +442,11 @@ class ScanJobManager:
             prior_persisted = 0
             prior_total: int | None = None
             prior_page_size = 20
-            if body.resume and body.start_page == 1:
+            if body.resume:
                 ckpt = await load_scan_checkpoint(store_id)
                 if ckpt is not None and ckpt.next_page >= 1:
-                    start_page = ckpt.next_page
+                    if body.start_page == 1:
+                        start_page = ckpt.next_page
                     prior_last_page = ckpt.last_completed_page
                     prior_persisted = max(0, ckpt.persisted_count)
                     prior_total = ckpt.total_items
@@ -500,9 +501,9 @@ class ScanJobManager:
                 ckpt is not None
                 and ckpt.next_page >= 1
                 and state.status in RESUMABLE_SCAN_STATUSES
-                and state.next_page is None
             ):
-                state.next_page = ckpt.next_page
+                if state.next_page is None:
+                    state.next_page = ckpt.next_page
                 state.last_completed_page = (
                     state.last_completed_page or ckpt.last_completed_page
                 )

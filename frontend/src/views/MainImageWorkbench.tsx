@@ -503,7 +503,7 @@ export function MainImageWorkbench({
     setOpeningBrowser(true)
     setBannerNotice(null)
     try {
-      await api.post(`/api/stores/${targetStoreId}/browser/start`)
+      await api.post(`/api/stores/${targetStoreId}/browser/start?open_home=1`)
       if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
       setBannerNotice({
         type: 'info',
