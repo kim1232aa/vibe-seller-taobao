@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>商品健康度体检</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+  :root{--bg:#f4f6f9;--card:#ffffff;--line:#e0e6f0;--txt:#2c3345;--sub:#8a93a6;--scroll:rgba(0,0,0,.18);
+        --hot:#e05252;--pot:#d99a00;--flow:#2b7fd4;--profit:#1f9d6c;--risk:#9a4de0;--dead:#6b7690;}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--txt);font-family:"PingFang SC","Microsoft YaHei",sans-serif;margin:0;font-size:14px;line-height:1.7}
+  .wrap{max-width:1080px;margin:0 auto;padding:24px}
+  header{background:#1f3a5f;color:#fff;padding:24px;border-radius:8px;margin-bottom:16px}
+  header h1{font-size:24px;margin:0 0 8px}
+  header .meta{color:#fff;font-size:13px;opacity:.85;margin:0}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;margin-bottom:28px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .card .k{color:var(--sub);font-size:12px;margin-bottom:6px}
+  .card .v{font-size:20px;font-weight:700}
+  .card .v em{font-style:normal;font-size:13px;font-weight:400;color:var(--sub);margin-left:6px}
+  .card.t-爆款 .v{color:var(--hot)} .card.t-潜力款 .v{color:var(--pot)} .card.t-引流款 .v{color:var(--flow)}
+  .card.t-利润款 .v{color:var(--profit)} .card.t-风险款 .v{color:var(--risk)} .card.t-滞销款 .v{color:var(--dead)}
+  section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:24px}
+  h2{font-size:17px;border-left:4px solid #1f3a5f;padding-left:8px;margin:0 0 12px}
+  #quadrant{height:460px;width:100%}
+  .chart-fallback{background:#f8f9fb;border:1px solid #e3e8ef;border-radius:8px;padding:16px;font-size:13px;color:#555;line-height:1.7}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{color:#5a6478;background:#f0f3f8;text-align:left;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+  thead th{position:sticky;top:0;z-index:1}
+  td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top;white-space:nowrap}
+  td:nth-child(2){min-width:140px;max-width:240px;white-space:normal}
+  td:last-child{min-width:120px;white-space:normal}
+  .tbl-wrap{max-height:520px;overflow:auto}
+  .tier{display:inline-block;padding:2px 10px;border-radius:20px;font-size:12px}
+  .tier.爆款{background:rgba(224,82,82,.12);color:var(--hot)} .tier.潜力款{background:rgba(217,154,0,.13);color:var(--pot)}
+  .tier.引流款{background:rgba(43,127,212,.12);color:var(--flow)} .tier.利润款{background:rgba(31,157,108,.12);color:var(--profit)}
+  .tier.风险款{background:rgba(154,77,224,.12);color:var(--risk)} .tier.滞销款{background:rgba(107,118,144,.16);color:var(--dead)}
+  .tag{display:inline-block;margin:2px 4px 2px 0;padding:1px 8px;border-radius:4px;font-size:11px;background:rgba(138,147,166,.16);color:var(--sub)}
+  .tag.warn{background:rgba(224,82,82,.12);color:var(--hot)}
+  .tag.good{background:rgba(31,157,108,.12);color:var(--profit)}
+  .lists{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;align-items:start}
+  .alist{border:1px solid var(--line);border-radius:12px;padding:16px;height:400px;display:flex;flex-direction:column}
+  .alist h3{font-size:14px;margin-bottom:10px;flex:none}
+  .alist.a-add h3{color:var(--hot)} .alist.a-keep h3{color:var(--profit)}
+  .alist.a-watch h3{color:var(--pot)} .alist.a-cut h3{color:var(--dead)}
+  .alist ul{list-style:none;flex:1;min-height:0;overflow-y:auto;padding-right:6px;
+    scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}
+  .alist ul::-webkit-scrollbar{width:6px}
+  .alist ul::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:3px}
+  .alist ul::-webkit-scrollbar-track{background:transparent}
+  .alist li{padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+  .alist li:last-child{border-bottom:none}
+  .alist .why{color:var(--sub);font-size:12px}
+  .alist .empty{color:var(--sub);font-size:12px;padding:8px 0;flex:1}
+  .cycle{color:var(--sub);font-size:12px;margin-top:8px;flex:none}
+  footer{font-size:12px;color:#888;padding:12px 0 24px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>商品健康度体检</h1>
+  <div class="meta" id="meta"></div>
+</header>
+<div class="cards" id="cards"></div>
+
+<section>
+  <h2>规模 × 效率 四象限（气泡大小 = 支付金额，颜色 = 分层）</h2>
+  <div id="quadrant"></div>
+</section>
+
+<section>
+  <h2>商品健康度排行（按总分降序）</h2>
+  <div class="tbl-wrap"><table id="rank"></table></div>
+</section>
+
+<section>
+  <h2>四类行动清单</h2>
+  <div class="lists" id="lists"></div>
+</section>
+
+<footer>生成时间：<span id="ts"></span> ｜ 数据来源：生意参谋 商品排行（全部商品 / 推广商品）</footer>
+</div>
+
+<script>
+/* 使用说明：将下行 __DATA__ 替换为 score_items.py 输出的完整 JSON（保持等号右侧为 JS 对象字面量）。 */
+const DATA = __DATA__;
+const TIER_COLOR = {"爆款":"#e05252","潜力款":"#d99a00","引流款":"#2b7fd4","利润款":"#1f9d6c","风险款":"#9a4de0","滞销款":"#6b7690"};
+const TIER_ORDER = ["爆款","潜力款","引流款","利润款","风险款","滞销款"];
+const ACTION_TITLE = {"加资源":"加资源","保持":"保持","观察":"观察","降低资源":"降低资源"};
+const ACTION_CLS = {"加资源":"a-add","保持":"a-keep","观察":"a-watch","降低资源":"a-cut"};
+const ACTION_DESC = {"加资源":"加预算、补库存、冲排名","保持":"稳定投放与价格，维持利润","观察":"限期观察，达门槛升级/降级","降低资源":"停投清库存，连续无改善则下架"};
+
+document.getElementById("meta").textContent =
+  [DATA.meta && DATA.meta.period ? `统计周期：${DATA.meta.period}` : "",
+   DATA.meta && DATA.meta.shop ? `店铺：${DATA.meta.shop}` : "",
+   `商品数：${DATA.summary.count}`].filter(Boolean).join(" ｜ ");
+document.getElementById("ts").textContent = new Date().toLocaleString("zh-CN");
+
+(function(){
+  const tiers = DATA.summary.tiers || {};
+  const cards = document.getElementById("cards");
+  TIER_ORDER.forEach(t=>{
+    const d=document.createElement("div");d.className="card t-"+t;
+    d.innerHTML=`<div class="k">${t}</div><div class="v">${tiers[t]||0}<em>款</em></div>`;
+    cards.appendChild(d);
+  });
+  const acts = DATA.summary.actions || {};
+  const d=document.createElement("div");d.className="card";
+  d.innerHTML=`<div class="k">加资源 / 保持 / 观察 / 降低</div>
+    <div class="v" style="font-size:15px;line-height:26px">
+    ${acts["加资源"]||0} / ${acts["保持"]||0} / ${acts["观察"]||0} / ${acts["降低资源"]||0}</div>`;
+  cards.appendChild(d);
+})();
+
+(function(){
+  const el=document.getElementById("quadrant");
+  if(!window.echarts){
+    el.style.height="auto";
+    el.innerHTML='<div class="chart-fallback">图表库加载失败（ECharts CDN 不可用），四象限图无法渲染；请直接查看下方「商品健康度排行」表格中的规模 / 效率得分列。</div>';
+    return;
+  }
+  const chart = echarts.init(el);
+  const series = TIER_ORDER.map(t=>({
+    name:t, type:"scatter",
+    data:DATA.items.filter(i=>i.tier===t).map(i=>[
+      i.score.scale, i.score.efficiency,
+      i.itemName||i.itemId, i.payAmt, i.total, i.tags||[]]),
+    symbolSize:d=>Math.max(8,Math.min(46,8+Math.sqrt(d[3]||1)*0.9)),
+    itemStyle:{color:TIER_COLOR[t],opacity:.82,borderColor:"#ffffff",borderWidth:1},
+  }));
+  chart.setOption({
+    backgroundColor:"transparent",
+    tooltip:{formatter:p=>`<b>${p.data[2]}</b><br>规模 ${p.data[0]} ｜ 效率 ${p.data[1]}<br>支付金额 ${fmt(p.data[3])} ｜ 总分 ${p.data[4]}<br>${(p.data[5]||[]).join("、")}`},
+    legend:{top:0,textStyle:{color:"#8a93a6"},data:TIER_ORDER},
+    grid:{left:50,right:30,top:40,bottom:52},
+    xAxis:{name:"规模得分",nameLocation:"middle",nameGap:28,nameTextStyle:{color:"#8a93a6"},max:100,min:0,
+      splitLine:{lineStyle:{color:"#e8edf5"}},axisLabel:{color:"#8a93a6"},
+      markLine:undefined},
+    yAxis:{name:"效率得分",nameTextStyle:{color:"#8a93a6"},max:100,min:0,
+      splitLine:{lineStyle:{color:"#e8edf5"}},axisLabel:{color:"#8a93a6"}},
+    series:series.map((s,idx)=> idx===0?{...s,markLine:{silent:true,symbol:"none",
+        label:{show:false},lineStyle:{color:"#c3cde0",type:"dashed"},
+        data:[{xAxis:60},{yAxis:60}]}}:s)
+  });
+  window.addEventListener("resize",()=>chart.resize());
+})();
+
+function fmt(v){
+  if(v>=10000) return (v/10000).toFixed(1)+"万";
+  return Math.round(v||0).toLocaleString();
+}
+(function(){
+  const t=document.getElementById("rank");
+  t.innerHTML=`<thead><tr><th>#</th><th>商品</th><th>分层</th><th>总分</th><th>规模</th><th>效率</th>
+    <th>增长</th><th>退款</th><th>库存</th><th>访客</th><th>支付金额</th><th>转化率</th>
+    <th>退款率</th><th>推广ROI</th><th>标签</th></tr></thead><tbody>`+
+  DATA.items.map((i,idx)=>`<tr>
+    <td>${idx+1}</td><td title="${i.itemId}">${i.itemName||i.itemId}</td>
+    <td><span class="tier ${i.tier}">${i.tier}</span></td>
+    <td><b>${i.total}</b></td><td>${i.score.scale}</td><td>${i.score.efficiency}</td>
+    <td>${i.score.growth}</td><td>${i.score.refund}</td><td>${i.score.stock}</td>
+    <td>${fmt(i.uv)}</td><td>${fmt(i.payAmt)}</td><td>${(i.payRate||0).toFixed(2)}%</td>
+    <td style="color:${i.refundRate>=0.1?'#e05252':'inherit'}">${(i.refundRate*100).toFixed(1)}%</td>
+    <td>${i.fCharge>0?(i.pDROI||0).toFixed(2):"未推广"}</td>
+    <td>${(i.tags||[]).map(x=>`<span class="tag ${/退款|烧钱/.test(x)?'warn':/ROI|上升/.test(x)?'good':''}">${x}</span>`).join("")}</td>
+  </tr>`).join("")+"</tbody>";
+})();
+
+(function(){
+  const box=document.getElementById("lists");
+  ["加资源","保持","观察","降低资源"].forEach(a=>{
+    const its=DATA.items.filter(i=>i.action===a);
+    const d=document.createElement("div");d.className="alist "+ACTION_CLS[a];
+    d.innerHTML=`<h3>${ACTION_TITLE[a]}（${its.length}）— ${ACTION_DESC[a]}</h3>`+
+      (its.length
+        ?`<ul>`+
+          its.map(i=>`<li><span class="tier ${i.tier}">${i.tier}</span> ${i.itemName||i.itemId}
+            <div class="why">总分 ${i.total} ｜ ${(i.tags||[]).join("、")||"—"} ｜ 复查：${i.reviewCycle}</div></li>`).join("")+
+          `</ul>`
+        :`<div class="empty">本周期无此类商品</div>`)+
+      `<div class="cycle">复查周期：${a==="加资源"?"爆款3天 / 潜力款7天":"14天"}</div>`;
+    box.appendChild(d);
+  });
+})();
+</script>
+</body>
+</html>

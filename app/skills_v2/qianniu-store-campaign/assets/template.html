@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>活动时间窗复盘</title>
+<!-- 骨架模板：《活动时间窗复盘》单文件 HTML。
+     使用方式：复制本文件，将 {{占位符}} 替换为真实数据；CSS、章节结构与图表脚手架已锁定，禁止修改样式与布局，只填内容区。
+     版式契约：静态单页平铺（禁全屏 hero/滚动动画/轮播）；图表仅 ECharts CDN；h1 24px、h2 17px、正文 14px、表格 13px、辅助 12px；
+     亮色浅底 + 主色深蓝 #1f3a5f（红涨 #c0392b 绿跌 #27ae60）；统计周期在 header 副标题；页脚固定「生成时间+数据来源+统计周期」。
+     图表降级契约：每个 .chart 容器内必须预置静态降级内容（简版表格 / CSS 条形 / .miss-box 说明），
+     mk() 仅在 window.echarts 存在时清空容器并渲染图表；CDN 失败时降级内容保持可见，页面其余区块不受影响。
+     空态契约：某模块数据全 0 或字段缺失时，用 <div class="miss-box">…标注"数据待接入"及原因…</div>，不虚构数值、不渲染空坐标系（对应 mk() 调用行一并删除）。 -->
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+  body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222;font-size:14px;line-height:1.6}
+  .wrap{max-width:1080px;margin:0 auto;padding:24px}
+  header{background:#1f3a5f;color:#fff;padding:24px;border-radius:8px}
+  header h1{margin:0 0 8px;font-size:24px}
+  .meta{font-size:13px;opacity:.85}
+  section{background:#fff;border-radius:8px;padding:18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  h2{font-size:17px;border-left:4px solid #1f3a5f;padding-left:8px;margin:0 0 12px}
+  h3{font-size:14px;margin:0 0 8px;font-weight:600}
+  p{margin:6px 0;color:#444}
+  .note{font-size:12px;color:#999}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:12px 0}
+  .kpi{background:#fff;border:1px solid #e8ecf1;border-radius:8px;padding:12px 14px}
+  .kpi .k-label{font-size:12px;color:#999}
+  .kpi .k-value{font-size:20px;font-weight:600;margin-top:2px}
+  .kpi .k-value.miss{font-size:14px;color:#999}
+  .kpi .k-sub{font-size:12px;margin-top:2px;color:#666}
+  .up{color:#c0392b}.down{color:#27ae60}
+  .card{background:#fff;border:1px solid #e8ecf1;border-radius:8px;padding:14px 16px;margin-top:12px}
+  .chart{width:100%;height:320px}
+  .chart.tall{height:360px}
+  .tbl-wrap{max-height:420px;overflow:auto;border:1px solid #e8ecf1;border-radius:8px;margin-top:12px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  thead th{position:sticky;top:0;background:#f4f7fb;font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid #e8ecf1;white-space:nowrap;z-index:1}
+  th,td{padding:8px 10px;border-bottom:1px solid #eef1f4;text-align:left;vertical-align:top}
+  td.num,th.num{text-align:right;white-space:nowrap}
+  tr:last-child td{border-bottom:none}
+  .miss-box{background:#f8f9fb;border:1px dashed #c3ccd8;border-radius:8px;padding:10px 14px;color:#777;font-size:13px;margin-top:12px;line-height:1.7}
+  .empty-note{background:#f8f9fb;border:1px solid #e3e8ef;border-radius:8px;padding:12px 14px;font-size:13px;color:#555;line-height:1.7}
+  .method{background:#eef2f7;border-radius:8px;padding:10px 14px;font-size:12px;color:#555;margin-top:10px;line-height:1.7}
+  .method b{color:#1f3a5f}
+  .actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:12px}
+  .action{background:#fff;border:1px solid #e8ecf1;border-left:4px solid #1f3a5f;border-radius:8px;padding:12px 14px}
+  .action .a-title{font-weight:600;font-size:13px}
+  .action .a-body{font-size:13px;color:#555;margin-top:4px;line-height:1.7}
+  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:760px){.grid-2{grid-template-columns:1fr}}
+  footer{font-size:12px;color:#888;padding:12px 0 40px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- INJECT: 报告标题、活动期/基线周期、阶段划分、生成时间 -->
+  <header>
+    <h1>{{REPORT_TITLE}}</h1>
+    <div class="meta">统计周期：{{CAMPAIGN_PERIOD}}（活动期{{CAMPAIGN_DAYS}}天）｜日常基线：{{BASE_PERIOD}}｜阶段划分：{{PHASE_SPLIT}}｜生成时间：{{GENERATED_AT}}</div>
+  </header>
+
+  <!-- INJECT: S1 结论速览。KPI 卡用 <div class="kpi"><div class="k-label">…</div><div class="k-value">…</div><div class="k-sub">…</div></div>；
+       数据缺失的卡用 k-value miss + 「数据待接入」；结论含一句话总结 + 核心问题列举。 -->
+  <section>
+    <h2>结论速览</h2>
+    <div class="kpis">{{SUMMARY_KPI_CARDS}}</div>
+    <div class="card">{{CONCLUSION_HTML}}</div>
+  </section>
+
+  <!-- INJECT: S2 阶段趋势总览。两图容器内已预置降级占位 {{CHART_PHASE_FALLBACK}}/{{CHART_PHASE_TOT_FALLBACK}}
+       （简版表格或 CSS 条形，ECharts 成功时被替换）；阶段明细表行填 {{PHASE_TABLE_ROWS}}。 -->
+  <section>
+    <h2>阶段趋势总览</h2>
+    <div class="grid-2">
+      <div class="card"><h3>各阶段日均访客数（对比基线）</h3><div id="chartPhase" class="chart">{{CHART_PHASE_FALLBACK}}</div></div>
+      <div class="card"><h3>各阶段访客数 / 浏览量（周期总量）</h3><div id="chartPhaseTot" class="chart">{{CHART_PHASE_TOT_FALLBACK}}</div></div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>指标</th><th class="num">基线</th><th class="num">预热</th><th class="num">正式</th><th class="num">返场</th></tr></thead>
+        <tbody>{{PHASE_TABLE_ROWS}}</tbody>
+      </table>
+    </div>
+    <p class="note">{{PHASE_TABLE_NOTE}}</p>
+  </section>
+
+  <!-- INJECT: S3 增量测算。method 块固定说明计算口径；成交类全 0 时 {{INCREMENT_MISS}} 填 miss-box，否则填空字符串。 -->
+  <section>
+    <h2>增量测算：活动期 vs 日常基线</h2>
+    <div class="card"><h3>活动期与基线关键指标对比</h3><div id="chartCompare" class="chart">{{CHART_COMPARE_FALLBACK}}</div></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>指标</th><th class="num">活动期实际</th><th class="num">日常基线推算（日均×天数）</th><th class="num">增量</th><th class="num">增幅</th></tr></thead>
+        <tbody>{{COMPARE_TABLE_ROWS}}</tbody>
+      </table>
+    </div>
+    <div class="method"><b>计算方法：</b>日常基线 = 活动前正常周期日均指标 × 活动期天数；活动增量 = 活动期实际 − 日常基线推算值。上述为<b>增量估算</b>口径，非平台直接返回字段；实际结果列为平台接口返回值。</div>
+    {{INCREMENT_MISS}}
+  </section>
+
+  <!-- INJECT: S4 流量结构与渠道贡献 -->
+  <section>
+    <h2>流量结构与渠道贡献</h2>
+    <div class="kpis">{{CHANNEL_KPI_CARDS}}</div>
+    <div class="card"><h3>各渠道访客数：活动期 vs 基线</h3><div id="chartChannel" class="chart tall">{{CHART_CHANNEL_FALLBACK}}</div></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>一级渠道</th><th>二级渠道</th><th class="num">活动期访客</th><th class="num">较基线变化</th><th>说明</th></tr></thead>
+        <tbody>{{CHANNEL_TABLE_ROWS}}</tbody>
+      </table>
+    </div>
+    <p class="note">{{CHANNEL_TABLE_NOTE}}</p>
+  </section>
+
+  <!-- INJECT: S5 意向与转化承接 -->
+  <section>
+    <h2>意向与转化承接</h2>
+    <div class="kpis">{{INTENT_KPI_CARDS}}</div>
+    <div class="card">{{INTENT_READING_HTML}}</div>
+  </section>
+
+  <!-- INJECT: S6 推广花费结构。消耗/点击全 0 时 {{AD_MISS}} 填 miss-box 说明，图表与花费结构表按空态契约处理。 -->
+  <section>
+    <h2>推广花费结构</h2>
+    {{AD_MISS}}
+    <div class="card"><h3>推广展现量日趋势</h3><div id="chartAdPv" class="chart tall">{{CHART_ADPV_FALLBACK}}</div></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>阶段</th><th class="num">推广展现量</th><th class="num">日均展现</th><th class="num">较基线日均</th></tr></thead>
+        <tbody>{{AD_TABLE_ROWS}}</tbody>
+      </table>
+    </div>
+    <p>{{AD_READING_HTML}}</p>
+  </section>
+
+  <!-- INJECT: S7 商品与渠道贡献排行。成交字段全 0 时 {{ITEM_MISS}} 填 miss-box，排行改按访客/展现口径并在表注说明。 -->
+  <section>
+    <h2>商品与渠道贡献排行</h2>
+    {{ITEM_MISS}}
+    <h3>{{ITEM_TABLE_TITLE}}</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>商品ID</th><th>商品名称</th><th class="num">{{ITEM_METRIC_HEADER}}</th><th class="num">较基线</th><th class="num">消耗/点击/成交</th></tr></thead>
+        <tbody>{{ITEM_TABLE_ROWS}}</tbody>
+      </table>
+    </div>
+    <p class="note">{{ITEM_TABLE_NOTE}}</p>
+  </section>
+
+  <!-- INJECT: S8 售后风险 -->
+  <section>
+    <h2>售后风险</h2>
+    <div class="kpis">{{AFTERSALE_KPI_CARDS}}</div>
+    <p>{{AFTERSALE_READING_HTML}}</p>
+  </section>
+
+  <!-- INJECT: S9 透支效应与老客前置分析 -->
+  <section>
+    <h2>透支效应与老客前置分析</h2>
+    <div class="kpis">{{OVERDRAFT_KPI_CARDS}}</div>
+    <div class="card">{{OVERDRAFT_READING_HTML}}</div>
+  </section>
+
+  <!-- INJECT: S10 下一次活动行动清单。每条用 <div class="action"><div class="a-title">…</div><div class="a-body">…</div></div>。 -->
+  <section>
+    <h2>下一次活动行动清单</h2>
+    <div class="actions">{{ACTION_CARDS}}</div>
+  </section>
+
+  <!-- INJECT: 数据来源与口径说明（固定静态区块，禁止用 JS 注入，不得删除） -->
+  <footer>
+    <strong>数据来源与口径说明</strong><br>
+    生成时间：{{GENERATED_AT}}<br>
+    数据来源：{{DATA_SOURCE_MODULES}}（真实 MCP/模块取数，无模拟数据）<br>
+    数据周期：活动期 {{CAMPAIGN_PERIOD}} vs 日常基线 {{BASE_PERIOD}} ｜ 用于分析的记录数：{{RECORD_COUNT}} ｜ 调用工具：{{MCP_TOOLS_USED}}<br>
+    口径：增量 = 活动期实际 − 基线日均 × 活动天数（增量估算口径，非平台返回字段）；成交类字段全 0 的模块标注「数据待接入」，不作推算。页面区分三类数字：实际结果（平台数据）、历史对比、增量估算。
+  </footer>
+</div>
+<script>
+/* 图表脚手架（锁定，禁止修改）：mk() 仅在 window.echarts 存在时清空容器静态降级内容并渲染；
+   CDN 失败时降级内容保持可见。某图数据全 0 / 无意义时，删除对应 mk() 行（容器保留降级内容）。 */
+function mk(id,opt){
+  var el=document.getElementById(id);
+  if(!el||!window.echarts||!opt)return;
+  el.innerHTML='';
+  var c=echarts.init(el);
+  opt.textStyle={fontFamily:'inherit',fontSize:12,color:'#4B5563'};
+  c.setOption(opt);
+  window.addEventListener('resize',function(){c.resize();});
+}
+/* INJECT: 各图 option（JSON 字符串）。配色约定：活动期主色 #1f3a5f、辅助 #7fa0c9、基线灰 #9AA5B1；
+   无数据的图删除对应行。 */
+mk('chartPhase', JSON.parse('{{OPT_CHART_PHASE}}'));
+mk('chartPhaseTot', JSON.parse('{{OPT_CHART_PHASE_TOT}}'));
+mk('chartCompare', JSON.parse('{{OPT_CHART_COMPARE}}'));
+mk('chartChannel', JSON.parse('{{OPT_CHART_CHANNEL}}'));
+mk('chartAdPv', JSON.parse('{{OPT_CHART_ADPV}}'));
+</script>
+</body>
+</html>

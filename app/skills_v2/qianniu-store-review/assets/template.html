@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>经营复盘助手报告</title>
+<!-- 模板：《经营复盘助手报告》单文件 HTML 模板。复制后将 {{占位符}} 替换为真实数据；纯 CSS，无外部依赖。 -->
+<style>
+  body{font-family:"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,sans-serif;margin:0;background:#f5f6f8;color:#222;line-height:1.6}
+  .wrap{max-width:1080px;margin:0 auto;padding:24px}
+  header{background:#1f3a5f;color:#fff;padding:24px;border-radius:8px}
+  header h1{margin:0 0 8px;font-size:24px;font-weight:600}
+  .meta{font-size:13px;opacity:.85}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0}
+  .card{background:#fff;border-radius:8px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .card .k{font-size:12px;color:#777}.card .v{font-size:20px;font-weight:600;margin-top:4px}
+  .card .d{font-size:12px;margin-top:2px}.up{color:#c0392b}.down{color:#27ae60}
+  section{background:#fff;border-radius:8px;padding:18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  h2{font-size:17px;border-left:4px solid #1f3a5f;padding-left:8px;margin:0 0 12px}
+  .cols h3{font-size:14px;font-weight:600;color:#1f3a5f;margin:0 0 8px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:8px 6px;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+  th{color:#5a6478;font-weight:600;background:#f0f3f8;white-space:nowrap;position:sticky;top:0;z-index:1;box-shadow:inset 0 -1px 0 #dfe4ec}
+  td .sub{display:block;color:#999;font-size:11px;margin-top:2px;font-weight:400}
+  .tbl-wrap{overflow-x:auto}
+  .tbl-wrap.tall{max-height:420px;overflow:auto}
+  .cols .tbl-wrap{max-height:340px;overflow:auto}
+  .pos{color:#1e7e34}.neg{color:#c0392b}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+  .goal-lead{font-size:14px;line-height:1.85;color:#1f2a37;background:#f0f3f8;border-left:4px solid #1f3a5f;border-radius:6px;padding:12px 14px}
+  .goal-lead b{color:#1f3a5f}
+  .factor-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:14px 0}
+  .factor{border-radius:8px;padding:12px 14px;background:#f7f8fa;border:1px solid #eaecef}
+  .factor .fk{display:block;font-size:12px;color:#666}
+  .factor .fv{display:block;font-size:18px;font-weight:600;margin-top:4px;color:#333}
+  .factor.pos{background:#eaf6ee;border-color:#bfe3c8}.factor.pos .fv{color:#1e7e34}
+  .factor.neg{background:#fdecea;border-color:#f5c6c0}.factor.neg .fv{color:#c0392b}
+  .goal-panels{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.8}
+  .panel .pt{font-weight:600;font-size:13px;margin-bottom:6px}
+  .panel .pb{color:#333}
+  .panel.grow{background:#eaf6ee;border:1px solid #bfe3c8}.panel.grow .pt{color:#1e7e34}
+  .panel.loss{background:#fdecea;border:1px solid #f5c6c0}.panel.loss .pt{color:#c0392b}
+  .panel.struct{background:#eef2f8;border:1px solid #d7e0ee;grid-column:1/-1}.panel.struct .pt{color:#1f3a5f}
+  .empty-note{background:#f8f9fb;border:1px solid #e3e8ef;border-radius:8px;padding:12px 14px;font-size:13px;color:#555;line-height:1.7}
+  .note{font-size:12px;color:#999;margin-top:8px;line-height:1.7}
+  footer{font-size:12px;color:#888;padding:12px 0 40px;line-height:1.8}
+  @media(max-width:720px){.cols{grid-template-columns:1fr}.factor-grid{grid-template-columns:1fr}.goal-panels{grid-template-columns:1fr}.panel.struct{grid-column:auto}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- INJECT: 标题与复盘周期 -->
+  <header>
+    <h1>{{REPORT_TITLE}}</h1>
+    <div class="meta">本期：{{PERIOD}} ｜ 对比期：{{COMPARE_PERIOD}} ｜ 复盘类型：{{REVIEW_TYPE}}（周报/月报/大促）</div>
+  </header>
+
+  <!-- INJECT: 核心指标两期对比（支付金额/访客/转化/客单/新老买家/退款） -->
+  <div class="cards">
+    <div class="card"><div class="k">支付金额</div><div class="v">{{PAY_AMT}}</div><div class="d">{{PAY_AMT_DELTA}}</div></div>
+    <div class="card"><div class="k">访客数</div><div class="v">{{UV}}</div><div class="d">{{UV_DELTA}}</div></div>
+    <div class="card"><div class="k">支付转化率</div><div class="v">{{PAY_RATE}}</div><div class="d">{{PAY_RATE_DELTA}}</div></div>
+    <div class="card"><div class="k">新老买家比</div><div class="v">{{NEW_OLD_RATIO}}</div><div class="d">{{BUYER_STRUCT_NOTE}}</div></div>
+    <div class="card"><div class="k">退款金额</div><div class="v">{{REFUND_AMT}}</div><div class="d">{{REFUND_DELTA}}</div></div>
+  </div>
+
+  <!-- INJECT: 目标结果。格式契约（强制）：禁止把结论塞进单个 <p> 用 <br>/<br><br> 拼接，禁止内联 style 改字号或颜色，
+       涨跌数值一律用 <span class="pos">（正向/绿）或 <span class="neg">（负向/红）包裹。结构固定为三块色区，占位符只替换文本，
+       不得增删色块类名或改 CSS：
+       ① .goal-lead —— 一句话核心结论（支付金额+环比 Δ+复盘基准，可用 <b> 强调关键数值）；
+       ② .factor-grid —— 三因子拆解色块，每个 .factor 填 .fk 因子名 + .fv 贡献金额，正贡献用 class="factor pos"、负贡献用 class="factor neg"；
+       ③ .goal-panels —— 三色面板：.panel.grow 最大增长来源 / .panel.loss 最大损失来源 / .panel.struct 意向与新老客结构。 -->
+  <section>
+    <h2>目标结果</h2>
+    <div class="goal-lead">{{GOAL_LEAD}}</div>
+    <div class="factor-grid">
+      <div class="factor {{FACTOR_UV_DIR}}"><span class="fk">访客数贡献</span><span class="fv">{{FACTOR_UV_VAL}}</span></div>
+      <div class="factor {{FACTOR_RATE_DIR}}"><span class="fk">支付转化率贡献</span><span class="fv">{{FACTOR_RATE_VAL}}</span></div>
+      <div class="factor {{FACTOR_PRICE_DIR}}"><span class="fk">客单价贡献</span><span class="fv">{{FACTOR_PRICE_VAL}}</span></div>
+    </div>
+    <div class="goal-panels">
+      <div class="panel grow"><div class="pt">最大增长来源</div><div class="pb">{{GROW_PANEL}}</div></div>
+      <div class="panel loss"><div class="pt">最大损失来源</div><div class="pb">{{LOSS_PANEL}}</div></div>
+      <div class="panel struct"><div class="pt">意向与新老客结构</div><div class="pb">{{STRUCT_PANEL}}</div></div>
+    </div>
+  </section>
+
+  <!-- INJECT: 渠道贡献（增长/损失/新增/流失）。表头固定如下，占位符只填数据行 <tr><td>…；
+       空态契约：某侧无数据时不渲染空表，改为 <div class="empty-note">本周期无增长/损失渠道</div>。 -->
+  <section>
+    <h2>渠道贡献</h2>
+    <div class="cols">
+      <div><h3>增长贡献</h3><div class="tbl-wrap"><table><tr><th>渠道</th><th>本期</th><th>对比期</th><th>Δ</th><th>变化率</th></tr>{{CHANNEL_GROWTH_ROWS}}</table></div></div>
+      <div><h3>损失贡献</h3><div class="tbl-wrap"><table><tr><th>渠道</th><th>本期</th><th>对比期</th><th>Δ</th><th>变化率</th></tr>{{CHANNEL_LOSS_ROWS}}</table></div></div>
+    </div>
+  </section>
+
+  <!-- INJECT: 商品贡献（增长/损失 Top 与新增/流失）。表头固定为「商品ID」（禁止写成「渠道」），占位符只填数据行；
+       商品名副行统一用 <span class="sub">商品名…</span>（禁止内联 style 写 font-size/color）；每侧最多 10 行（Top10）；
+       空态契约：某侧无数据时不渲染空表，改为 <div class="empty-note">本周期无增长/损失商品</div>。 -->
+  <section>
+    <h2>商品贡献</h2>
+    <div class="cols">
+      <div><h3>增长贡献</h3><div class="tbl-wrap"><table><tr><th>商品ID</th><th>本期</th><th>对比期</th><th>Δ</th><th>变化率</th></tr>{{ITEM_GROWTH_ROWS}}</table></div></div>
+      <div><h3>损失贡献</h3><div class="tbl-wrap"><table><tr><th>商品ID</th><th>本期</th><th>对比期</th><th>Δ</th><th>变化率</th></tr>{{ITEM_LOSS_ROWS}}</table></div></div>
+    </div>
+  </section>
+
+  <!-- INJECT: 推广效率（消耗/直接ROI/总ROI 两期对比）。商品名副行用 <span class="sub">…</span>；按消耗降序，超过 20 行时取 Top20，
+       表体较长时外层容器保留 class="tbl-wrap tall"（固定高度内滚 + 表头吸顶），禁止改为无限拉长页面。
+       空态契约：消耗/点击两期全为 0（无付费投放）时，禁止渲染「空表头 + colspan 灰字」表格，
+       改为 <div class="empty-note">…说明文字…</div> 整块替换下方 table；表格仅在存在有效投放数据时渲染。 -->
+  <section>
+    <h2>推广效率</h2>
+    <div class="tbl-wrap tall"><table>
+      <tr><th>商品ID</th><th>消耗（本期/对比期）</th><th>直接ROI（本期/对比期）</th><th>总ROI</th></tr>
+      {{AD_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 售后风险 -->
+  <section>
+    <h2>售后风险</h2>
+    <p>{{AFTER_SALES_SUMMARY}}</p>
+  </section>
+
+  <!-- INJECT: 下周期计划（继续执行/重点优化/持续观察/降低资源）。按四类顺序聚合同类相邻，商品对象名副行用 <span class="sub">…</span>；
+       行数多时外层容器保留 class="tbl-wrap tall"（固定高度内滚 + 表头吸顶），禁止无限拉长页面。 -->
+  <section>
+    <h2>下周期计划</h2>
+    <div class="tbl-wrap tall"><table>
+      <tr><th>类别</th><th>对象</th><th>证据</th><th>动作</th><th>负责人</th><th>复盘指标</th></tr>
+      {{NEXT_PERIOD_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 数据来源与口径说明（固定区块，不得删除） -->
+  <footer>
+    <strong>数据来源与口径说明</strong><br>
+    生成时间：{{GENERATED_AT}}<br>
+    数据来源：{{DATA_SOURCE_MODULES}}（真实 MCP/模块取数，无模拟数据；自助分析取数报表未接入时以近似口径标注）<br>
+    数据周期：{{PERIOD}} vs {{COMPARE_PERIOD}} ｜ 用于分析的记录数：{{RECORD_COUNT}} ｜ 调用工具：{{MCP_TOOLS_USED}}<br>
+    口径：分层与任务规则见 Skill references/analysis-rules.md。
+    能力边界：无操作记录时不做因果归因；无市场数据时不区分行业共同变化；无商品360时不解释单品内部模块。
+  </footer>
+</div>
+</body>
+</html>

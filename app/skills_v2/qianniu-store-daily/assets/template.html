@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>每日经营优化报告</title>
+<!-- 模板：《每日经营优化报告》单文件 HTML 模板。使用方式：复制本文件，将 {{占位符}} 替换为真实数据；图表区为纯 CSS 条形，无外部依赖，可离线渲染。 -->
+<style>
+  body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
+  .wrap{max-width:1080px;margin:0 auto;padding:24px}
+  header{background:#1f3a5f;color:#fff;padding:24px;border-radius:8px}
+  header h1{margin:0 0 8px;font-size:24px}
+  .meta{font-size:13px;opacity:.85}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0}
+  .card{background:#fff;border-radius:8px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .card .k{font-size:12px;color:#777}.card .v{font-size:20px;font-weight:600;margin-top:4px}
+  .card .d{font-size:12px;margin-top:2px}.up{color:#c0392b}.down{color:#27ae60}
+  section{background:#fff;border-radius:8px;padding:18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  h2{font-size:17px;border-left:4px solid #1f3a5f;padding-left:8px;margin:0 0 12px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:8px 6px;border-bottom:1px solid #eee;text-align:left}
+  th{color:#5a6478;font-weight:600;background:#f0f3f8;white-space:nowrap}
+  .tbl-wrap{overflow-x:auto}
+  .bar{background:#eef2f7;border-radius:4px;height:10px;position:relative;min-width:120px}
+  .bar>i{position:absolute;top:0;left:0;bottom:0;border-radius:4px;background:#1f3a5f}
+  .bar.neg>i{background:#c0392b}
+  .tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;margin:2px}
+  .t-risk{background:#fdecea;color:#c0392b}.t-amp{background:#e8f5e9;color:#1e7e34}
+  .t-opt{background:#fff4e5;color:#b35c00}.t-obs{background:#eef2f7;color:#555}
+  .empty-note{background:#f8f9fb;border:1px solid #e3e8ef;border-radius:8px;padding:12px 14px;font-size:13px;color:#555;line-height:1.7}
+  .note{font-size:12px;color:#999;margin-top:8px;line-height:1.7}
+  footer{font-size:12px;color:#888;padding:12px 0 40px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- INJECT: 报告标题与统计周期 -->
+  <header>
+    <h1>{{REPORT_TITLE}}</h1>
+    <div class="meta">统计周期：{{PERIOD}} ｜ 对比期：{{COMPARE_PERIOD}} ｜ 生成时间：{{GENERATED_AT}}</div>
+  </header>
+
+  <!-- INJECT: 核心指标卡（支付金额/访客数/支付转化率/客单价/退款金额，各含环比） -->
+  <div class="cards">
+    <div class="card"><div class="k">支付金额</div><div class="v">{{PAY_AMT}}</div><div class="d">{{PAY_AMT_DELTA}}</div></div>
+    <div class="card"><div class="k">访客数</div><div class="v">{{UV}}</div><div class="d">{{UV_DELTA}}</div></div>
+    <div class="card"><div class="k">支付转化率</div><div class="v">{{PAY_RATE}}</div><div class="d">{{PAY_RATE_DELTA}}</div></div>
+    <div class="card"><div class="k">客单价</div><div class="v">{{AOV}}</div><div class="d">{{AOV_DELTA}}</div></div>
+    <div class="card"><div class="k">退款金额</div><div class="v">{{REFUND_AMT}}</div><div class="d">{{REFUND_DELTA}}</div></div>
+  </div>
+
+  <!-- INJECT: GMV 三因子贡献（访客/转化/客单价），条形为贡献绝对值占比 -->
+  <section>
+    <h2>变化归因：GMV 三因子拆解</h2>
+    <p>本期 GMV {{GMV_CURRENT}}（对比期 {{GMV_BASE}}，变化 {{GMV_DELTA}}）</p>
+    <div class="tbl-wrap"><table>
+      <tr><th>因子</th><th>贡献金额</th><th>占比示意</th></tr>
+      <tr><td>访客数</td><td>{{CONTRIB_UV}}</td><td><div class="bar"><i style="width:{{CONTRIB_UV_W}}%"></i></div></td></tr>
+      <tr><td>支付转化率</td><td>{{CONTRIB_RATE}}</td><td><div class="bar"><i style="width:{{CONTRIB_RATE_W}}%"></i></div></td></tr>
+      <tr><td>客单价</td><td>{{CONTRIB_AOV}}</td><td><div class="bar"><i style="width:{{CONTRIB_AOV_W}}%"></i></div></td></tr>
+    </table></div>
+  </section>
+
+  <!-- INJECT: 流量来源增减排行（来源、访客变化、GMV 影响） -->
+  <section>
+    <h2>流量来源增长与流失排行</h2>
+    <div class="tbl-wrap"><table>
+      <tr><th>来源</th><th>访客变化</th><th>GMV 影响</th><th>示意</th></tr>
+      {{SOURCE_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 商品四层分层清单（放大机会/重点优化/持续观察/风险处理）。
+       样本与口径说明禁止放表尾 colspan 灰字单元格，改为表格后 <p class="note">…</p>。 -->
+  <section>
+    <h2>商品分层清单</h2>
+    <div class="tbl-wrap"><table>
+      <tr><th>商品ID</th><th>商品名称</th><th>支付金额</th><th>变化</th><th>分层</th><th>依据</th></tr>
+      {{ITEM_LAYER_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 推广商品效率（消耗/CTR/直接ROI/总ROI 及异常标签）。
+       空态契约：消耗/点击两期全为 0（无付费投放）时，禁止渲染「空表头 + colspan 灰字」表格，
+       改为 <div class="empty-note">…说明文字…</div> 整块替换下方 table；表格仅在存在有效投放数据时渲染。 -->
+  <section>
+    <h2>推广商品效率</h2>
+    <div class="tbl-wrap"><table>
+      <tr><th>商品ID</th><th>消耗</th><th>点击率</th><th>直接ROI</th><th>总ROI</th><th>异常</th></tr>
+      {{AD_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 售后风险（退款率、处理时长、纠纷投诉、物流履约） -->
+  <section>
+    <h2>售后与履约风险</h2>
+    <p>{{AFTER_SALES_SUMMARY}}</p>
+  </section>
+
+  <!-- INJECT: 今日行动清单 P0/P1/P2（对象、证据、动作、负责人、完成时间、复盘指标） -->
+  <section>
+    <h2>今日行动清单</h2>
+    <div class="tbl-wrap"><table>
+      <tr><th>优先级</th><th>对象</th><th>证据</th><th>动作</th><th>负责人</th><th>完成时间</th><th>复盘指标</th></tr>
+      {{ACTION_ROWS}}
+    </table></div>
+  </section>
+
+  <!-- INJECT: 数据来源与口径说明（固定区块，不得删除） -->
+  <footer>
+    <strong>数据来源与口径说明</strong><br>
+    生成时间：{{GENERATED_AT}}<br>
+    数据来源：{{DATA_SOURCE_MODULES}}（真实 MCP/模块取数，无模拟数据）<br>
+    数据周期：{{PERIOD}} ｜ 用于分析的记录数：{{RECORD_COUNT}} ｜ 调用工具：{{MCP_TOOLS_USED}}<br>
+    口径：金额单位元；比率为百分比；分层与异常判定阈值见 Skill references/analysis-rules.md。
+    本报告能力边界：不做增删搜索词建议、不定位详情模块、不下钻退款原因/SKU、不归因市场竞品。
+  </footer>
+</div>
+</body>
+</html>
