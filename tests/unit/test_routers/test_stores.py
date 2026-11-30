@@ -430,3 +430,35 @@ class TestBrowserStart:
         assert sorted(n for n, _ in host.killed) == sorted(
             n for n, _ in NORMAL_MODE
         )
+
+
+@pytest.mark.asyncio
+async def test_taobao_session_status_summarizes_keepalive_without_leaking_secrets(
+    authenticated_client, async_db_session
+):
+    from app.models.store import Store  # noqa: PLC0415
+
+    tb = Store(name='tb-demo', platforms='["taobao"]', browser_backend='chrome')
+    amz = Store(
+        name='amz-demo', platforms='["amazon"]', browser_backend='chrome'
+    )
+    async_db_session.add_all([tb, amz])
+    await async_db_session.commit()
+
+    tb_resp = await authenticated_client.get(
+        f'/api/stores/{tb.id}/taobao-session'
+    )
+    assert tb_resp.status_code == 200
+    body = tb_resp.json()
+    assert body['supported'] is True
+    assert body['platform'] == 'taobao'
+    assert isinstance(body['browser_running'], bool)
+    assert isinstance(body['cookie_vault_saved'], bool)
+    assert body['scheduled_slot_hhmm']
+    assert 'cookie2' not in body and 'unb' not in body
+
+    amz_resp = await authenticated_client.get(
+        f'/api/stores/{amz.id}/taobao-session'
+    )
+    assert amz_resp.status_code == 200
+    assert amz_resp.json() == {'supported': False}

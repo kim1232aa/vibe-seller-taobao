@@ -556,10 +556,11 @@ async def execute_store_scan(
     prior_last_completed: int | None = None
     prior_total_items: int | None = None
     prior_page_size = 20
-    if body.resume and body.start_page == 1:
+    if body.resume:
         ckpt = await load_scan_checkpoint(store_id)
         if ckpt is not None and ckpt.next_page >= 1:
-            effective_start = ckpt.next_page
+            if body.start_page == 1:
+                effective_start = ckpt.next_page
             prior_persisted = max(0, ckpt.persisted_count)
             prior_last_completed = ckpt.last_completed_page
             prior_total_items = ckpt.total_items
@@ -727,9 +728,19 @@ async def execute_store_scan(
         if prog.total_items == 0:
             on_sale_ids, in_stock_ids, shelf_err = set(), set(), None
         else:
-            on_sale_ids, in_stock_ids, shelf_err = await collect_shelf_item_ids(
-                used_mtop
+            db_active = set(
+                await db.scalars(
+                    select(Main34Item.item_id).where(
+                        Main34Item.store_id == store_id,
+                        Main34Item.shelf_status.is_distinct_from('delisted'),
+                    )
+                )
             )
+            known = db_active if len(db_active) == prog.total_items else None
+            on_sale_ids, in_stock_ids, shelf_err = await collect_shelf_item_ids(
+                used_mtop, known_active_ids=known
+            )
+        await apply_shelf_statuses(db, store_id, on_sale_ids, in_stock_ids, now)
         if shelf_err is not None:
             logger.warning(
                 'main_3_4 shelf scan failed: store=%s code=%s persisted=%s '
@@ -750,7 +761,6 @@ async def execute_store_scan(
                 total_items=prog.total_items,
                 persisted_count=len(row_ids),
             )
-        await apply_shelf_statuses(db, store_id, on_sale_ids, in_stock_ids, now)
 
     if prog.complete_from_page_one:
         await _emit('reconciling')

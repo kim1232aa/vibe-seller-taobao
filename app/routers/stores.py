@@ -468,6 +468,65 @@ async def delete_store(
     return {'ok': True}
 
 
+@router.get('/{store_id}/taobao-session')
+async def get_taobao_session_status(
+    store_id: str,
+    db: AsyncSession = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    """Non-sensitive Taobao/Tmall browser, CookieVault & keepalive summary."""
+    store = await db.get(Store, store_id)
+    if not store:
+        raise HTTPException(status_code=404, detail='Store not found')
+    from app.browser import cookie_vault, taobao_auth  # noqa: PLC0415
+    from app.browser.chrome import PROFILES_DIR  # noqa: PLC0415
+    from app.models.app_settings import AppSettings  # noqa: PLC0415
+    from app.scheduler import taobao_keepalive  # noqa: PLC0415
+    from app.utils.timezone import get_server_timezone  # noqa: PLC0415
+
+    platforms = taobao_keepalive.managed_platforms(store)
+    if not platforms:
+        return {'supported': False}
+    primary = platforms[0]
+    spec = taobao_auth.platform_of(primary, 'seller')
+    vault_saved = False
+    if spec is not None:
+        try:
+            vault = cookie_vault.CookieVault(PROFILES_DIR)
+            profile_dir = PROFILES_DIR / _store_slug(store.name, store.id)
+            recs = await vault.load(profile_dir, spec)
+            vault_saved = any(
+                r.get('name') in ('cookie2', 'unb', 'sgcookie') for r in recs
+            )
+        except Exception:
+            vault_saved = False
+
+    all_stores = list((await db.execute(select(Store))).scalars().all())
+    slot_idx = taobao_keepalive.store_slot_index(store, all_stores)
+    slot_hhmm = taobao_keepalive.slot_time(slot_idx).strftime('%H:%M')
+    keepalive_state = await asyncio.to_thread(
+        taobao_keepalive.load_state, store.id, primary
+    )
+    tz_row = await db.get(AppSettings, 'default_schedule_timezone')
+    timezone = (
+        tz_row.value if tz_row and tz_row.value else get_server_timezone()
+    )
+    cdp_port = browser_manager.get_cdp_port(store.id)
+    return {
+        'supported': True,
+        'platform': primary,
+        'browser_running': cdp_port is not None,
+        'external_browser': browser_manager.is_external_session(store.id),
+        'cookie_vault_saved': vault_saved,
+        'scheduled_slot_hhmm': slot_hhmm,
+        'timezone': timezone,
+        'last_check_at': keepalive_state.last_check_at,
+        'last_login_at': keepalive_state.last_login_at,
+        'last_check_error': keepalive_state.last_check_error,
+        'last_slot_at': keepalive_state.last_slot_at,
+    }
+
+
 @router.get('/{store_id}/bookmarks')
 async def get_store_bookmarks(
     store_id: str,

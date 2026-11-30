@@ -609,7 +609,15 @@ class ScanJobManager:
             else:
                 job.error_code = classify_scan_error_code(result.detail)
                 job.status = status_for_scan_failure(result.detail)
-                if job.next_page is None:
+                total_pg = _compute_total_pages(job.total_items, job.page_size)
+                if (
+                    result.next_page is None
+                    and job.last_completed_page
+                    and total_pg
+                    and job.last_completed_page >= total_pg
+                ):
+                    job.next_page = total_pg
+                elif job.next_page is None:
                     job.next_page = (
                         job.last_completed_page + 1
                         if job.last_completed_page

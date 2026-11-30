@@ -446,13 +446,17 @@ export const main34Api = {
     itemId: string,
     body?: WritebackRequestBody,
   ): Promise<WritebackActionResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback`, body || {}),
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback`, body || {}, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   readback: (
     storeId: string,
     itemId: string,
     body?: ReadbackRequestBody,
   ): Promise<WritebackActionResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   unlockReadback: (storeId: string, itemId: string): Promise<{ item: WorkbenchItemOut }> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback-unlock`, {}),
 }

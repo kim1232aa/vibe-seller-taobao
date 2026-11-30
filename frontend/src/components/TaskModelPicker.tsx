@@ -104,6 +104,11 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
   const loadedProfileRef = useRef<string | null>(null)
   const profileIdRef = useRef(selection.profileId)
 
+  const env = profile?.env ?? {}
+  const hasRemoteEndpoint = Boolean(
+    env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || env.KIMI_BASE_URL
+  )
+
   useEffect(() => {
     profileIdRef.current = selection.profileId
     loadedProfileRef.current = null
@@ -120,7 +125,8 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
     try {
       const data = await api.get(`/api/profiles/${encodeURIComponent(profile.id)}/models`)
       if (profileIdRef.current !== requestedProfile) return
-      const rows = Array.isArray(data?.models) ? data.models : []
+      const hasModelsList = Array.isArray(data?.models)
+      const rows = hasModelsList ? data.models : []
       const next = rows
         .filter((row: unknown): row is { id: string; label?: unknown } => (
           typeof row === 'object' && row !== null &&
@@ -132,7 +138,7 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
           label: typeof row.label === 'string' && row.label ? row.label : row.id,
         }))
       setRemoteModels(next)
-      setModelsError(Boolean(data?.error) || next.length === 0)
+      setModelsError(Boolean(data?.error) || (hasModelsList && next.length === 0))
       loadedProfileRef.current = profile.id
     } catch {
       if (profileIdRef.current === requestedProfile) setModelsError(true)
@@ -141,7 +147,12 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
     }
   }
 
-  const env = profile?.env ?? {}
+  useEffect(() => {
+    if (!profile || disabled || !hasRemoteEndpoint) return
+    void loadModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile?.id, disabled, hasRemoteEndpoint])
+
   const localizedPresets = localizePresets(presets ?? {}, i18n.language)
   const preset = matchPresetByUrl(localizedPresets, env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL)
   const fallbackModel = defaultModel(profile)
@@ -151,6 +162,11 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
   for (const id of configuredProfileModels(profile)) {
     if (!models.has(id)) models.set(id, id)
   }
+  const modelTitle = modelsError
+    ? t('chat.modelsLoadFailed')
+    : models.size > 0
+      ? `${t('chat.providerDefaultModel')}（${models.size}）`
+      : t('chat.providerDefaultModel')
 
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -172,14 +188,25 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
           list={listId}
           value={selection.model ?? ''}
           placeholder={fallbackModel || t('chat.providerDefaultModel')}
-          title={modelsError ? t('chat.modelsLoadFailed') : t('chat.providerDefaultModel')}
+          title={modelTitle}
           onFocus={() => { void loadModels() }}
           onChange={e => onChange({ ...selection, model: e.target.value })}
           disabled={disabled || !profile}
           maxLength={200}
-          className="min-w-0 w-40 bg-transparent text-gray-900"
+          className="min-w-0 w-44 bg-transparent text-gray-900"
         />
       </label>
+      {selection.model && !disabled && (
+        <button
+          type="button"
+          onClick={() => onChange({ ...selection, model: null })}
+          aria-label={t('chat.clearModel', '恢复默认模型')}
+          title={t('chat.clearModel', '恢复默认模型（查看全部模型）')}
+          className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs text-gray-400 hover:text-gray-700 leading-none"
+        >
+          &times;
+        </button>
+      )}
       <button
         type="button"
         onClick={() => { void loadModels(true) }}

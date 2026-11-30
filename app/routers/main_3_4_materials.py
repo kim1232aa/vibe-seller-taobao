@@ -184,7 +184,7 @@ async def list_material_tests(
     store: _DepStore,
     manager: _DepManager,
     page: _DepPage = 1,
-    page_size: _DepPageSize = 20,
+    page_size: _DepPageSize = _YINHE_PAGE_SIZE,
 ) -> MaterialPage[MaterialTest]:
     try:
         data = await _read(
@@ -227,7 +227,7 @@ async def list_stored_materials(
 ):
     response.headers.update(_NO_CACHE)
     model, _fetch = _ENTRIES[entry]
-    size = _YINHE_PAGE_SIZE if entry == 'center' else page_size
+    size = _YINHE_PAGE_SIZE if entry in ('center', 'tests') else page_size
     return await load_material_page(db, store.id, entry, page, size, model)
 
 
@@ -245,7 +245,7 @@ async def refresh_material_entry(
     page_size: _DepPageSize = 20,
 ):
     model, fetch = _ENTRIES[entry]
-    size = _YINHE_PAGE_SIZE if entry == 'center' else page_size
+    size = _YINHE_PAGE_SIZE if entry in ('center', 'tests') else page_size
     result = await fetch(response, store, manager, page, size)
     return await save_material_page(db, store.id, entry, size, result, model)
 

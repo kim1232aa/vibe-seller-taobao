@@ -900,6 +900,7 @@
     "taskProvider": "Provider",
     "taskModel": "Model",
     "providerDefaultModel": "Provider default",
+    "clearModel": "Reset to provider default",
     "refreshModels": "Refresh models",
     "modelsLoadFailed": "Could not load models; type a model ID",
     "profileMismatch": "Task was run by {{current}}. Different providers may be incompatible — results are not guaranteed if switched",

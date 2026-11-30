@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
+import os
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
+from app.browser.taobao_slider import solve_slider
 from app.database import async_session, get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.mtop_scan_transport import MtopScanTransport
@@ -31,9 +34,69 @@ from app.main_3_4.wiring import (
     is_external_store_session,
     resolve_managed_mtop_cookies,
 )
+from app.main_3_4.x5sec import auto_solve_enabled, page_send
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
+
+
+async def _refresh_managed_browser_cookies(
+    store: Any, mgr: Any, db: AsyncSession
+) -> dict[str, str]:
+    if mgr is None or is_external_store_session(store, mgr):
+        return {}
+    get_ctx = getattr(mgr, 'get_context', None)
+    ctx = get_ctx(store.id) if callable(get_ctx) else None
+    start_fn = getattr(mgr, 'start_session', None)
+    if (
+        ctx is None
+        and callable(start_fn)
+        and not os.environ.get('PYTEST_CURRENT_TEST')
+    ):
+        try:
+            await start_fn(store, db)
+            ctx = get_ctx(store.id) if callable(get_ctx) else None
+        except Exception:
+            return {}
+    if ctx is None:
+        return {}
+    pages = [
+        p
+        for p in (getattr(ctx, 'pages', None) or ())
+        if not getattr(p, 'is_closed', lambda: False)()
+    ]
+    page = pages[0] if pages else None
+    if page is None and callable(getattr(ctx, 'new_page', None)):
+        try:
+            page = await ctx.new_page()
+        except Exception:
+            page = None
+    if page is not None and callable(getattr(page, 'goto', None)):
+        try:
+            await page.goto(
+                'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20',
+                wait_until='commit',
+                timeout=10000,
+            )
+            await asyncio.sleep(2.5)
+            if auto_solve_enabled() and callable(
+                getattr(page, 'evaluate', None)
+            ):
+                has_baxia = await page.evaluate(
+                    '() => {'
+                    '  const el = document.querySelector("#baxia-dialog-content, .baxia-dialog");'
+                    '  return !!(el && el.getClientRects().length > 0);'
+                    '}'
+                )
+                if has_baxia:
+                    send = await page_send(page)
+                    await solve_slider(send)
+                    await asyncio.sleep(2.0)
+        except Exception:
+            logger.debug(
+                'Managed cookie refresh navigation failed', exc_info=True
+            )
+    return await resolve_managed_mtop_cookies(store, mgr)
 
 
 def get_scan_job_manager(app: FastAPI) -> ScanJobManager:
@@ -100,7 +163,16 @@ async def create_scan_job(
                                 store, resolved_browser_mgr
                             )
                             if cookies:
-                                effective_mtop = MtopScanTransport(cookies)
+                                effective_mtop = MtopScanTransport(
+                                    cookies,
+                                    cookie_refresher=lambda: (
+                                        _refresh_managed_browser_cookies(
+                                            store,
+                                            resolved_browser_mgr,
+                                            worker_db,
+                                        )
+                                    ),
+                                )
                         if effective_mtop is None:
                             opened, cleanup = await resolve_session_for_store(
                                 store,

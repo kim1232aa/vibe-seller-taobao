@@ -630,6 +630,21 @@ class _BaseMtopScanTransport:
             raw, page, page_size, shelf_status=TAB_TO_SHELF_STATUS.get(tab)
         )
 
+    async def _refresh_cookies_if_available(self) -> bool:
+        refresher = getattr(self, 'cookie_refresher', None)
+        cookies = getattr(self, 'cookies', None)
+        if not callable(refresher) or not isinstance(cookies, dict):
+            return False
+        try:
+            res = refresher()
+            fresh = await res if inspect.isawaitable(res) else res
+        except Exception:
+            return False
+        if isinstance(fresh, Mapping) and fresh:
+            cookies.update(fresh)
+            return True
+        return False
+
     async def scan_inventory_pages(
         self,
         *,
@@ -676,10 +691,22 @@ class _BaseMtopScanTransport:
             )
 
         for step in range(max_pages):
+            if step > 0 and step % 20 == 0:
+                await self._refresh_cookies_if_available()
             if step > 0 and page_delay_s > 0:
                 await asyncio.sleep(page_delay_s)
             page = start_page + step
             result = await self.scan_page(page, page_size=page_size, tab=tab)
+            if (
+                not result.ok
+                and result.error is not None
+                and result.error.code
+                in (ScanErrorCode.HUMAN_REQUIRED, ScanErrorCode.LOGIN_REQUIRED)
+                and await self._refresh_cookies_if_available()
+            ):
+                result = await self.scan_page(
+                    page, page_size=page_size, tab=tab
+                )
             if not result.ok:
                 return done(result.error, page)
             pag = result.pagination
@@ -744,6 +771,9 @@ class MtopScanTransport(_BaseMtopScanTransport):
     client: httpx.AsyncClient | None = field(default=None, repr=False)
     executor: MtopExecutor | None = field(default=None, repr=False)
     page_delay_s: float | None = None
+    cookie_refresher: Callable[[], Any] | None = field(
+        default=None, repr=False
+    )
 
     def _get_executor(self) -> MtopExecutor:
         return self.executor or CookieMtopExecutor(self.cookies, self.client)
@@ -803,14 +833,49 @@ async def collect_shelf_item_ids(
     *,
     page_size: int = _DEFAULT_PAGE_SIZE,
     max_pages: int = _DEFAULT_MAX_PAGES,
+    known_active_ids: set[str] | None = None,
 ) -> tuple[set[str], set[str], ScanError | None]:
     """Read ``on_sale_sucai`` and ``in_stock_sucai`` itemId sets over MTOP."""
-    ids_by_tab: dict[str, set[str]] = {}
-    for tab in ('on_sale_sucai', 'in_stock_sucai'):
-        res = await transport.scan_inventory_pages(
-            page_size=page_size, max_pages=max_pages, tab=tab
+    ids_by_tab: dict[str, set[str]] = {
+        'on_sale_sucai': set(),
+        'in_stock_sucai': set(),
+    }
+    on_sale_res = await transport.scan_inventory_pages(
+        page_size=page_size, max_pages=max_pages, tab='on_sale_sucai'
+    )
+    ids_by_tab['on_sale_sucai'] = {item.item_id for item in on_sale_res.items}
+    if not on_sale_res.ok:
+        return ids_by_tab['on_sale_sucai'], set(), on_sale_res.error
+
+    on_sale_ids = ids_by_tab['on_sale_sucai']
+    if (
+        known_active_ids
+        and len(known_active_ids) > page_size
+        and on_sale_ids.issubset(known_active_ids)
+        and (len(known_active_ids) - len(on_sale_ids)) > page_size
+    ):
+        p1 = await transport.scan_inventory_pages(
+            page_size=page_size, max_pages=1, tab='in_stock_sucai'
         )
-        if not res.ok:
-            return set(), set(), res.error
-        ids_by_tab[tab] = {item.item_id for item in res.items}
+        p1_ids = {item.item_id for item in p1.items}
+        expected_rem = len(known_active_ids) - len(on_sale_ids)
+        if (
+            p1.total_items == expected_rem
+            and p1_ids
+            and p1_ids.issubset(known_active_ids - on_sale_ids)
+        ):
+            return on_sale_ids, set(known_active_ids - on_sale_ids), None
+
+    in_stock_res = await transport.scan_inventory_pages(
+        page_size=page_size, max_pages=max_pages, tab='in_stock_sucai'
+    )
+    ids_by_tab['in_stock_sucai'] = {
+        item.item_id for item in in_stock_res.items
+    }
+    if not in_stock_res.ok:
+        return (
+            ids_by_tab['on_sale_sucai'],
+            ids_by_tab['in_stock_sucai'],
+            in_stock_res.error,
+        )
     return ids_by_tab['on_sale_sucai'], ids_by_tab['in_stock_sucai'], None

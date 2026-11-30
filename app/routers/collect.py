@@ -146,9 +146,29 @@ async def collect_item(
                 continue
             cookies = await _cookies_from_driver(opened.driver)
             if body.use_mtop and parsed.platform in ('taobao', 'tmall'):
-                data = await service.detail_via_mtop(
-                    parsed.item_id, cookies or {}
-                )
+                try:
+                    data = await service.detail_via_mtop(
+                        parsed.item_id, cookies or {}
+                    )
+                except collect_detail.DetailError as exc:
+                    logger.info(
+                        'mtop collect fell back to page detail for %s via %s: %s',
+                        parsed.item_id,
+                        store.name,
+                        exc,
+                    )
+                    outcome = await service.detail(
+                        page,
+                        parsed.item_id,
+                        platform=parsed.platform,
+                        source_url=target_url,
+                        cookies=cookies,
+                        fetch_desc=body.fetch_desc,
+                    )
+                    if not outcome.ok or not isinstance(outcome.detail, dict):
+                        last_error = outcome.error or str(exc)
+                        continue
+                    data = outcome.detail
             else:
                 outcome = await service.detail(
                     page,

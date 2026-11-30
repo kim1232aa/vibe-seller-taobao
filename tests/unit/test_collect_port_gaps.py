@@ -475,6 +475,87 @@ class TestGap4CanonicalPlatformsAnd1688Routing:
         assert resp.status_code == 400
         assert '1688 无需淘宝店铺' in resp.json()['detail']
 
+    async def test_use_mtop_falls_back_to_page_detail_on_challenge(
+        self, collect_api_client, monkeypatch
+    ):
+        client, session_factory = collect_api_client
+        tb_store = Store(
+            id='store-tb-fb',
+            name='淘宝测试店',
+            platforms='["taobao"]',
+        )
+        async with session_factory() as db:
+            db.add(tb_store)
+            await db.commit()
+
+        class _FakeTbPage:
+            url = 'https://item.taobao.com/item.htm?id=100000000042'
+
+            async def evaluate(self, _expr):
+                return {'item': {'itemId': '100000000042', 'title': '回退采集成功'}}
+
+            async def content(self):
+                return ''
+
+        class _FakeTbDriver:
+            page = _FakeTbPage()
+
+            async def open_page(self, _url):
+                return None
+
+            async def get_cookies(self):
+                return []
+
+            async def close(self):
+                return None
+
+        async def _fake_open(*_args, **_kwargs):
+            from types import SimpleNamespace  # noqa: PLC0415
+
+            return SimpleNamespace(driver=_FakeTbDriver()), None
+
+        async def _boom_mtop(self, _item_id, _cookies, **_kwargs):
+            raise collect_router_mod.collect_detail.DetailError(
+                'mtop detail failed: human_required'
+            )
+
+        async def _ok_detail(self, _page, _item_id, **_kwargs):
+            from app.taobao_collect.collect_service import (  # noqa: PLC0415
+                CollectOutcome,
+            )
+
+            return CollectOutcome(
+                ok=True,
+                kind='ok',
+                detail={
+                    'item_id': '100000000042',
+                    'platform': 'taobao',
+                    'title': '回退采集成功',
+                },
+            )
+
+        monkeypatch.setattr(
+            collect_router_mod, '_open_collect_session', _fake_open
+        )
+        monkeypatch.setattr(
+            collect_router_mod.CollectService, 'detail_via_mtop', _boom_mtop
+        )
+        monkeypatch.setattr(
+            collect_router_mod.CollectService, 'detail', _ok_detail
+        )
+
+        resp = await client.post(
+            '/api/collect/item',
+            json={
+                'item_id': '100000000042',
+                'store_id': tb_store.id,
+                'use_mtop': True,
+                'fetch_desc': False,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()['detail']['title'] == '回退采集成功'
+
 
 class TestGap5And6DomFallbackAndImageFilter:
     async def test_dom_fallback_port_and_40px_icon_filter(self):

@@ -291,3 +291,35 @@ it('loads the live model list when the model field is focused', async () => {
   })
   expect(screen.getByRole('button', { name: i18n.t('chat.refreshModels') })).toBeTruthy()
 })
+
+it('preloads remote models for endpoint profiles without focus and clears pinned model', async () => {
+  window.history.replaceState(null, '', '/tasks/task-1')
+  await bootApp({
+    guideSeen: true,
+    task: { ai_profile_id: 'example-direct', ai_model: 'auto/kimi-k3.1-pro' },
+    route: (url) => {
+      if (url === '/api/profiles') return { profiles }
+      if (url === '/api/profiles/example-direct/models') {
+        return {
+          models: [
+            { id: 'auto/kimi-k3.1-pro', label: 'Kimi K3.1 Pro' },
+            { id: 'auto/glm-5.3', label: 'GLM 5.3' },
+          ],
+          error: null,
+        }
+      }
+    },
+  })
+
+  const model = () => screen.getByRole('combobox', { name: i18n.t('chat.taskModel') }) as HTMLInputElement
+  await waitFor(() => {
+    const listId = model().getAttribute('list')
+    const values = Array.from(
+      document.querySelectorAll(`#${CSS.escape(listId!)} option`),
+    ).map(option => option.getAttribute('value'))
+    expect(values).toContain('auto/glm-5.3')
+  })
+  expect(model()).toHaveValue('auto/kimi-k3.1-pro')
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('chat.clearModel', '恢复默认模型') }))
+  expect(model()).toHaveValue('')
+})

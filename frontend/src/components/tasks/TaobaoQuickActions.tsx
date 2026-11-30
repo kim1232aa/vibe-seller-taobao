@@ -1,7 +1,21 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../../api'
 import type { Store } from '../../types'
+
+interface TaobaoSessionStatus {
+  supported: boolean
+  platform?: string
+  browser_running?: boolean
+  external_browser?: boolean
+  cookie_vault_saved?: boolean
+  scheduled_slot_hhmm?: string
+  timezone?: string
+  last_check_at?: string | null
+  last_login_at?: string | null
+  last_check_error?: string | null
+  last_slot_at?: string | null
+}
 
 export interface TaobaoQuickSkill {
   id: string
@@ -86,6 +100,23 @@ export function TaobaoQuickActions({
   const { t } = useTranslation()
   const [launchingBrowser, setLaunchingBrowser] = useState(false)
   const [browserMsg, setBrowserMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [sessionStatus, setSessionStatus] = useState<TaobaoSessionStatus | null>(null)
+
+  const loadSessionStatus = async (targetId: string) => {
+    try {
+      const res = await api.get(`/api/stores/${targetId}/taobao-session`)
+      if (res && typeof res === 'object' && 'supported' in res) {
+        setSessionStatus(res as TaobaoSessionStatus)
+      }
+    } catch {
+      // Non-fatal status badge
+    }
+  }
+
+  useEffect(() => {
+    setSessionStatus(null)
+    void loadSessionStatus(store.id)
+  }, [store.id])
 
   const handleOpenBrowser = async () => {
     if (launchingBrowser) return
@@ -97,6 +128,7 @@ export function TaobaoQuickActions({
         type: 'ok',
         text: t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'),
       })
+      void loadSessionStatus(store.id)
     } catch (err) {
       setBrowserMsg({
         type: 'err',
@@ -122,6 +154,34 @@ export function TaobaoQuickActions({
               <p className="text-xs text-gray-500 mt-0.5">
                 {t('taobaoQuick.hubSubtitle', '常用工具与已移植的运营专家技能集中入口，点击即可启动或预填任务。')}
               </p>
+              {sessionStatus?.supported && (
+                <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px]" data-testid="taobao-session-strip">
+                  <span className={`px-2 py-0.5 rounded-full font-medium ${
+                    sessionStatus.browser_running
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-gray-100 text-gray-600 border border-gray-200'
+                  }`}>
+                    {sessionStatus.browser_running ? '店铺浏览器运行中' : '店铺浏览器未启动'}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-full font-medium ${
+                    sessionStatus.cookie_vault_saved
+                      ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                      : 'bg-amber-50 text-amber-700 border border-amber-200'
+                  }`}>
+                    {sessionStatus.cookie_vault_saved ? '已加密备份千牛凭据' : '暂无加密凭据备份'}
+                  </span>
+                  {sessionStatus.scheduled_slot_hhmm && (
+                    <span className="px-2 py-0.5 rounded-full bg-gray-50 text-gray-600 border border-gray-200">
+                      每日自动保活 {sessionStatus.scheduled_slot_hhmm} ({sessionStatus.timezone || 'Asia/Shanghai'})
+                    </span>
+                  )}
+                  {sessionStatus.last_check_error && (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                      上次保活异常：{sessionStatus.last_check_error}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             <button
               type="button"
