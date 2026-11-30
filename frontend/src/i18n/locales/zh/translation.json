@@ -884,6 +884,11 @@
   },
   "chat": {
     "profile": "模型",
+    "taskProvider": "模型服务",
+    "taskModel": "模型",
+    "providerDefaultModel": "服务商默认模型",
+    "refreshModels": "刷新模型列表",
+    "modelsLoadFailed": "模型列表加载失败，可直接输入模型 ID",
     "profileMismatch": "此任务由 {{current}} 执行，不同供应商可能不兼容，切换后结果无法保证",
     "taskProfile": "任务",
     "manageProfiles": "管理模型",

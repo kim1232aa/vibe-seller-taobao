@@ -255,3 +255,39 @@ it('lists profile configured models for non-preset URLs (e.g. Magpie) and matche
     ])
   })
 })
+
+it('loads the live model list when the model field is focused', async () => {
+  window.history.replaceState(null, '', '/tasks/task-1')
+  await bootApp({
+    guideSeen: true,
+    task: { ai_profile_id: 'example-direct', ai_model: null },
+    route: (url) => {
+      if (url === '/api/profiles') return { profiles }
+      if (url === '/api/profiles/example-direct/models') {
+        return {
+          models: [
+            { id: 'auto/kimi-k3.1-pro', label: 'Kimi K3.1 Pro' },
+            { id: 'auto/glm-5.3', label: 'GLM 5.3' },
+          ],
+          error: null,
+        }
+      }
+    },
+  })
+
+  const model = () => screen.getByRole('combobox', { name: i18n.t('chat.taskModel') }) as HTMLInputElement
+  await waitFor(() => expect(model()).toHaveValue(''))
+  fireEvent.focus(model())
+  await waitFor(() => {
+    const listId = model().getAttribute('list')
+    const values = Array.from(
+      document.querySelectorAll(`#${CSS.escape(listId!)} option`),
+    ).map(option => option.getAttribute('value'))
+    expect(values).toEqual([
+      'auto/kimi-k3.1-pro',
+      'auto/glm-5.3',
+      'example/default',
+    ])
+  })
+  expect(screen.getByRole('button', { name: i18n.t('chat.refreshModels') })).toBeTruthy()
+})

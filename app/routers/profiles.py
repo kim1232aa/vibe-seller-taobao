@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import telemetry
 from app.ai import ai_readiness
+from app.ai.profile_models import list_profile_models
 from app.ai.profile_validation import validate_profile_env
 from app.ai.profiles import (
     DEFAULT_PROFILE_ID,
@@ -172,6 +173,18 @@ async def validate_profile(
         api_format=data.get('api_format') or 'anthropic',
     )
     return result.to_dict()
+
+
+@router.get('/{profile_id}/models')
+async def get_profile_models(
+    profile_id: str,
+    _user: User = Depends(get_current_user),
+):
+    """List the models a configured profile's endpoint actually serves."""
+    profile = ProfileManager.get_profile(profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail='Profile not found')
+    return {'profile_id': profile_id, **await list_profile_models(profile)}
 
 
 @router.get('/readiness')

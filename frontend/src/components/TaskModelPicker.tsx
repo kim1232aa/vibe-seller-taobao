@@ -1,5 +1,6 @@
-import { useId } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { api } from '../api'
 import type { Profile } from '../types'
 import { localizePresets } from './presetI18n'
 
@@ -97,11 +98,55 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
   const { t, i18n } = useTranslation()
   const listId = useId()
   const profile = profiles.find(p => p.id === selection.profileId)
+  const [remoteModels, setRemoteModels] = useState<{ id: string; label: string }[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState(false)
+  const loadedProfileRef = useRef<string | null>(null)
+  const profileIdRef = useRef(selection.profileId)
+
+  useEffect(() => {
+    profileIdRef.current = selection.profileId
+    loadedProfileRef.current = null
+    setRemoteModels([])
+    setModelsError(false)
+  }, [selection.profileId])
+
+  const loadModels = async (force = false) => {
+    if (!profile || disabled) return
+    if (!force && loadedProfileRef.current === profile.id) return
+    const requestedProfile = profile.id
+    setModelsLoading(true)
+    setModelsError(false)
+    try {
+      const data = await api.get(`/api/profiles/${encodeURIComponent(profile.id)}/models`)
+      if (profileIdRef.current !== requestedProfile) return
+      const rows = Array.isArray(data?.models) ? data.models : []
+      const next = rows
+        .filter((row: unknown): row is { id: string; label?: unknown } => (
+          typeof row === 'object' && row !== null &&
+          typeof (row as { id?: unknown }).id === 'string' &&
+          (row as { id: string }).id.trim().length > 0
+        ))
+        .map((row: { id: string; label?: unknown }) => ({
+          id: row.id,
+          label: typeof row.label === 'string' && row.label ? row.label : row.id,
+        }))
+      setRemoteModels(next)
+      setModelsError(Boolean(data?.error) || next.length === 0)
+      loadedProfileRef.current = profile.id
+    } catch {
+      if (profileIdRef.current === requestedProfile) setModelsError(true)
+    } finally {
+      if (profileIdRef.current === requestedProfile) setModelsLoading(false)
+    }
+  }
+
   const env = profile?.env ?? {}
   const localizedPresets = localizePresets(presets ?? {}, i18n.language)
   const preset = matchPresetByUrl(localizedPresets, env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL)
   const fallbackModel = defaultModel(profile)
   const models = new Map<string, string>()
+  for (const option of remoteModels) models.set(option.id, option.label)
   if (preset) for (const option of preset.models ?? []) models.set(option.id, option.label)
   for (const id of configuredProfileModels(profile)) {
     if (!models.has(id)) models.set(id, id)
@@ -127,13 +172,24 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
           list={listId}
           value={selection.model ?? ''}
           placeholder={fallbackModel || t('chat.providerDefaultModel')}
-          title={t('chat.providerDefaultModel')}
+          title={modelsError ? t('chat.modelsLoadFailed') : t('chat.providerDefaultModel')}
+          onFocus={() => { void loadModels() }}
           onChange={e => onChange({ ...selection, model: e.target.value })}
           disabled={disabled || !profile}
           maxLength={200}
           className="min-w-0 w-40 bg-transparent text-gray-900"
         />
       </label>
+      <button
+        type="button"
+        onClick={() => { void loadModels(true) }}
+        disabled={disabled || !profile || modelsLoading}
+        title={modelsError ? t('chat.modelsLoadFailed') : t('chat.refreshModels')}
+        aria-label={t('chat.refreshModels')}
+        className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs text-gray-500 hover:text-gray-900 disabled:opacity-40"
+      >
+        {modelsLoading ? '…' : '↻'}
+      </button>
       <datalist id={listId}>
         {[...models].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </datalist>
