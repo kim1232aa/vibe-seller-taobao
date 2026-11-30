@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+import re
+import subprocess
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -36,6 +38,7 @@ from app.custom_mcp import (
     unseal,
 )
 from app.custom_mcp_view import public_view
+from app.platform import IS_WINDOWS
 from app.url_redact import RedactUrlFilter, mask_url
 
 pytestmark = pytest.mark.unit
@@ -431,7 +434,21 @@ def test_the_launch_file_is_owner_only_and_deleted_after_init(
     path = artifacts['custom_mcp_config']
     assert path == cbu.custom_mcp_config_file('task-1', tmp_path)
     assert json.loads(path.read_text()) == {'mcpServers': servers}
-    assert path.stat().st_mode & 0o077 == 0
+    if IS_WINDOWS:
+        acl_file = tmp_path / 'mcp-acl.txt'
+        subprocess.run(
+            ['icacls.exe', str(path), '/save', str(acl_file)],
+            check=True, capture_output=True, timeout=5,
+        )
+        owner = subprocess.check_output(
+            ['whoami.exe', '/user', '/fo', 'csv', '/nh'], timeout=5,
+        )
+        sid = re.search(rb'"(S-1-(?:[0-9]+-)+[0-9]+)"\s*$', owner)
+        descriptor = acl_file.read_text(encoding='utf-16-le').splitlines()[1]
+        assert sid is not None
+        assert re.fullmatch(r'D:P(?:AI)?\(A;;FA;;;' + sid[1].decode() + r'\)', descriptor)
+    else:
+        assert path.stat().st_mode & 0o077 == 0
     flags = task_mcp_flags(tmp_path, False, artifacts)
     assert str(path) in flags and flags[-1] == '--strict-mcp-config'
 

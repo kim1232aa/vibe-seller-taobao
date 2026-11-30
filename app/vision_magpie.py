@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # Maximum reference images accepted on a single confirm card (shared by
 # capability metadata and the confirm-route cap).
 MAX_CARD_REFERENCES = 14
+MAGPIE_GENERATION_TIMEOUT_S = 240.0
 
 VALID_PROVIDERS = ('kie', 'magpie')
 
@@ -243,8 +244,9 @@ async def generate_magpie(
     reference_images: list[str] | None = None,
     task_dir: Path | None = None,
     client: httpx.AsyncClient | None = None,
+    edit_references: bool = False,
 ) -> bytes:
-    """Call OpenAI-compatible ``/v1/images/generations`` and return bytes."""
+    """Generate an image through the gateway's images API."""
     if not api_key:
         raise VisionConfigError('magpie API key not configured')
     base = validate_magpie_base_url(base_url, allow_empty=False)
@@ -258,7 +260,11 @@ async def generate_magpie(
             for r in refs
         ]
     body: dict = {'model': model, 'prompt': prompt}
-    if len(payloads) == 1:
+    edit = edit_references and bool(payloads)
+    if edit:
+        body['images'] = [{'image_url': ref} for ref in payloads]
+        body['response_format'] = 'b64_json'
+    elif len(payloads) == 1:
         body['image'] = payloads[0]
     elif len(payloads) > 1:
         body['images'] = payloads
@@ -268,13 +274,23 @@ async def generate_magpie(
                 'magpie does not accept aspect ratio '
                 f'{aspect_ratio!r} (unsupported-for-ratio)'
             )
-        body['size'] = magpie_size(aspect_ratio)
-        body['aspect_ratio'] = aspect_ratio
+        if edit:
+            body['size'] = aspect_ratio
+            body['resolution'] = '1K'
+            body['prompt'] = (
+                f'Generate at {magpie_size(aspect_ratio)} resolution. '
+                f'Use a {aspect_ratio} canvas. {prompt}'
+            )
+        else:
+            body['size'] = magpie_size(aspect_ratio)
+            body['aspect_ratio'] = aspect_ratio
     logger.info('magpie generate model=%s key=%s', model, masked_key)
+
+    endpoint = 'edits' if edit else 'generations'
 
     async def _send(c: httpx.AsyncClient) -> bytes:
         resp = await c.post(
-            f'{base}/v1/images/generations',
+            f'{base}/v1/images/{endpoint}',
             headers=magpie_headers(api_key),
             json=body,
         )
@@ -304,5 +320,7 @@ async def generate_magpie(
 
     if client is not None:
         return await _send(client)
-    async with httpx.AsyncClient(timeout=120) as own:
+    async with httpx.AsyncClient(
+        timeout=MAGPIE_GENERATION_TIMEOUT_S
+    ) as own:
         return await _send(own)

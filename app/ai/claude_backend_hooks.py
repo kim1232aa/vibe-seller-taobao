@@ -384,11 +384,13 @@ class _HookMixin:
 
     def _model_capabilities(self) -> tuple[str | None, bool | None]:
         if self._model_caps is None:
-            try:
-                env = ProfileManager.get_env_for_profile(self.profile_id)
-            except (OSError, ValueError):
-                env = {}
-            model = env.get('ANTHROPIC_MODEL')
+            model = self.model_override
+            if model is None:
+                try:
+                    env = ProfileManager.get_env_for_profile(self.profile_id)
+                except (OSError, ValueError):
+                    env = {}
+                model = env.get('ANTHROPIC_MODEL')
             self._model_caps = (model, model_sees_images(model))
         return self._model_caps
 

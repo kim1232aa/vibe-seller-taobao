@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 from typing import Any
 
-from app.main_3_4.slot_utils import effective_slot_index, extract_source_url
+from app.main_3_4.ai_orchestration import resolve_candidate_generation_method
+from app.main_3_4.slot_utils import (
+    candidate_ref_url,
+    candidate_target_aspect,
+    effective_slot_index,
+    extract_borrowed_sources_by_slot,
+    extract_source_url,
+)
 from app.main_3_4.state import (
     AIOutcome,
     HumanDecision,
@@ -200,28 +207,31 @@ def candidate_human_decision(candidate: Any) -> HumanDecision | None:
     return None
 
 
+def can_approve_candidate(candidate: Any) -> bool:
+    verdict = candidate_ai_verdict(candidate)
+    if resolve_candidate_generation_method(candidate) == 'ai':
+        return verdict in (AIOutcome.PASS, AIOutcome.NEEDS_HUMAN)
+    return verdict is not AIOutcome.REJECT
+
+
 def is_candidate_human_approved(candidate: Any) -> bool:
-    """True only when explicitly human-approved and not AI-rejected."""
-    return (
-        candidate_human_decision(candidate) is HumanDecision.APPROVE
-        and candidate_ai_verdict(candidate) is not AIOutcome.REJECT
-    )
+    return candidate_human_decision(candidate) is HumanDecision.APPROVE and can_approve_candidate(candidate)
 
 
 def select_active_candidates_by_slot(
     candidates: Sequence[Any],
 ) -> list[Any]:
-    """Keep the newest candidate per slot, sorted ascending by ``slot_index``.
+    """Keep the newest candidate per ``(slot_index, target_aspect)``.
 
-    For retries on the same slot, the latest candidate (by ``created_at``,
-    tie-broken by sequence position) wins. Unparsed legacy candidates
-    (``slot_index is None``) collapse to their newest entry at the end,
-    except when superseded by a newer slotted generation/retry after they
-    were already reviewed.
+    For retries on the same slot and aspect, the latest candidate (by
+    ``created_at``, tie-broken by sequence position) wins. Both ``3:4`` and
+    ``1:1`` candidates for the same slot stay active simultaneously.
     """
-    latest_by_key: dict[int | None, tuple[tuple[str, int], Any]] = {}
+    latest_by_key: dict[
+        tuple[int | None, str], tuple[tuple[str, int], Any]
+    ] = {}
     for pos, cand in enumerate(candidates):
-        key = effective_slot_index(cand)
+        key = (effective_slot_index(cand), candidate_target_aspect(cand))
         rank = (str(getattr(cand, 'created_at', '') or ''), pos)
         prev = latest_by_key.get(key)
         if prev is None or rank >= prev[0]:
@@ -230,27 +240,149 @@ def select_active_candidates_by_slot(
     slotted_times = [
         str(getattr(pair[1], 'created_at', '') or '')
         for key, pair in latest_by_key.items()
-        if key is not None
+        if key[0] is not None
     ]
-    if None in latest_by_key and slotted_times:
-        unslotted = latest_by_key[None][1]
-        unslotted_time = str(getattr(unslotted, 'created_at', '') or '')
-        is_reviewed = (
-            getattr(unslotted, 'ai_review', None) is not None
-            or getattr(unslotted, 'human_review', None) is not None
-        )
-        if is_reviewed and unslotted_time < max(slotted_times):
-            del latest_by_key[None]
+    if slotted_times:
+        for key in [k for k in latest_by_key if k[0] is None]:
+            unslotted = latest_by_key[key][1]
+            unslotted_time = str(getattr(unslotted, 'created_at', '') or '')
+            is_reviewed = (
+                getattr(unslotted, 'ai_review', None) is not None
+                or getattr(unslotted, 'human_review', None) is not None
+            )
+            if is_reviewed and unslotted_time < max(slotted_times):
+                del latest_by_key[key]
 
     ordered = [pair[1] for pair in latest_by_key.values()]
     ordered.sort(
         key=lambda c: (
             effective_slot_index(c) is None,
             effective_slot_index(c) or (MAX_SLOTS + 1),
+            0 if candidate_target_aspect(c) == '3:4' else 1,
             str(getattr(c, 'created_at', '') or ''),
         )
     )
     return ordered
+
+
+def format_slot_failures_error(
+    prefix: str,
+    *,
+    produced: int,
+    attempted: int,
+    failures: Sequence[Any],
+) -> str:
+    """Format per-slot generation failures into a readable status summary."""
+    details = '; '.join(
+        f'slot {f.slot_index} (source[{f.source_index}]): '
+        f'{f.reason.value}: {f.detail}'
+        for f in failures
+    )
+    return f'{prefix} ({produced}/{attempted} produced): {details}'
+
+
+def _validate_explicit_slots(
+    raw_slots: Sequence[int],
+    raw_sources: Sequence[Any],
+    occupancy: Sequence[SlotOccupancy] | None,
+    *,
+    borrow_source_slot: int | None,
+    inherited_borrow_sources: Mapping[int, int] | None,
+    reference_slots: Sequence[int] | None = None,
+    target_aspect: str = '3:4',
+    retry_labels: bool,
+) -> list[int]:
+    if target_aspect not in ('3:4', '1:1'):
+        raise ValueError(f'Unsupported target_aspect: {target_aspect!r}')
+    if borrow_source_slot is not None and reference_slots is not None:
+        raise ValueError(
+            'Use either borrow_source_slot or reference_slots, not both'
+        )
+    if reference_slots is not None:
+        if not raw_slots:
+            raise ValueError('reference_slots requires explicit target slots')
+        if not reference_slots:
+            raise ValueError('reference_slots cannot be empty')
+        for ref_slot in reference_slots:
+            if isinstance(ref_slot, bool) or not 1 <= ref_slot <= len(
+                raw_sources
+            ):
+                raise ValueError(
+                    f'reference_slots entry {ref_slot} has no 1:1 source '
+                    f'image (available 1..{len(raw_sources)})'
+                )
+    if borrow_source_slot is not None:
+        if not raw_slots:
+            raise ValueError(
+                'borrow_source_slot requires explicit target slots'
+            )
+        if isinstance(
+            borrow_source_slot, bool
+        ) or not 1 <= borrow_source_slot <= len(raw_sources):
+            raise ValueError(
+                f'borrow_source_slot {borrow_source_slot} has no 1:1 source '
+                f'image (available 1..{len(raw_sources)})'
+            )
+    occ_map = (
+        {s.slot_index: s.occupied for s in occupancy}
+        if occupancy is not None
+        else {}
+    )
+    prefix = '#' if retry_labels else ''
+    validated: list[int] = []
+    for raw_slot in raw_slots:
+        if isinstance(raw_slot, bool) or not 1 <= raw_slot <= MAX_SLOTS:
+            msg = (
+                f'Invalid slot_index: {raw_slot} (must be 1..{MAX_SLOTS})'
+                if retry_labels
+                else f'target slot {raw_slot} out of range 1..{MAX_SLOTS}'
+            )
+            raise ValueError(msg)
+        if target_aspect == '1:1':
+            if raw_slot <= len(raw_sources):
+                raise ValueError(
+                    f'Slot {prefix}{raw_slot} already has a 1:1 source image'
+                )
+            if borrow_source_slot is None and reference_slots is None:
+                inherited = (inherited_borrow_sources or {}).get(raw_slot)
+                if type(inherited) is not int or not 1 <= inherited <= len(
+                    raw_sources
+                ):
+                    raise ValueError(
+                        f'Slot {prefix}{raw_slot} has no 1:1 reference images'
+                    )
+        else:
+            if occ_map.get(raw_slot, False):
+                raise ValueError(
+                    f'Slot {prefix}{raw_slot} is already filled on Qianniu'
+                )
+            if borrow_source_slot is None and reference_slots is None:
+                if raw_slot > len(raw_sources):
+                    inherited = (inherited_borrow_sources or {}).get(raw_slot)
+                    if (
+                        inherited is None
+                        or isinstance(inherited, bool)
+                        or not 1 <= inherited <= len(raw_sources)
+                    ):
+                        noun = (
+                            'source image'
+                            if retry_labels
+                            else '1:1 source image'
+                        )
+                        raise ValueError(
+                            f'Slot {prefix}{raw_slot} has no corresponding '
+                            f'{noun}'
+                        )
+            elif borrow_source_slot is not None and raw_slot <= len(
+                raw_sources
+            ):
+                raise ValueError(
+                    f'Slot {prefix}{raw_slot} already has its own source '
+                    'image; omit borrow_source_slot'
+                )
+        if raw_slot not in validated:
+            validated.append(raw_slot)
+    return validated
 
 
 def plan_generation_slots(
@@ -259,31 +391,52 @@ def plan_generation_slots(
     *,
     max_candidates: int,
     target_slots: Sequence[int] | None,
+    borrow_source_slot: int | None = None,
+    inherited_borrow_sources: Mapping[int, int] | None = None,
+    reference_slots: Sequence[int] | None = None,
+    slot_reference_slots: Mapping[int, Sequence[int]] | None = None,
+    target_aspect: str = '3:4',
 ) -> list[int]:
     """Compute sorted target slot indices (1..5), validating explicit subsets."""
     if target_slots is None:
+        if borrow_source_slot is not None:
+            raise ValueError(
+                'borrow_source_slot requires explicit target slots'
+            )
+        if reference_slots is not None:
+            raise ValueError('reference_slots requires explicit target slots')
+        if target_aspect == '1:1':
+            raise ValueError('target_aspect=1:1 requires explicit target slots')
         return target_empty_slots_for_generation(
             raw_sources, occupancy, max_slots=max_candidates
         )
-    occ_map = (
-        {s.slot_index: s.occupied for s in occupancy}
-        if occupancy is not None
-        else {}
+    if slot_reference_slots:
+        planned = []
+        for slot in sorted(set(target_slots)):
+            refs = slot_reference_slots.get(slot, reference_slots)
+            planned.extend(
+                _validate_explicit_slots(
+                    [slot],
+                    raw_sources,
+                    occupancy,
+                    borrow_source_slot=borrow_source_slot if not refs else None,
+                    inherited_borrow_sources=inherited_borrow_sources,
+                    reference_slots=refs,
+                    target_aspect=target_aspect,
+                    retry_labels=False,
+                )
+            )
+        return planned
+    planned = _validate_explicit_slots(
+        target_slots,
+        raw_sources,
+        occupancy,
+        borrow_source_slot=borrow_source_slot,
+        inherited_borrow_sources=inherited_borrow_sources,
+        reference_slots=reference_slots,
+        target_aspect=target_aspect,
+        retry_labels=False,
     )
-    planned: list[int] = []
-    for raw_slot in target_slots:
-        if not 1 <= raw_slot <= MAX_SLOTS:
-            raise ValueError(
-                f'target slot {raw_slot} out of range 1..{MAX_SLOTS}'
-            )
-        if occ_map.get(raw_slot, False):
-            raise ValueError(f'Slot {raw_slot} is already filled on Qianniu')
-        if raw_slot > len(raw_sources):
-            raise ValueError(
-                f'Slot {raw_slot} has no corresponding 1:1 source image'
-            )
-        if raw_slot not in planned:
-            planned.append(raw_slot)
     planned.sort()
     return planned
 
@@ -400,28 +553,23 @@ def validate_explicit_retry_slots(
     raw_slots: Sequence[int],
     sources: Sequence[Any],
     occupancy: Sequence[SlotOccupancy] | None,
+    *,
+    borrow_source_slot: int | None = None,
+    inherited_borrow_sources: Mapping[int, int] | None = None,
+    reference_slots: Sequence[int] | None = None,
+    target_aspect: str = '3:4',
 ) -> list[int]:
     """Validate explicit 1..5 retry slot indices against occupancy and sources."""
-    occ_map = (
-        {s.slot_index: s.occupied for s in occupancy}
-        if occupancy is not None
-        else {}
+    return _validate_explicit_slots(
+        raw_slots,
+        sources,
+        occupancy,
+        borrow_source_slot=borrow_source_slot,
+        inherited_borrow_sources=inherited_borrow_sources,
+        reference_slots=reference_slots,
+        target_aspect=target_aspect,
+        retry_labels=True,
     )
-    validated: list[int] = []
-    for raw_slot in raw_slots:
-        if not 1 <= raw_slot <= MAX_SLOTS:
-            raise ValueError(
-                f'Invalid slot_index: {raw_slot} (must be 1..{MAX_SLOTS})'
-            )
-        if occ_map.get(raw_slot, False):
-            raise ValueError(f'Slot #{raw_slot} is already filled on Qianniu')
-        if raw_slot > len(sources):
-            raise ValueError(
-                f'Slot #{raw_slot} has no corresponding source image'
-            )
-        if raw_slot not in validated:
-            validated.append(raw_slot)
-    return validated
 
 
 def missing_unfilled_slots_for_resume(
@@ -465,6 +613,16 @@ def resolve_retry_next_snapshot(
         and (explicit_subset or has_human_rejected)
     ):
         return start_generation(snap, automatic=False)
+    if (
+        not automatic
+        and explicit_subset
+        and snap.status
+        in (
+            WorkbenchItemStatus.UNSCANNED,
+            WorkbenchItemStatus.MISSING_3_4,
+        )
+    ):
+        return start_generation(snap, automatic=False)
     raise StateTransitionError(
         f'Retry not allowed from status {snap.status.value}'
     )
@@ -503,8 +661,13 @@ def infer_implicit_retry_slots(
     )
     rej_slots = [effective_slot_index(c) for c in rejected]
     if all(
-        s is not None and 1 <= s <= len(sources) and not occ_map.get(s, False)
-        for s in rej_slots
+        s is not None
+        and not occ_map.get(s, False)
+        and (
+            1 <= s <= len(sources)
+            or bool(extract_borrowed_sources_by_slot([cand], sources))
+        )
+        for cand, s in zip(rejected, rej_slots, strict=True)
     ):
         return sorted({int(s) for s in rej_slots if s is not None})
     return None
@@ -525,38 +688,50 @@ def evaluate_human_confirm_completeness(
     occupancy: Sequence[SlotOccupancy] | None,
     active_candidates: Sequence[Any],
 ) -> tuple[bool, list[int], list[Any]]:
-    """Evaluate whether every required empty slot has a human-approved candidate.
+    """Evaluate the current candidate set for its requested slots and aspects.
 
     Returns ``(all_confirmed, missing_slots, approved_candidates_sorted)``.
     """
-    required_slots = target_empty_slots_for_generation(source_images, occupancy)
-    if required_slots:
-        approved_by_slot: dict[int, Any] = {}
-        for cand in active_candidates:
-            slot = effective_slot_index(cand)
-            if slot is not None and is_candidate_human_approved(cand):
-                approved_by_slot[slot] = cand
-        # Legacy single-candidate fallback: when 1 source image exists and
-        # only a manually attached unslotted candidate exists.
-        if (
-            not approved_by_slot
-            and len(required_slots) == 1
-            and len(active_candidates) == 1
-            and effective_slot_index(active_candidates[0]) is None
-            and is_candidate_human_approved(active_candidates[0])
-        ):
-            return True, [], [active_candidates[0]]
-        missing = [s for s in required_slots if s not in approved_by_slot]
-        approved = [
-            approved_by_slot[s] for s in required_slots if s in approved_by_slot
-        ]
-        return len(missing) == 0, missing, approved
+    targets = reviewable_candidates(source_images, occupancy, active_candidates)
+    approved = [c for c in targets if is_candidate_human_approved(c)]
+    missing = {
+        slot
+        for c in targets
+        if not is_candidate_human_approved(c)
+        and (slot := effective_slot_index(c)) is not None
+    }
+    if not targets or any(effective_slot_index(c) is None for c in targets):
+        empty = target_empty_slots_for_generation(source_images, occupancy)
+        if not targets or len(empty) > 1:
+            return (
+                False,
+                empty,
+                [c for c in approved if effective_slot_index(c) is not None],
+            )
+    return len(approved) == len(targets), sorted(missing), approved
 
-    # Legacy manual-attach item with 0 source_images: require all active
-    # candidates to be approved.
-    approved = [c for c in active_candidates if is_candidate_human_approved(c)]
-    all_ok = bool(active_candidates) and len(approved) == len(active_candidates)
-    return all_ok, [], approved
+
+def reviewable_candidates(
+    source_images: Sequence[Any],
+    occupancy: Sequence[SlotOccupancy] | None,
+    active_candidates: Sequence[Any],
+) -> list[Any]:
+    occupied_portraits = {
+        row.slot_index for row in occupancy or () if row.occupied
+    }
+    result = []
+    for candidate in active_candidates:
+        slot = effective_slot_index(candidate)
+        if slot is not None:
+            if candidate_target_aspect(candidate) == '1:1':
+                if slot <= len(source_images) and extract_source_url(
+                    source_images[slot - 1]
+                ):
+                    continue
+            elif slot in occupied_portraits:
+                continue
+        result.append(candidate)
+    return result
 
 
 def build_reusable_candidates_by_slot(
@@ -569,7 +744,11 @@ def build_reusable_candidates_by_slot(
     """Return reusable non-rejected candidates by slot + unreviewed counts."""
     if allow_retry or target_slots is not None:
         return {}, 0, 0
-    active = select_active_candidates_by_slot(all_rows)
+    active = [
+        c
+        for c in select_active_candidates_by_slot(all_rows)
+        if candidate_target_aspect(c) != '1:1'
+    ]
     reusable: dict[int, Any] = {}
     for cand in active:
         slot = effective_slot_index(cand)
@@ -618,13 +797,39 @@ def build_raw_slot_states(
                 legacy_3_4_urls.append(url)
 
     cand_by_slot: dict[int, Any] = {}
+    sq_cand_by_slot: dict[int, Any] = {}
     unslotted_cands: list[Any] = []
     for cand in active_candidates:
         slot = effective_slot_index(cand)
+        if candidate_target_aspect(cand) == '1:1':
+            if slot is not None:
+                sq_cand_by_slot[slot] = cand
+            continue
         if slot is not None:
             cand_by_slot[slot] = cand
         else:
             unslotted_cands.append(cand)
+
+    def _slot_row(
+        slot_index: int,
+        state: str,
+        *,
+        qn_url: str | None = None,
+        cand: Any = None,
+        sq_cand: Any = None,
+        src_url: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            'slot_index': slot_index,
+            'qianniu_image_url': qn_url,
+            'candidate': cand,
+            'square_candidate': sq_cand,
+            'state': state,
+            'source_image_url': src_url,
+            'retry_count': (
+                int(getattr(cand, 'retry_count', 0) or 0) if cand else 0
+            ),
+        }
 
     slots: list[dict[str, Any]] = []
     for slot_index in range(1, MAX_SLOTS + 1):
@@ -635,58 +840,51 @@ def build_raw_slot_states(
         )
         occ = occ_by_slot.get(slot_index)
         cand = cand_by_slot.get(slot_index)
+        sq_cand = sq_cand_by_slot.get(slot_index)
         if cand is None and slot_index == 1 and unslotted_cands:
             cand = unslotted_cands[0]
 
         if occ is not None and occ.occupied:
-            slots.append({
-                'slot_index': slot_index,
-                'qianniu_image_url': occ.url,
-                'candidate': cand,
-                'state': 'filled_on_qianniu',
-                'source_image_url': source_url,
-                'retry_count': int(getattr(cand, 'retry_count', 0) or 0)
-                if cand is not None
-                else 0,
-            })
+            slots.append(
+                _slot_row(
+                    slot_index,
+                    'filled_on_qianniu',
+                    qn_url=occ.url,
+                    cand=cand,
+                    sq_cand=sq_cand,
+                    src_url=source_url,
+                )
+            )
         elif (
             occupancy is None
             and cand is None
             and slot_index <= len(legacy_3_4_urls)
         ):
-            slots.append({
-                'slot_index': slot_index,
-                'qianniu_image_url': legacy_3_4_urls[slot_index - 1],
-                'candidate': None,
-                'state': 'filled_on_qianniu',
-                'source_image_url': source_url,
-                'retry_count': 0,
-            })
+            slots.append(
+                _slot_row(
+                    slot_index,
+                    'filled_on_qianniu',
+                    qn_url=legacy_3_4_urls[slot_index - 1],
+                    sq_cand=sq_cand,
+                    src_url=source_url,
+                )
+            )
         elif cand is not None:
-            slots.append({
-                'slot_index': slot_index,
-                'qianniu_image_url': None,
-                'candidate': cand,
-                'state': 'candidate',
-                'source_image_url': source_url,
-                'retry_count': int(getattr(cand, 'retry_count', 0) or 0),
-            })
+            slots.append(
+                _slot_row(
+                    slot_index,
+                    'candidate',
+                    cand=cand,
+                    sq_cand=sq_cand,
+                    src_url=source_url or candidate_ref_url(cand),
+                )
+            )
         elif source_url is not None:
-            slots.append({
-                'slot_index': slot_index,
-                'qianniu_image_url': None,
-                'candidate': None,
-                'state': 'empty',
-                'source_image_url': source_url,
-                'retry_count': 0,
-            })
+            slots.append(
+                _slot_row(
+                    slot_index, 'empty', sq_cand=sq_cand, src_url=source_url
+                )
+            )
         else:
-            slots.append({
-                'slot_index': slot_index,
-                'qianniu_image_url': None,
-                'candidate': None,
-                'state': 'no_source',
-                'source_image_url': None,
-                'retry_count': 0,
-            })
+            slots.append(_slot_row(slot_index, 'no_source', sq_cand=sq_cand))
     return slots

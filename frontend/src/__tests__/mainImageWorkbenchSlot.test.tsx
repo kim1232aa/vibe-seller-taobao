@@ -230,16 +230,18 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
       expect.stringContaining('myseller.taobao.com'),
     )
 
-    // 1:1 strip: 5 horizontal slots (1..4 filled, 5 dashed placeholder), single row flex-nowrap
+    // 1:1 strip: all 5 slots wrap onto further rows instead of clipping
     const strip11 = screen.getByTestId('slot-strip-1-1-row-slot-1')
-    expect(strip11.className).toContain('flex-nowrap')
+    expect(strip11.className).toContain('flex-wrap')
+    expect(within(strip11).getAllByTestId(/^slot-11-\d+$/)).toHaveLength(5)
     expect(within(strip11).getByTestId('slot-11-1').className).toContain('aspect-square')
     expect(within(strip11).getByTestId('slot-11-5')).toHaveAttribute('data-slot-state', 'empty')
     expect(within(strip11).getByTestId('slot-11-5').className).toContain('border-dashed')
 
-    // 3:4 strip: 5 horizontal slots reflecting all 4 slot_states
+    // 3:4 strip: all 5 slots visible, wrapping
     const strip34 = screen.getByTestId('slot-strip-3-4-row-slot-1')
-    expect(strip34.className).toContain('flex-nowrap')
+    expect(strip34.className).toContain('flex-wrap')
+    expect(within(strip34).getAllByTestId(/^slot-34-\d+$/)).toHaveLength(5)
     expect(within(strip34).getByTestId('slot-34-1')).toHaveAttribute('data-slot-state', 'filled_on_qianniu')
     expect(within(strip34).getByTestId('slot-34-2')).toHaveAttribute('data-slot-state', 'candidate')
     expect(within(strip34).getByTestId('slot-34-2')).toHaveTextContent('#2')
@@ -601,7 +603,12 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     // Click 重做这一格 for slot #2 -> sends ONLY { slot_indices: [2] }
     fireEvent.click(screen.getByTestId('retry-slot-btn-2'))
     await waitFor(() => {
-      expect(retrySpy).toHaveBeenCalledWith('tb-slot', 'item-rej', { slot_indices: [2] })
+      // 重做这一格 must also name the visible method; an omitted method
+      // would let the server keep the slot's previous (AI) method.
+      expect(retrySpy).toHaveBeenCalledWith('tb-slot', 'item-rej', {
+        slot_indices: [2],
+        generation_method: 'extend',
+      })
     })
 
     // Select itemBatchA (3 empty slots) and batch generate -> progress counts 0 / 3 slots
@@ -706,15 +713,22 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(within(riskRow).getByTestId('slot-34-2-method')).toHaveTextContent('AI')
     expect(within(riskRow).getByTestId('slot-34-2-risk')).toHaveTextContent('文字多')
 
-    // 2. Switching selector to AI sends generation_method='ai' & ai_mode='crop_recomposite'
+    // 2. The AI selector defaults to preserving the original.
     fireEvent.change(screen.getByTestId('generation-method-select'), { target: { value: 'ai' } })
-    expect(screen.getByTestId('ai-mode-select')).toBeInTheDocument()
+    expect(screen.getByTestId('ai-mode-select')).toHaveValue('outpaint')
+    expect(within(screen.getByTestId('prompt-style-group')).getAllByRole('button')).toHaveLength(3)
+    expect(screen.getByTestId('prompt-style-extend')).toBeInTheDocument()
+    expect(screen.getByTestId('prompt-style-white')).toBeInTheDocument()
+    expect(screen.getByTestId('prompt-style-scene')).toBeInTheDocument()
+    // 'auto' hands the brief to a vision model instead of a template.
+    expect(screen.getByTestId('prompt-style-auto')).toHaveTextContent('AI 自拟')
     const missingRow = screen.getByText('商品AI选择器测试').closest('tr')!
     fireEvent.click(within(missingRow).getByTestId('action-generate-btn'))
     await waitFor(() => {
       expect(genSpy).toHaveBeenCalledWith('tb-slot', 'item-ai-1', {
         generation_method: 'ai',
-        ai_mode: 'crop_recomposite',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
     })
 
@@ -726,6 +740,18 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(evDialog).toHaveTextContent('https://cdn.example.com/expected2.jpg')
     expect(evDialog).toHaveTextContent('https://cdn.example.com/old2.jpg')
     fireEvent.click(within(evDialog).getByRole('button', { name: '关闭' }))
+
+    const unlock = vi.spyOn(main34Api, 'unlockReadback').mockResolvedValue({
+      item: { ...itemReadbackFailed, status: 'pending_human_review' },
+    })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const unlockButton = within(rbRow).getByRole('button', { name: '人工解锁回读' })
+    fireEvent.click(unlockButton)
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('请先在千牛核对'))
+    expect(unlock).not.toHaveBeenCalled()
+    fireEvent.click(unlockButton)
+    expect(unlock).toHaveBeenCalledWith('tb-slot', 'item-rb-1')
+    confirm.mockRestore()
 
     unmount()
 

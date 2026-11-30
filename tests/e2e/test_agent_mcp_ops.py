@@ -106,7 +106,7 @@ class TestManageStore:
         assert store['browser_backend'] == 'chrome'
         # Create mirrors the UI's payload: platform/country defaults
         # come from the schema, not from the caller.
-        assert store['platforms'] == ['amazon']
+        assert store['platforms'] == ['taobao']
         assert store['countries'] == ['US']
         store_id = store['id']
 

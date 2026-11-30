@@ -34,6 +34,10 @@ from pydantic import ValidationError
 
 from app import vision
 from app.config import BACKEND_PORT, LOCALHOST, VIBE_SELLER_DIR
+from app.mcp_taobao_tool_schemas import (
+    TaobaoCollectionInput,
+    TaobaoWorkbenchInput,
+)
 from app.mcp_tool_schemas import TOOLS
 from app.notifiers.base import PLATFORMS
 from app.skill_pack import pack_skill_dir
@@ -234,6 +238,63 @@ async def _import_skill(arguments: dict) -> dict:
     )
 
 
+async def _taobao_task_store(*, executing: bool) -> str:
+    task_id = _config['task_id']
+    if not task_id:
+        raise ValueError('请从软件中新建已绑定店铺的任务。')
+    task = await call_api('GET', f'/api/tasks/{quote(task_id, safe="")}')
+    store_id = task.get('store_id') if isinstance(task, dict) else None
+    if not isinstance(store_id, str) or not store_id:
+        raise ValueError('此任务没有绑定可用的店铺。')
+    if executing and task.get('status') != 'running':
+        raise ValueError('任务进入执行阶段后才可发起此操作。')
+    return store_id
+
+
+async def _taobao_workbench(arguments: dict) -> dict:
+    args = TaobaoWorkbenchInput.model_validate(arguments)
+    actions = {
+        'list': ('GET', '/items'),
+        'models': ('GET', '/ai-models'),
+        'generate': ('POST', '/items/{item_id}/generate'),
+        'retry': ('POST', '/items/{item_id}/retry'),
+        'review': ('POST', '/items/{item_id}/ai-review'),
+        'writeback_plan': ('GET', '/items/{item_id}/writeback-plan'),
+    }
+    method, route = actions[args.action]
+    if '{item_id}' in route and not args.item_id:
+        raise ValueError('请指定工作台列表中已有的 item_id。')
+    store_id = await _taobao_task_store(executing=method == 'POST')
+    base = f'/api/stores/{quote(store_id, safe="")}/main-3-4'
+    path = base + route.format(item_id=args.item_id)
+    if method == 'GET':
+        return await call_api(method, path + '?' + urlencode(args.options))
+    return await call_api(method, path, args.options, timeout=25 * 60)
+
+
+async def _taobao_collection(arguments: dict) -> dict:
+    args = TaobaoCollectionInput.model_validate(arguments)
+    action, options = args.action, args.options
+    if 'recipes_dir' in options or 'store_id' in options:
+        raise ValueError('此工具使用任务绑定的店铺和应用自带配方。')
+    store_id = await _taobao_task_store(
+        executing=action in ('collect_item', 'run_recipe')
+    )
+    if action == 'list_records':
+        query = urlencode({**options, 'store_id': store_id})
+        return await call_api('GET', f'/api/collect/records?{query}')
+    if action == 'list_recipes':
+        query = urlencode(options)
+        return await call_api('GET', f'/api/collect/recipes?{query}')
+    body = {**options, 'store_id': store_id}
+    if action == 'preview_publish':
+        return await call_api('POST', '/api/publish/preview', body)
+    if action == 'collect_item':
+        return await call_api('POST', '/api/collect/item', body, timeout=180)
+    body['dry_run'] = action == 'preview_recipe'
+    return await call_api('POST', '/api/collect/recipes/run', body, timeout=600)
+
+
 async def handle_tool_call(name: str, arguments: dict) -> str:
     """Execute a tool and return the result as a string."""
     if _ALLOWED_TOOLS is not None and name not in _ALLOWED_TOOLS:
@@ -379,6 +440,10 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                 f'/api/tasks/{_config["task_id"]}/report-declaration',
                 {'month': arguments.get('month')},
             )
+        elif name == 'vibe_seller_taobao_workbench':
+            result = await _taobao_workbench(arguments)
+        elif name == 'vibe_seller_taobao_collection':
+            result = await _taobao_collection(arguments)
         elif name == 'vibe_seller_taobao_validate_publish':
             draft = PublishDraft.model_validate(arguments)
             result = taobao_publish.validate_publish(draft).model_dump(

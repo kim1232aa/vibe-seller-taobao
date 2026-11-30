@@ -117,6 +117,7 @@ export interface Task extends TaskUsage {
   wait_condition: string | null;
   error: string | null; error_category: string | null;
   plan_mode: boolean; is_plan_only?: boolean; ai_profile_id: string | null;
+  ai_model?: string | null;
   schedule_id: string | null;
   batch_id: string | null;
   created_by_name: string | null;
@@ -517,6 +518,7 @@ export type SlotStateKind =
 
 export type GenerationMethod = 'extend' | 'ai' | 'upload'
 export type AiGenerationMode = 'crop_recomposite' | 'full_image'
+export type TargetAspect = '3:4' | '1:1'
 
 export interface CandidateOut {
   candidate_id: string
@@ -531,6 +533,7 @@ export interface CandidateOut {
   generation_note?: string | null
   risk?: string | null
   retry_count?: number
+  target_aspect?: TargetAspect
   width?: number | null
   height?: number | null
   size_bytes?: number | null
@@ -556,6 +559,7 @@ export interface SlotStateOut {
   slot_index: number
   qianniu_image_url: string | null
   candidate: CandidateOut | null
+  square_candidate?: CandidateOut | null
   state: SlotStateKind
   source_image_url?: string | null
   retry_count?: number
@@ -565,6 +569,7 @@ export interface SlotStateOut {
 export interface ManualFallbackSlot {
   slot_index: number
   candidate_id?: string
+  target_aspect?: TargetAspect
   filename: string
   source_index: number
   download_url: string
@@ -581,6 +586,7 @@ export interface ManualFallbackInfo {
 export interface PerSlotReadbackResult {
   slot_index: number
   matched: boolean
+  target_aspect?: TargetAspect
   reason?: string | null
   expected_url?: string | null
   expected_image_id?: string | null
@@ -628,6 +634,8 @@ export interface GateOut {
   manual_fallback?: ManualFallbackInfo | null
 }
 
+export type ShelfStatus = 'on_sale' | 'in_stock' | 'delisted'
+
 export interface WorkbenchItemOut {
   id: string
   store_id: string
@@ -635,6 +643,7 @@ export interface WorkbenchItemOut {
   title: string
   source_images: unknown[]
   current_3_4_images: unknown[]
+  shelf_status?: ShelfStatus | string | null
   status: WorkbenchItemStatus
   auto_retry_count: number
   max_auto_retries: number
@@ -656,12 +665,57 @@ export interface WorkbenchItemOut {
 
 export type Main34Item = WorkbenchItemOut
 
+export type BatchJobItemStatus =
+  | 'queued'
+  | 'generating'
+  | 'reviewing'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped'
+
+export type BatchJobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface BatchJobItem {
+  id: string
+  item_id: string
+  status: BatchJobItemStatus
+  detail: string | null
+  item_status: string | null
+  review_verdict: string | null
+  auto_retry_count: number
+  target_slots?: number
+  produced_slots?: number
+  reviewed_slots?: number
+}
+
+export interface BatchJobOut {
+  job_id: string
+  status: BatchJobStatus
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  skipped: number
+  running?: number
+  queued?: number
+  slots_total?: number
+  slots_completed?: number
+  items: BatchJobItem[]
+}
+
 export interface WorkbenchListResponse {
   store_id: string
   supported: boolean
   platforms: string[]
+  batch_jobs_supported?: boolean
   last_scanned_at: string | null
   counts: Record<string, number>
+  shelf_counts?: Record<string, number>
   items: WorkbenchItemOut[]
   // Pagination aliases
   total?: number
@@ -677,10 +731,14 @@ export interface ScanItemInput {
   title?: string
   source_images?: unknown[]
   current_3_4_images?: unknown[]
+  shelf_status?: ShelfStatus
 }
 
 export interface ScanRequest {
   items?: ScanItemInput[]
+  mode?: 'auto' | 'mtop' | 'cdp'
+  start_page?: number
+  resume?: boolean
 }
 
 export interface ScanResponse {
@@ -690,7 +748,12 @@ export interface ScanResponse {
   gate_resolution: string
   detail?: string | null
   last_scanned_at?: string | null
+  last_completed_page?: number | null
+  next_page?: number | null
+  total_items?: number | null
+  persisted_count?: number
   counts: Record<string, number>
+  shelf_counts?: Record<string, number>
   items: WorkbenchItemOut[]
 }
 
@@ -709,6 +772,7 @@ export interface AIReviewRequest {
   candidate_id?: string
   auto_retry?: boolean
   slot_indices?: number[]
+  review_model?: string
 }
 
 export interface SlotAIReviewItem {
@@ -733,6 +797,9 @@ export interface AIReviewResponse {
 
 export interface GenerateRequestBody {
   slot_indices?: number[]
+  borrow_source_slot?: number
+  reference_slots?: number[]
+  target_aspect?: TargetAspect
   generation_method?: GenerationMethod
   generation_methods?: Record<string, GenerationMethod>
   ai_mode?: AiGenerationMode
@@ -747,6 +814,12 @@ export interface RetryRequest {
   generation_methods?: Record<string, GenerationMethod>
   ai_mode?: AiGenerationMode
   ai_modes?: Record<string, AiGenerationMode>
+  /** 1-based source slot to use as the reference when the target has none. */
+  borrow_source_slot?: number
+  reference_slots?: number[]
+  target_aspect?: TargetAspect
+  prompt_style?: 'extend' | 'white' | 'scene' | 'auto'
+  ai_model?: string
 }
 
 export interface HumanReviewRequest {
@@ -776,6 +849,7 @@ export interface WritebackPlanSlot {
   download_url: string
   source_index: number
   source_image_url?: string | null
+  target_aspect?: TargetAspect
 }
 
 export interface WritebackPlanResponse {
@@ -808,3 +882,226 @@ export type Main34WritebackResponse = WritebackActionResponse
 export type Main34ReadbackResponse = WritebackActionResponse
 export type Main34CandidateResponse = WorkbenchItemOut
 export type Main34HumanReviewResponse = WorkbenchItemOut
+
+// ─── Collect & Publish Workbench Types ───────────────
+export type CollectPlatform = 'taobao' | 'tmall' | '1688' | 'douyin'
+
+export interface PublishedStoreSummary {
+  record_id: string
+  store_id: string
+  store_name: string
+  status: string
+  target_platform: string
+  target_item_id?: string | null
+  gate_code?: string | null
+  error?: string | null
+  published_at?: string | null
+  updated_at?: string | null
+}
+
+export interface CollectedDetailPayload {
+  item_id: string
+  platform?: CollectPlatform | string
+  title?: string | null
+  sub_title?: string | null
+  price?: string | null
+  origin_price?: string | null
+  price_money?: string | null
+  sub_price_text?: string | null
+  stock?: number | null
+  stock_text?: string | null
+  sold?: number | null
+  sold_vague?: string | null
+  sales_desc?: string | null
+  category_id?: string | null
+  root_category_id?: string | null
+  category_name?: string | null
+  brand_value_id?: string | null
+  shop_id?: string | null
+  seller_id?: string | null
+  seller_nick?: string | null
+  shop_name?: string | null
+  seller_type?: string | null
+  credit_level?: string | null
+  pc_shop_url?: string | null
+  shop_icon?: string | null
+  evaluates?: Array<Record<string, unknown>>
+  seller_editable?: boolean | null
+  video_url?: string | null
+  videos?: Array<Record<string, unknown>>
+  images?: string[]
+  images_3_4?: string[]
+  skus?: Array<Record<string, unknown>>
+  sku_props?: Array<{
+    pid?: string | null
+    name?: string | null
+    hasImage?: string | null
+    values?: Array<{ vid?: string | null; name?: string | null; image?: string | null }>
+  }>
+  props?: Array<{ name?: string | null; values?: string[] }>
+  sale_props?: Array<{ name?: string | null; values?: string[] }>
+  group_props?: Array<{ name?: string | null; values?: string[] }>
+  prop_path?: string | null
+  service?: Record<string, unknown>
+  delivery?: Record<string, unknown>
+  send_city?: string | null
+  destination_ids?: string[]
+  pc_desc_url?: string | null
+  qr_code?: string | null
+  use_wireless_desc?: string | null
+  spu_id?: string | null
+  desc?: {
+    images?: string[]
+    pc_url?: string | null
+    html?: string | null
+    wireless_pages?: unknown[]
+    source?: string | null
+  }
+  source?: string | null
+  [key: string]: unknown
+}
+
+export interface CollectedItemSummary {
+  id: string
+  platform: CollectPlatform | string
+  item_id: string
+  source_url: string
+  canonical_url: string
+  collect_store_id?: string | null
+  collect_store_name?: string | null
+  title: string
+  price?: string | null
+  origin_price?: string | null
+  category_id?: string | null
+  shop_name?: string | null
+  seller_nick?: string | null
+  images: string[]
+  images_3_4: string[]
+  sku_count: number
+  raw_source?: string | null
+  collect_count: number
+  collected_at: string
+  updated_at: string
+  published_stores: PublishedStoreSummary[]
+}
+
+export interface PublishRecordOut {
+  id: string
+  collected_item_id: string
+  store_id: string
+  store_name: string
+  source_platform: string
+  source_item_id: string
+  source_url: string
+  canonical_url: string
+  target_platform: string
+  endpoint_mode: string
+  target_item_id?: string | null
+  status: string
+  payload: Record<string, unknown>
+  filter_result?: {
+    passed?: boolean
+    reasons?: string[]
+    dropped_sku_paths?: string[]
+  } | null
+  fix_log?: unknown
+  gate_code?: string | null
+  error?: string | null
+  published_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CollectedItemDetail extends CollectedItemSummary {
+  detail: CollectedDetailPayload
+  publish_records?: PublishRecordOut[]
+}
+
+export interface CollectItemResponse {
+  record_id: string
+  platform: string
+  item_id: string
+  source_url: string
+  canonical_url: string
+  store_id?: string | null
+  store_name?: string | null
+  collected_at: string
+  detail: CollectedDetailPayload
+  published_stores: PublishedStoreSummary[]
+}
+
+export interface CollectRecordsListResponse {
+  total: number
+  limit: number
+  offset: number
+  items: CollectedItemSummary[]
+}
+
+export interface PublishPreviewResponse {
+  collected_item_id: string
+  store_id: string
+  store_name: string
+  target_platform: string
+  endpoint_mode: string
+  passed_filters: boolean
+  filter_reasons: string[]
+  dropped_sku_paths: string[]
+  applied_fixes: Array<Record<string, unknown>>
+  fix_warnings: string[]
+  goods_state: Record<string, unknown>
+  payload: Record<string, unknown>
+  validation?: {
+    ok?: boolean
+    errors?: Array<{ code: string; path: string }>
+    warnings?: Array<{ code: string; path: string }>
+  } | null
+}
+
+export interface PublishExecuteResponse {
+  collected_item_id: string
+  results: PublishRecordOut[]
+  published_stores: PublishedStoreSummary[]
+}
+
+export interface MissingCategoryProp {
+  name: string
+  label: string
+  field: string
+  reason: 'choose_required' | 'required_empty' | 'override_not_in_options' | 'override_unknown_field' | string
+  options: Array<{ text: string; value: string | number }>
+  multiple: boolean
+}
+
+export interface WarehousePrepareRequest {
+  collected_item_id: string
+  store_id: string
+}
+
+export interface WarehousePrepareResponse {
+  store_id: string
+  source_item_id: string
+  title: string
+  category_id: string
+  sku_count: number
+  image_count: number
+  freight_template: string
+  freight_options: string[]
+  ship_from: string
+  weight_kg: string
+  dispatch_time: string
+  record_id: string
+}
+
+export interface WarehouseExecuteRequest {
+  collected_item_id: string
+  store_id: string
+  freight_template: string
+}
+
+export interface WarehouseExecuteResponse {
+  status: string
+  record_id: string
+  updated_at?: string
+  target_item_id?: string | null
+  message: string
+}

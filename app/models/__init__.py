@@ -3,6 +3,7 @@ from app.models.api_token import ApiToken
 from app.models.app_settings import AppSettings
 from app.models.browser_session import BrowserSession
 from app.models.chat_bot import ChatBot
+from app.models.collect_publish import CollectedItem, PublishRecord
 from app.models.custom_mcp_server import CustomMcpServer
 from app.models.email_account import EmailAccount
 from app.models.event import Event
@@ -17,6 +18,7 @@ from app.models.schedule import Schedule
 from app.models.schedule_state import ScheduleState
 from app.models.screenshot import Screenshot
 from app.models.store import Store
+from app.models.store_category_props import StoreCategoryProps
 from app.models.store_email_link import StoreEmailLink
 from app.models.sync_state import SyncState
 from app.models.task import Task
@@ -53,5 +55,8 @@ _all_models = [
     Main34Item,
     Main34Candidate,
     Main34Writeback,
+    CollectedItem,
+    PublishRecord,
     CustomMcpServer,
+    StoreCategoryProps,
 ]

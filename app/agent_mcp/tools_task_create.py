@@ -74,6 +74,13 @@ from app.schemas.task import TaskCreate
                     "owner's default profile."
                 ),
             },
+            'model': {
+                'type': ['string', 'null'],
+                'description': (
+                    'Model ID to run on the chosen profile instead of '
+                    'its default model. Omit to use the profile default.'
+                ),
+            },
             'platform': {'type': ['string', 'null']},
             'country': {'type': ['string', 'null']},
             'attachments': {
@@ -138,6 +145,7 @@ async def create_task(ctx: McpContext, args: dict) -> dict:
         store_id=args.get('store_id') or None,
         plan_mode=args.get('plan_mode'),
         profile_id=args.get('profile_id') or None,
+        model=args.get('model') or None,
         platform=args.get('platform') or None,
         country=args.get('country') or None,
         defer_start=bool(uploads),
@@ -200,5 +208,6 @@ async def create_task(ctx: McpContext, args: dict) -> dict:
         'store_id': task.store_id,
         'plan_mode': task.plan_mode,
         'ai_profile_id': task.ai_profile_id,
+        'ai_model': task.ai_model,
         'attachments': attached,
     }

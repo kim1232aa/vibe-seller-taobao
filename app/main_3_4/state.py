@@ -89,6 +89,9 @@ ALLOWED_TRANSITIONS: dict[
         WorkbenchItemStatus.AI_REJECTED,
     }),
     WorkbenchItemStatus.AI_REVIEWING: frozenset({
+        # Re-entering review is idempotent: recovery re-opens an item whose
+        # review never finished, so the remaining slots can actually be judged.
+        WorkbenchItemStatus.AI_REVIEWING,
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
         WorkbenchItemStatus.AI_REJECTED,
     }),
@@ -140,6 +143,8 @@ ALLOWED_TRANSITIONS: dict[
     WorkbenchItemStatus.DONE: frozenset({
         WorkbenchItemStatus.MISSING_3_4,
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        # Read-only re-verification of an already published item.
+        WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.DONE,
     }),
     WorkbenchItemStatus.SKIPPED: frozenset({

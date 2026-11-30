@@ -15,6 +15,9 @@ from app.main_3_4.review import (
 from app.main_3_4.writeback import DEFAULT_MANUAL_UPLOAD_URL
 from app.text_utils import SafeStr
 
+ShelfStatusLiteral = Literal['on_sale', 'in_stock', 'delisted']
+ScanModeLiteral = Literal['auto', 'mtop', 'cdp']
+
 
 class ScanItemInput(BaseModel):
     item_id: SafeStr = Field(min_length=1)
@@ -22,10 +25,14 @@ class ScanItemInput(BaseModel):
     source_images: list[Any] = Field(default_factory=list)
     current_3_4_images: list[Any] = Field(default_factory=list)
     slot_occupancy: list[dict[str, Any]] | None = None
+    shelf_status: ShelfStatusLiteral | None = None
 
 
 class ScanRequest(BaseModel):
     items: list[ScanItemInput] = Field(default_factory=list)
+    mode: ScanModeLiteral = 'auto'
+    start_page: int = Field(default=1, ge=1)
+    resume: bool = False
 
 
 class AttachCandidateRequest(BaseModel):
@@ -40,29 +47,45 @@ class AttachCandidateRequest(BaseModel):
 
 class AIReviewRequest(BaseModel):
     candidate_id: SafeStr | None = None
-    auto_retry: bool = False
+    auto_retry: bool = True
+    # Must be one of VERIFIED_REVIEW_MODEL_IDS (validated in the route).
+    review_model: SafeStr | None = None
+    # Review only these slots; omitted means every active slot.
+    slot_indices: list[int] | None = Field(default=None, min_length=1)
 
 
 AIModeLiteral = Literal['outpaint', 'full_image', 'crop_recomposite']
+TargetAspectLiteral = Literal['3:4', '1:1']
 
 
 class GenerateRequest(BaseModel):
+    slot_indices: list[int] | None = None
+    borrow_source_slot: int | None = None
+    reference_slots: list[int] | None = None
+    target_aspect: TargetAspectLiteral | None = None
     generation_method: Literal['extend', 'ai'] | None = None
     generation_methods: dict[str, Literal['extend', 'ai']] | None = None
     ai_mode: AIModeLiteral | None = None
     ai_modes: dict[str, AIModeLiteral] | None = None
     ai_model: SafeStr | None = None
+    prompt_style: Literal['extend', 'white', 'scene', 'auto'] | None = None
+    # Which model writes the brief when prompt_style is 'auto'.
+    prompt_model: SafeStr | None = None
 
 
 class RetryRequest(BaseModel):
     automatic: bool = False
     candidate_ids: list[SafeStr] | None = None
     slot_indices: list[int] | None = None
+    borrow_source_slot: int | None = None
+    reference_slots: list[int] | None = None
+    target_aspect: TargetAspectLiteral | None = None
     generation_method: Literal['extend', 'ai'] | None = None
     generation_methods: dict[str, Literal['extend', 'ai']] | None = None
     ai_mode: AIModeLiteral | None = None
     ai_modes: dict[str, AIModeLiteral] | None = None
     ai_model: SafeStr | None = None
+    prompt_style: Literal['extend', 'white', 'scene', 'auto'] | None = None
 
 
 class HumanReviewRequest(BaseModel):
@@ -91,6 +114,7 @@ class ReadbackUnlockRequestBody(BaseModel):
 class SlotReadbackOut(BaseModel):
     slot_index: int
     matched: bool
+    target_aspect: TargetAspectLiteral = '3:4'
     reason: str | None = None
     expected_url: str | None = None
     expected_image_id: str | None = None
@@ -104,6 +128,7 @@ class SlotReadbackOut(BaseModel):
 class ManualFallbackSlotOut(BaseModel):
     slot_index: int
     candidate_id: str
+    target_aspect: TargetAspectLiteral = '3:4'
     filename: str
     source_index: int
     source_image_url: str | None = None
@@ -122,6 +147,7 @@ class CandidateOut(BaseModel):
     generation_note: str | None = None
     risk: str | None = None
     retry_count: int = 0
+    target_aspect: TargetAspectLiteral = '3:4'
     width: int | None = None
     height: int | None = None
     size_bytes: int | None = None
@@ -136,6 +162,7 @@ class SlotStateOut(BaseModel):
     slot_index: int
     qianniu_image_url: str | None = None
     candidate: CandidateOut | None = None
+    square_candidate: CandidateOut | None = None
     state: Literal['filled_on_qianniu', 'candidate', 'empty', 'no_source']
     source_image_url: str | None = None
     retry_count: int = 0
@@ -218,6 +245,7 @@ class WorkbenchItemOut(BaseModel):
     source_images: list[Any]
     current_3_4_images: list[Any]
     slot_occupancy_known: bool = False
+    shelf_status: str | None = None
     status: str
     auto_retry_count: int
     max_auto_retries: int
@@ -235,8 +263,11 @@ class WorkbenchListResponse(BaseModel):
     store_id: str
     supported: bool
     platforms: list[str]
+    batch_jobs_supported: bool = False
     last_scanned_at: str | None
     counts: dict[str, int]
+    total: int = 0
+    shelf_counts: dict[str, int] = Field(default_factory=dict)
     items: list[WorkbenchItemOut]
 
 
@@ -247,7 +278,12 @@ class ScanResponse(BaseModel):
     gate_resolution: str
     detail: str | None = None
     last_scanned_at: str | None = None
+    last_completed_page: int | None = None
+    next_page: int | None = None
+    total_items: int | None = None
+    persisted_count: int = 0
     counts: dict[str, int]
+    shelf_counts: dict[str, int] = Field(default_factory=dict)
     items: list[WorkbenchItemOut]
 
 
@@ -279,6 +315,7 @@ class WritebackPlanSlotOut(BaseModel):
     download_url: str
     source_index: int | None = None
     source_image_url: str | None = None
+    target_aspect: TargetAspectLiteral = '3:4'
 
 
 class WritebackPlanResponse(BaseModel):

@@ -36,6 +36,7 @@ DEFAULT_ALL_SUCAI_URL = (
 EXPECTED_TD_COUNT = 5
 MAX_MAIN_3_4_SLOTS = 5
 THUMBNAIL_SUFFIX_320_WEBP = '_320x320q80_.webp'
+VALID_SHELF_STATUSES = frozenset({'on_sale', 'in_stock', 'delisted'})
 
 
 class ScanErrorCode(StrEnum):
@@ -43,6 +44,9 @@ class ScanErrorCode(StrEnum):
 
     LOGIN_REQUIRED = 'LOGIN_REQUIRED'
     PAGE_SHAPE_UNEXPECTED = 'PAGE_SHAPE_UNEXPECTED'
+    HUMAN_REQUIRED = 'HUMAN_REQUIRED'
+    MTOP_ERROR = 'MTOP_ERROR'
+    SDK_UNAVAILABLE = 'SDK_UNAVAILABLE'
 
 
 class ScanError(Exception):
@@ -136,6 +140,7 @@ class ScannedWorkbenchItem:
     status: str
     anomalies: list[str] = field(default_factory=list)
     slot_occupancy: list[ScannedSlotOccupancy] = field(default_factory=list)
+    shelf_status: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +151,7 @@ class ScannedWorkbenchItem:
                 img.to_dict() for img in self.current_3_4_images
             ]),
             'slot_occupancy': [s.to_dict() for s in self.slot_occupancy],
+            'shelf_status': self.shelf_status,
             'status': self.status,
             'empty_slot_count': self.empty_slot_count,
             'anomalies': list(self.anomalies),
@@ -166,6 +172,7 @@ class ScannedWorkbenchItem:
                 if self.slot_occupancy
                 else None
             ),
+            'shelf_status': self.shelf_status,
             'status': self.status,
         }
 

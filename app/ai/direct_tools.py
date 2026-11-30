@@ -574,8 +574,15 @@ def endpoint_for(protocol: str, env: dict) -> Endpoint:
 
 def api_settings(
     profile_id: str,
+    model_override: str | None = None,
 ) -> tuple[str, Endpoint, Endpoint | None, float]:
     env = ProfileManager.get_env_for_profile(profile_id)
+    if model_override is not None:
+        env = {
+            **env,
+            'ANTHROPIC_MODEL': model_override,
+            'OPENAI_MODEL': model_override,
+        }
     profile = ProfileManager.get_profile(profile_id) or {}
     api_format = profile.get('api_format') or 'auto'
     if api_format not in ('auto', 'anthropic', 'openai'):

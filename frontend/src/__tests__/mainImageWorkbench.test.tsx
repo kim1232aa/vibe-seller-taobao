@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { I18nextProvider } from 'react-i18next'
 import i18n from 'i18next'
 import { initReactI18next } from 'react-i18next'
@@ -11,7 +11,7 @@ import { MainImageWorkbench } from '../views/MainImageWorkbench'
 import { makeStore } from '../test/factories'
 import { createDraftStore } from '../lib/draftStore'
 import { main34Api } from '../api'
-import type { Main34Item, WorkbenchListResponse } from '../types'
+import type { CandidateOut, Main34Item, WorkbenchListResponse } from '../types'
 
 // Setup i18n instance for testing
 const testI18n = i18n.createInstance()
@@ -61,13 +61,12 @@ const BASE_TASKSVIEW_PROPS: TasksViewProps = {
   setSelectedTask: vi.fn(),
   setTasks: vi.fn(),
   selectAnswer: vi.fn(),
+  setAnswer: vi.fn(),
   toggleOtherInput: vi.fn(),
   setOtherAnswer: vi.fn(),
   submitAllAnswers: vi.fn(),
   submitImageDecision: vi.fn(),
   profiles: [],
-  selectedProfileId: 'default',
-  setSelectedProfileId: vi.fn(),
   setEditingProfile: vi.fn(),
   setShowProfileModal: vi.fn(),
   questionBannerRef: { current: null },
@@ -111,6 +110,7 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -459,8 +459,12 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
 
     await waitFor(() => {
       expect(writebackSpy).toHaveBeenCalledWith('tb-3', 'item-999', { candidate_id: 'cand-999' })
-      // Visible banner appears from gate.detail
-      expect(screen.getByText('Qianniu slider captcha requires manual intervention')).toBeInTheDocument()
+      // Visible error banner appears from gate.detail (never weak info style)
+      const bannerEl = screen.getByText('Qianniu slider captcha requires manual intervention').closest('div')!
+      expect(bannerEl).toBeInTheDocument()
+      expect(bannerEl.className).toContain('bg-red-50')
+      expect(bannerEl.className).toContain('text-red-800')
+      expect(bannerEl.className).not.toContain('bg-indigo-50')
     })
 
     // Must be rendered as "待补图" status badge
@@ -474,5 +478,516 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
     // Manual intervention links must be present
     expect(screen.getByText('下载图片')).toBeInTheDocument()
     expect(screen.getByText('打开千牛页面')).toBeInTheDocument()
+  })
+
+  it('handleWriteback sends only candidate_ids for multi-slot approvals, uses candidate_id for single approval, and shows error banner default text when gate.detail is empty', async () => {
+    const makeCand = (id: string, slotIndex: number, approved: boolean): CandidateOut => ({
+      candidate_id: id,
+      item_id: 'item-multi',
+      task_id: null,
+      image_path: `/tasks/t/${id}.jpg`,
+      prompt_version: 'v1',
+      model: 'pillow',
+      reference_images: [`https://example.com/src_${slotIndex}.jpg`],
+      ai_review: { verdict: 'pass', reasons: [] },
+      human_review: approved ? { decision: 'approve' } : { decision: 'reject' },
+      download_url: `/api/stores/tb-wb/main-3-4/candidates/${id}/download`,
+      created_at: new Date().toISOString(),
+      slot_index: slotIndex,
+      source_index: slotIndex,
+    })
+
+    const multiStore = makeStore({ id: 'tb-wb-multi', name: 'TB Multi WB', platforms: ['taobao'] })
+    const c1 = makeCand('cand-m1', 1, true)
+    const c2 = makeCand('cand-m2', 2, true)
+    const c3 = makeCand('cand-m3', 3, true)
+    const supersededSquare: CandidateOut = { ...makeCand('cand-square-3', 3, true), target_aspect: '1:1' }
+    const multiItem: Main34Item = {
+      id: 'row-multi',
+      store_id: 'tb-wb-multi',
+      item_id: 'item-multi',
+      title: '多格写回测试款',
+      source_images: ['https://example.com/s1.jpg', 'https://example.com/s2.jpg', 'https://example.com/s3.jpg'],
+      current_3_4_images: [],
+      status: 'pending_writeback',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: c1,
+      candidates: [c1, c2, c3, supersededSquare],
+      latest_writeback: null,
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-wb-multi',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_writeback: 1 },
+      items: [multiItem],
+    })
+    const writebackSpy = vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      gate: {
+        code: 'RISK_VERIFICATION',
+        resolution: 'human_required',
+        detail: '',
+      },
+      manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai',
+      writeback: null,
+      item: multiItem,
+    })
+
+    const { unmount } = render(wrap(<MainImageWorkbench store={multiStore} />))
+    await waitFor(() => expect(screen.getByTestId('action-writeback-btn')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('action-writeback-btn'))
+
+    await waitFor(() => {
+      expect(writebackSpy).toHaveBeenCalledTimes(1)
+    })
+    const multiBody = writebackSpy.mock.calls[0][2]
+    expect(multiBody).toEqual({ candidate_ids: ['cand-m1', 'cand-m2', 'cand-m3'] })
+    expect(Object.prototype.hasOwnProperty.call(multiBody, 'candidate_id')).toBe(false)
+
+    const fallbackBanner = await screen.findByText('千牛要求人工验证，本次未写入，请处理后再点一次')
+    const bannerDiv = fallbackBanner.closest('div')!
+    expect(bannerDiv.className).toContain('bg-red-50')
+    expect(bannerDiv.className).not.toContain('bg-indigo-50')
+
+    unmount()
+    vi.restoreAllMocks()
+
+    // Single approved candidate (alongside a rejected one) sends only candidate_id of the approved slot
+    const singleStore = makeStore({ id: 'tb-wb-single', name: 'TB Single WB', platforms: ['taobao'] })
+    const s1Rejected = makeCand('cand-s1-rej', 1, false)
+    const s2Approved = { ...makeCand('cand-s2-ok', 2, true), item_id: 'item-single' }
+    const singleItem: Main34Item = {
+      ...multiItem,
+      id: 'row-single',
+      store_id: 'tb-wb-single',
+      item_id: 'item-single',
+      title: '单格已批准测试款',
+      latest_candidate: s1Rejected,
+      candidates: [s1Rejected, s2Approved],
+    }
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-wb-single',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_writeback: 1 },
+      items: [singleItem],
+    })
+    const singleWritebackSpy = vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'resolved',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai',
+      writeback: null,
+      item: singleItem,
+    })
+
+    render(wrap(<MainImageWorkbench store={singleStore} />))
+    await waitFor(() => expect(screen.getByTestId('action-writeback-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('action-writeback-btn'))
+
+    await waitFor(() => {
+      expect(singleWritebackSpy).toHaveBeenCalledTimes(1)
+    })
+    const singleBody = singleWritebackSpy.mock.calls[0][2]
+    expect(singleBody).toEqual({ candidate_id: 'cand-s2-ok' })
+    expect(Object.prototype.hasOwnProperty.call(singleBody, 'candidate_ids')).toBe(false)
+  })
+
+  it('approving all slots inside HumanReviewModal syncs reviewState.item so clicking modal writeback sends all approved candidate_ids', async () => {
+    const store = makeStore({ id: 'tb-modal-wb', name: 'TB Modal WB', platforms: ['taobao'] })
+    const makeCand = (id: string, slotIndex: number, approved: boolean): CandidateOut => ({
+      candidate_id: id,
+      item_id: 'item-modal-1',
+      task_id: null,
+      image_path: `/tasks/t/${id}.jpg`,
+      prompt_version: 'v1',
+      model: 'pillow',
+      reference_images: [`https://example.com/src_${slotIndex}.jpg`],
+      ai_review: { verdict: 'pass', reasons: [] },
+      human_review: approved ? { decision: 'approve' } : null,
+      download_url: `/api/stores/tb-modal-wb/main-3-4/candidates/${id}/download`,
+      created_at: new Date().toISOString(),
+      slot_index: slotIndex,
+      source_index: slotIndex,
+    })
+
+    const c1Approved = makeCand('cand-1', 1, true)
+    const c2Pending = makeCand('cand-2', 2, false)
+    const c3Pending = makeCand('cand-3', 3, false)
+
+    const initialItem: Main34Item = {
+      id: 'row-modal-1',
+      store_id: 'tb-modal-wb',
+      item_id: 'item-modal-1',
+      title: '弹窗全部确认后直接落位测试款',
+      source_images: ['https://example.com/1.jpg', 'https://example.com/2.jpg', 'https://example.com/3.jpg'],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: c1Approved,
+      candidates: [c1Approved, c2Pending, c3Pending],
+      slot_states: [
+        { slot_index: 1, qianniu_image_url: null, candidate: c1Approved, state: 'candidate' },
+        { slot_index: 2, qianniu_image_url: null, candidate: c2Pending, state: 'candidate' },
+        { slot_index: 3, qianniu_image_url: null, candidate: c3Pending, state: 'candidate' },
+        { slot_index: 4, qianniu_image_url: null, candidate: null, state: 'no_source' },
+        { slot_index: 5, qianniu_image_url: null, candidate: null, state: 'no_source' },
+      ],
+      latest_writeback: null,
+    }
+
+    const c2Approved = makeCand('cand-2', 2, true)
+    const c3Approved = makeCand('cand-3', 3, true)
+    const updatedItem: Main34Item = {
+      ...initialItem,
+      status: 'pending_writeback',
+      candidates: [c1Approved, c2Approved, c3Approved],
+      slot_states: [
+        { slot_index: 1, qianniu_image_url: null, candidate: c1Approved, state: 'candidate' },
+        { slot_index: 2, qianniu_image_url: null, candidate: c2Approved, state: 'candidate' },
+        { slot_index: 3, qianniu_image_url: null, candidate: c3Approved, state: 'candidate' },
+        { slot_index: 4, qianniu_image_url: null, candidate: null, state: 'no_source' },
+        { slot_index: 5, qianniu_image_url: null, candidate: null, state: 'no_source' },
+      ],
+    }
+
+    // Keep getItems returning initialItem so the test specifically proves
+    // submitHumanDecision -> patchItemInList(updated) refreshes reviewState.item.
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-modal-wb',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_human_review: 1, pending_writeback: 0 },
+      items: [initialItem],
+    })
+    const reviewSpy = vi.spyOn(main34Api, 'submitHumanReview').mockResolvedValue(updatedItem)
+    const writebackSpy = vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'resolved',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      manual_upload_url: 'https://myseller.taobao.com/home.htm/SellManage/all_sucai',
+      writeback: null,
+      item: updatedItem,
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => expect(screen.getByTestId('action-review-btn')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('action-review-btn'))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByTestId('modal-writeback-btn')).toBeNull()
+
+    fireEvent.click(within(dialog).getByTestId('approve-all-slots-btn'))
+
+    await waitFor(() => {
+      expect(reviewSpy).toHaveBeenCalledWith(
+        'tb-modal-wb',
+        'item-modal-1',
+        expect.objectContaining({
+          decision: 'approve',
+          candidate_ids: ['cand-2', 'cand-3'],
+        }),
+      )
+      expect(within(dialog).getByTestId('modal-writeback-btn')).not.toBeDisabled()
+    })
+
+    fireEvent.click(within(dialog).getByTestId('modal-writeback-btn'))
+
+    await waitFor(() => {
+      expect(writebackSpy).toHaveBeenCalledTimes(1)
+    })
+    const sentBody = writebackSpy.mock.calls[0][2]
+    expect(sentBody).toEqual({ candidate_ids: ['cand-1', 'cand-2', 'cand-3'] })
+    expect(Object.prototype.hasOwnProperty.call(sentBody, 'candidate_id')).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each([[false, true], [true, true], [false, false]])('reviews visible 1:1 candidates (occupied %s, AI reviewed %s)', async (squareOccupied, reviewed) => {
+    const store = makeStore({ id: 'tb-modal-sq', name: 'TB Modal SQ', platforms: ['taobao'] })
+    const makeCand = (
+      id: string, slotIndex: number, aspect: '1:1' | '3:4', approved: boolean,
+    ): CandidateOut => ({
+      candidate_id: id,
+      item_id: 'item-modal-sq',
+      task_id: null,
+      image_path: `/tasks/t/${id}.jpg`,
+      prompt_version: 'v1',
+      model: 'pillow',
+      reference_images: [`https://example.com/src_${slotIndex}.jpg`],
+      ai_review: { verdict: 'pass', reasons: [] },
+      human_review: approved ? { decision: 'approve' } : null,
+      download_url: `/api/stores/tb-modal-sq/main-3-4/candidates/${id}/download`,
+      created_at: new Date().toISOString(),
+      slot_index: slotIndex,
+      source_index: slotIndex,
+      target_aspect: aspect,
+    })
+    const c34 = makeCand('cand-34-5', 5, '3:4', false)
+    const c11 = makeCand('cand-11-5', 5, '1:1', false)
+    c11.generation_method = 'ai'
+    if (!reviewed) c11.ai_review = null
+    const filled = (i: number) => ({
+      slot_index: i, qianniu_image_url: `https://example.com/q${i}.jpg`,
+      candidate: null, state: 'filled_on_qianniu' as const,
+    })
+    const initialItem: Main34Item = {
+      id: 'row-modal-sq',
+      store_id: 'tb-modal-sq',
+      item_id: 'item-modal-sq',
+      title: '双比例全部确认测试款',
+      source_images: [
+        'https://example.com/1.jpg', 'https://example.com/2.jpg',
+        'https://example.com/3.jpg', 'https://example.com/4.jpg',
+      ],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: c34,
+      candidates: [c34, c11],
+      slot_states: [
+        filled(1), filled(2), filled(3), filled(4),
+        { slot_index: 5, qianniu_image_url: null, candidate: c34, square_candidate: c11, state: 'candidate' },
+      ],
+      latest_writeback: null,
+    }
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-modal-sq',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_human_review: 1, pending_writeback: 0 },
+      items: [initialItem],
+    })
+    if (squareOccupied) initialItem.source_images.push('https://example.com/existing-square-5.jpg')
+    const reviewSpy = vi.spyOn(main34Api, 'submitHumanReview').mockResolvedValue({
+      ...initialItem, status: 'pending_writeback',
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => expect(screen.getByTestId('action-review-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('action-review-btn'))
+    const dialog = await screen.findByRole('dialog')
+    const preview = within(dialog).queryByRole('img', { name: '第 5 格 1:1 候选图' })
+    if (squareOccupied) expect(preview).not.toBeInTheDocument()
+    else expect(preview).toHaveAttribute('src', expect.stringContaining('cand-11-5'))
+    fireEvent.click(within(dialog).getByTestId('approve-all-slots-btn'))
+
+    await waitFor(() => {
+      expect(reviewSpy).toHaveBeenCalledWith(
+        'tb-modal-sq',
+        'item-modal-sq',
+        expect.objectContaining({
+          decision: 'approve',
+          candidate_ids: squareOccupied || !reviewed ? ['cand-34-5'] : expect.arrayContaining(['cand-34-5', 'cand-11-5']),
+        }),
+      )
+    })
+  })
+
+  it('the manual challenge button opens the challenge page and polls until it is cleared', async () => {
+    const store = makeStore({ id: 'tb-9', name: 'TB Store 9', platforms: ['taobao'] })
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-9',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: null,
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+        done: 0,
+      },
+      items: [],
+    })
+    const openSpy = vi
+      .spyOn(main34Api, 'openChallenge')
+      .mockResolvedValue({ opened: true })
+    const statusSpy = vi
+      .spyOn(main34Api, 'challengeStatus')
+      .mockResolvedValueOnce({ challenged: true, cleared: false })
+      .mockResolvedValueOnce({ challenged: false, cleared: true })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    const button = await screen.findByRole('button', { name: '过验证' })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(button)
+      })
+
+      expect(openSpy).toHaveBeenCalledWith('tb-9')
+      expect(
+        screen.getByText('已打开验证页，请在浏览器里拖动滑块，我会自动检测结果'),
+      ).toBeInTheDocument()
+      expect(button).toBeDisabled()
+      expect(button).toHaveTextContent('等待滑块…')
+      expect(statusSpy).not.toHaveBeenCalled()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(statusSpy).toHaveBeenCalledTimes(1)
+      expect(screen.queryByText('验证已通过，可以重试上传')).toBeNull()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(statusSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('验证已通过，可以重试上传')).toBeInTheDocument()
+      expect(button).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports when there is no challenge instead of starting a poll', async () => {
+    const store = makeStore({ id: 'tb-9b', name: 'TB Store 9B', platforms: ['taobao'] })
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-9b',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: null,
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+        done: 0,
+      },
+      items: [],
+    })
+    const openSpy = vi
+      .spyOn(main34Api, 'openChallenge')
+      .mockResolvedValue({ opened: false, reason: null })
+    const statusSpy = vi.spyOn(main34Api, 'challengeStatus')
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    const button = await screen.findByRole('button', { name: '过验证' })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(button)
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+
+      expect(openSpy).toHaveBeenCalledWith('tb-9b')
+      expect(statusSpy).not.toHaveBeenCalled()
+      expect(screen.getByText('当前页面没有验证挑战')).toBeInTheDocument()
+      expect(button).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up after about two minutes and invites another click', async () => {
+    const store = makeStore({ id: 'tb-9c', name: 'TB Store 9C', platforms: ['taobao'] })
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-9c',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: null,
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+        done: 0,
+      },
+      items: [],
+    })
+    vi.spyOn(main34Api, 'openChallenge').mockResolvedValue({ opened: true })
+    const statusSpy = vi
+      .spyOn(main34Api, 'challengeStatus')
+      .mockResolvedValue({ challenged: true, cleared: false })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    const button = await screen.findByRole('button', { name: '过验证' })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(button)
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * 40 * 1000)
+      })
+
+      expect(statusSpy).toHaveBeenCalledTimes(40)
+      expect(screen.getByText('还没检测到通过，可以再点一次')).toBeInTheDocument()
+      expect(button).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('the AI prompt style offers three choices and marks the picked one', async () => {
+    const store = makeStore({ id: 'tb-10', name: 'TB Store 10', platforms: ['taobao'] })
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-10',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: null,
+      counts: {
+        missing_3_4: 0,
+        generating: 0,
+        ai_rejected: 0,
+        pending_human_review: 0,
+        pending_writeback: 0,
+        readback_failed: 0,
+        done: 0,
+      },
+      items: [],
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+
+    fireEvent.change(screen.getByTestId('generation-method-select'), {
+      target: { value: 'ai' },
+    })
+
+    expect(await screen.findByTestId('prompt-style-extend')).toBeInTheDocument()
+    expect(screen.getByTestId('prompt-style-white')).toBeInTheDocument()
+    expect(screen.getByTestId('prompt-style-scene')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('prompt-style-white'))
+    expect(screen.getByTestId('prompt-style-white').className).toContain('bg-indigo-600')
+    expect(screen.getByTestId('prompt-style-extend').className).not.toContain('bg-indigo-600')
   })
 })

@@ -14,6 +14,7 @@ from app.browser import aux_browser, idle_sweep
 from app.browser.idle_sweep import sweep_idle_browsers
 from app.browser.manager import WEB_BROWSER_SLUG, browser_manager
 from app.env_options import Options
+from app.models.store import Store
 from app.task_states import TaskStatus
 
 pytestmark = pytest.mark.unit
@@ -44,7 +45,7 @@ def env(monkeypatch):
     async def _bindings():
         return env_state['hold_ids'], env_state['nostore']
 
-    env_state = {'hold_ids': set(), 'nostore': False}
+    env_state = {'hold_ids': set(), 'nostore': False, 'stores': {}}
     monkeypatch.setattr(idle_sweep, '_live_task_bindings', _bindings)
 
     async def _stop_session(store, db):
@@ -67,10 +68,11 @@ def env(monkeypatch):
 
     monkeypatch.setattr(idle_sweep, '_stop_web', _stop_web)
 
-    # Store lookup: any id resolves to a stub store.
     class _FakeDB:
         async def get(self, _model, key):
-            return mock.Mock(id=key, name=f'store-{key}')
+            if key in env_state['stores']:
+                return env_state['stores'][key]
+            return Store(id=key, name=f'store-{key}', platforms='["amazon"]')
 
         async def __aenter__(self):
             return self
@@ -97,6 +99,32 @@ class TestSweepGuards:
         _add_store_browser('s1', _FakeProxy())
         assert await sweep_idle_browsers() == 1
         assert stopped['stores'] == ['s1']
+
+    @pytest.mark.parametrize(
+        'platforms, platform_countries',
+        [
+            ('["taobao"]', None),
+            ('["amazon"]', '{"tmall":["CN"]}'),
+        ],
+    )
+    async def test_idle_seller_main_browser_stays_open(
+        self, env, platforms, platform_countries
+    ):
+        state, stopped = env
+        state['stores']['seller'] = Store(
+            id='seller',
+            name='seller',
+            platforms=platforms,
+            platform_countries=platform_countries,
+        )
+        _add_store_browser('seller', _FakeProxy())
+        _add_store_browser('other', _FakeProxy())
+        aux_browser._backends['seller'] = _FakeBackend(_FakeProxy())
+
+        assert await sweep_idle_browsers() == 2
+        assert stopped['stores'] == ['other']
+        assert stopped['aux'] == ['seller']
+        assert 'seller' in browser_manager._active_sessions
 
     async def test_live_task_holds_browser(self, env):
         state, stopped = env

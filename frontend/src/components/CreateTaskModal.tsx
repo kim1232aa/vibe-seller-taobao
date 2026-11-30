@@ -1,6 +1,7 @@
 import { useRef, useCallback, useState, type DragEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { PendingFile, Store } from '../types'
+import type { PendingFile, Profile, Store } from '../types'
+import { TaskModelPicker, type TaskAISelection, type TaskModelPresets } from './TaskModelPicker'
 import { usePasteFiles } from '../hooks/usePasteFiles'
 import { formatUploadLimit, getMaxUploadSize } from '../uploadLimits'
 import { uuid } from '../uuid'
@@ -45,16 +46,22 @@ interface CreateTaskModalProps {
   storeName: string | undefined
   selectedStore: Store | null
   onClose: () => void
+  profiles?: Profile[]
+  defaultProfileId?: string
+  modelPresets?: TaskModelPresets
   /** One prompt box: `title` is always '' and the server derives it
    *  from `description` (app/task_title.py). */
-  onSubmit: (title: string, description: string, files: PendingFile[], platform?: string, country?: string) => Promise<void>
+  onSubmit: (title: string, description: string, files: PendingFile[], platform?: string, country?: string, ai?: TaskAISelection) => Promise<void>
 }
 
-export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit }: CreateTaskModalProps) {
+export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit, profiles, defaultProfileId = 'default', modelPresets }: CreateTaskModalProps) {
   const { t } = useTranslation()
   const [modalPrompt, setModalPrompt] = useState('')
   const [modalFiles, setModalFiles] = useState<PendingFile[]>([])
   const [modalCreating, setModalCreating] = useState(false)
+  const [aiDraft, setAiDraft] = useState<TaskAISelection>()
+  const [submitError, setSubmitError] = useState('')
+  const ai = aiDraft ?? { profileId: defaultProfileId, model: null }
   const [selectedPlatform, setSelectedPlatform] = useState('')
   const [selectedCountry, setSelectedCountry] = useState('')
   const [dragOver, setDragOver] = useState(false)
@@ -142,9 +149,16 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
   const handleSubmit = async () => {
     if (!modalPrompt.trim() || modalCreating) return
     setModalCreating(true)
+    setSubmitError('')
     try {
-      await onSubmit('', modalPrompt.trim(), modalFiles, selectedPlatform || undefined, selectedCountry || undefined)
+      await onSubmit(
+        '', modalPrompt.trim(), modalFiles, selectedPlatform || undefined,
+        selectedCountry || undefined,
+        aiDraft ? { ...ai, model: ai.model?.trim() || null } : undefined,
+      )
       handleClose()
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : t('common.error'))
     } finally {
       setModalCreating(false)
     }
@@ -189,6 +203,8 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
             />
             <p className="text-xs text-gray-400 mt-1">{t('tasks.promptHint')}</p>
           </div>
+          {profiles && <TaskModelPicker profiles={profiles} presets={modelPresets} selection={ai} onChange={setAiDraft} disabled={modalCreating} />}
+          {submitError && <p role="alert" className="text-sm text-red-600">{submitError}</p>}
           {selectedStore && selectedStore.platform_countries && Object.keys(selectedStore.platform_countries).length > 0 && (
             <div className="flex gap-3">
               <div className="flex-1">

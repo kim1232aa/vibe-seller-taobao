@@ -62,8 +62,11 @@ export function applyUploadedCandidateToItem(
     slot_index: candidate.slot_index ?? slotIndex,
     generation_method: candidate.generation_method ?? 'upload',
   }
+  const targetAspect = normalizedCand.target_aspect === '1:1' ? '1:1' : '3:4'
   const existingCands = Array.isArray(item.candidates)
-    ? item.candidates.filter((c, idx) => inferCandidateSlotIndex(c, idx) !== slotIndex)
+    ? item.candidates.filter((c, idx) =>
+        inferCandidateSlotIndex(c, idx) !== slotIndex ||
+        (c.target_aspect === '1:1' ? '1:1' : '3:4') !== targetAspect)
     : []
   const nextCandidates = [...existingCands, normalizedCand].sort(
     (a, b) => inferCandidateSlotIndex(a, 0) - inferCandidateSlotIndex(b, 0),
@@ -72,10 +75,23 @@ export function applyUploadedCandidateToItem(
   const baseSlots = resolveItemSlots(item)
   const nextSlotStates: SlotStateOut[] = baseSlots.map(s => {
     if (s.slotIndex === slotIndex) {
+      if (targetAspect === '1:1') {
+        return {
+          slot_index: slotIndex,
+          qianniu_image_url: s.qianniuImageUrl,
+          candidate: s.candidate,
+          square_candidate: normalizedCand,
+          state: s.state === 'unverified' ? 'filled_on_qianniu' : s.state,
+          source_image_url: s.sourceUrl,
+          retry_count: s.candidate?.retry_count ?? 0,
+          verified: s.state === 'unverified' ? false : s.state === 'filled_on_qianniu' ? true : undefined,
+        }
+      }
       return {
         slot_index: slotIndex,
         qianniu_image_url: null,
         candidate: normalizedCand,
+        square_candidate: s.squareCandidate,
         state: 'candidate',
         source_image_url: s.sourceUrl,
         retry_count: normalizedCand.retry_count ?? 0,
@@ -85,8 +101,9 @@ export function applyUploadedCandidateToItem(
       slot_index: s.slotIndex,
       qianniu_image_url: s.qianniuImageUrl,
       candidate: s.candidate,
+      square_candidate: s.squareCandidate,
       state: s.state === 'unverified' ? 'filled_on_qianniu' : s.state,
-      source_image_url: s.sourceUrl,
+      source_image_url: s.referenceUrl,
       retry_count: s.candidate?.retry_count ?? 0,
       verified: s.state === 'unverified' ? false : s.state === 'filled_on_qianniu' ? true : undefined,
     }
@@ -147,7 +164,10 @@ async function readImageDimensions(file: File): Promise<{ width: number; height:
   }
 }
 
-export async function precheckImageFile(file: File): Promise<LocalPrecheckResult> {
+export async function precheckImageFile(
+  file: File,
+  targetAspect: '1:1' | '3:4' = '3:4',
+): Promise<LocalPrecheckResult> {
   const issues: LocalPrecheckIssue[] = []
   const lowerName = (file.name || '').toLowerCase()
   const extMatch = /\.([a-z0-9]+)$/.exec(lowerName)
@@ -168,13 +188,15 @@ export async function precheckImageFile(file: File): Promise<LocalPrecheckResult
     issues.push({ code: 'decode', params: {} })
   } else {
     const ratio = dims.width / dims.height
-    if (Math.abs(ratio - TARGET_3_4_RATIO) > ASPECT_3_4_TOLERANCE) {
+    const targetRatio = targetAspect === '1:1' ? 1 : TARGET_3_4_RATIO
+    if (Math.abs(ratio - targetRatio) > ASPECT_3_4_TOLERANCE) {
       issues.push({
         code: 'aspect',
         params: { width: dims.width, height: dims.height, ratio: ratio.toFixed(2) },
       })
     }
-    if (dims.width < MIN_SLOT_WIDTH || dims.height < MIN_SLOT_HEIGHT) {
+    const minHeight = targetAspect === '1:1' ? MIN_SLOT_WIDTH : MIN_SLOT_HEIGHT
+    if (dims.width < MIN_SLOT_WIDTH || dims.height < minHeight) {
       issues.push({
         code: 'dimensions',
         params: { width: dims.width, height: dims.height },

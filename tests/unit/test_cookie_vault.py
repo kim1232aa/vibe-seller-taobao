@@ -106,6 +106,15 @@ async def test_vault_rejects_plaintext_tampered_and_transplanted_records(
             await cookie_vault.load(store, spec)
 
 
+async def test_empty_snapshot_keeps_existing_login(cookie_vault, tmp_path):
+    store = tmp_path / 'store-one'
+    spec = platform_of('taobao')
+    saved = cookie(name='cookie2', value='example-session')
+    assert await cookie_vault.save(store, spec, [saved]) == 1
+    assert await cookie_vault.save(store, spec, []) == 0
+    assert await cookie_vault.load(store, spec) == [saved]
+
+
 async def test_cookie_profile_must_be_strictly_inside_root(
     cookie_vault, tmp_path
 ):
@@ -739,3 +748,44 @@ async def test_macos_can_verify_own_process_socket_without_system_wide_socket_ta
         await ownership.port_ownership(8891, tmp_path, platform='darwin')
         == 'mine'
     )
+
+
+def test_partitioned_string_key_is_kept_and_normalized():
+    """A bare origin ``partitionKey`` must not drop the cookie.
+
+    Chrome reports a cookie partitioned by a top-level site as the origin
+    string, and Taobao's ``_m_h5_tk`` mtop token ships that way. Treating
+    it as unparseable silently removed the signing token the HTTP writeback
+    channel needs, which surfaced only as ``session_unavailable``.
+    """
+    from app.browser import cookie_vault, taobao_auth
+
+    spec = taobao_auth.platform_of('taobao', 'seller')
+    asserted = [
+        {
+            'name': '_m_h5_tk',
+            'domain': '.taobao.com',
+            'path': '/',
+            'value': 'tok',
+            'expires': -1,
+            'partitionKey': 'https://taobao.com',
+            '_crHasCrossSiteAncestor': False,
+        },
+        {
+            'name': 'opaque_one',
+            'domain': '.taobao.com',
+            'path': '/',
+            'value': 'skip',
+            'partitionKey': 'https://example.com',
+            'partitionKeyOpaque': True,
+        },
+    ]
+    kept = cookie_vault._filtered(asserted, spec)
+    names = {c['name'] for c in kept}
+    assert '_m_h5_tk' in names
+    assert 'opaque_one' not in names
+    token = next(c for c in kept if c['name'] == '_m_h5_tk')
+    assert token['partitionKey'] == {
+        'topLevelSite': 'https://taobao.com',
+        'hasCrossSiteAncestor': False,
+    }

@@ -295,16 +295,29 @@ def _filtered(cookies: Iterable[Cookie], spec: PlatformSpec) -> list[dict]:
         if type(port) is int and -1 <= port <= 65535:
             valid['sourcePort'] = port
         if (partition := cookie.get('partitionKey')) is not None:
-            if not (
+            if isinstance(partition, str) and partition.strip():
+                # Chrome returns ``partitionKey`` for a cookie partitioned by a
+                # top-level site as the bare origin string (e.g.
+                # ``https://taobao.com``). Taobao's ``_m_h5_tk`` mtop token is
+                # exactly such a cookie; dropping it silently removed the only
+                # signing token the HTTP writeback channel needs.
+                valid['partitionKey'] = {
+                    'topLevelSite': partition,
+                    'hasCrossSiteAncestor': bool(
+                        cookie.get('_crHasCrossSiteAncestor')
+                    ),
+                }
+            elif not (
                 isinstance(partition, dict)
                 and isinstance(partition.get('topLevelSite'), str)
                 and isinstance(partition.get('hasCrossSiteAncestor'), bool)
             ):
                 continue
-            valid['partitionKey'] = {
-                'topLevelSite': partition['topLevelSite'],
-                'hasCrossSiteAncestor': partition['hasCrossSiteAncestor'],
-            }
+            else:
+                valid['partitionKey'] = {
+                    'topLevelSite': partition['topLevelSite'],
+                    'hasCrossSiteAncestor': partition['hasCrossSiteAncestor'],
+                }
         kept.append(valid)
     return kept
 

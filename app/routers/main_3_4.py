@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 import json
 import re
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
 from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
+from app.main_3_4.item_claims import claim_item
+from app.main_3_4.scan_transport import apply_item_filters, build_shelf_counts
 from app.main_3_4.schemas import (
     AttachCandidateRequest,
     GateOut,
@@ -26,6 +30,7 @@ from app.main_3_4.schemas import (
     WritebackActionResponse,
     WritebackRequestBody,
 )
+from app.main_3_4.slot_state import can_approve_candidate
 from app.main_3_4.state import (
     RetryLimitExceededError,
     StateTransitionError,
@@ -38,13 +43,16 @@ from app.main_3_4.state import (
 from app.main_3_4.wiring import (
     ApprovedCandidatesResolutionError,
     ApprovedCandidatesResolverFn,
+    apply_readback_images,
     archive_url,
     build_action_response,
     build_slot_targets,
     candidate_slot_index,
     extract_expected_slots_from_wb,
     get_approved_candidates_resolver as get_approved_candidates_resolver,
+    get_browser_manager as get_browser_manager,
     get_candidate_generator as get_candidate_generator,
+    get_mtop_scan_transport as get_mtop_scan_transport,
     get_scan_driver as get_scan_driver,
     get_source_fetcher as get_source_fetcher,
     get_vision_reviewer as get_vision_reviewer,
@@ -57,7 +65,6 @@ from app.main_3_4.wiring import (
     resolve_target_candidates,
     select_readback_writeback,
     serialize_after_snapshot,
-    snapshot_to_slot_occupancy_json,
 )
 from app.main_3_4.writeback import (
     AutomaticReuploadForbiddenError,
@@ -76,6 +83,9 @@ from app.models.main_3_4 import (
 )
 from app.models.user import User
 from app.routers.main_3_4_actions import actions_router
+from app.routers.main_3_4_batch import batch_router
+from app.routers.main_3_4_materials import materials_router
+from app.routers.main_3_4_stuck import stuck_router
 from app.routers.main_3_4_upload import upload_router
 from app.taobao_publish.submit_contract import GateResolution
 from app.uploads import serve_file
@@ -85,49 +95,78 @@ router = APIRouter(
     tags=['main-3-4'],
 )
 router.include_router(actions_router)
+router.include_router(batch_router)
+router.include_router(materials_router)
+router.include_router(stuck_router)
 router.include_router(upload_router)
+
+_writeback_locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(
+    asyncio.Lock
+)
+
+
+@asynccontextmanager
+async def _one_writeback_at_a_time(store_id: str, item_id: str):
+    """Serialize writeback per item; a second concurrent request gets 409."""
+    lock = _writeback_locks[(store_id, item_id)]
+    if lock.locked():
+        raise HTTPException(
+            status_code=409, detail='已有写回在进行，请勿重复提交'
+        )
+    async with lock:
+        yield
+
+
+async def _claim_writeback_item(
+    store_id: str, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    await repo.require_taobao_store(db, store_id)
+    item = await repo.find_item(db, store_id, item_id)
+    stack = AsyncExitStack()
+    try:
+        await stack.enter_async_context(
+            _one_writeback_at_a_time(store_id, item.item_id)
+        )
+        stack.enter_context(claim_item(store_id, item.id))
+        await db.refresh(item)
+        yield item
+    finally:
+        await stack.aclose()
 
 
 @router.get('/items', response_model=WorkbenchListResponse)
 async def list_workbench_items(
     store_id: str,
     status: str | None = Query(None),
+    shelf_status: str | None = Query(None),
     q: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
-    """List workbench items with optional status/search filter and counts."""
+    """List workbench items with optional status/shelf/search filter & total."""
     store = await repo.require_store(db, store_id)
     platforms = repo.store_platforms(store)
     supported = repo.is_supported_store(store)
     counts = await repo.build_counts(db, store_id)
+    shelf_counts = await build_shelf_counts(db, store_id)
 
-    stmt = select(Main34Item).where(Main34Item.store_id == store_id)
-    if status:
-        valid_statuses = {s.value for s in WorkbenchItemStatus}
-        if status not in valid_statuses:
-            raise HTTPException(
-                status_code=400, detail=f'Invalid status filter: {status}'
-            )
-        stmt = stmt.where(Main34Item.status == status)
-    if q and q.strip():
-        needle = f'%{q.strip()}%'
-        stmt = stmt.where(
-            Main34Item.title.ilike(needle) | Main34Item.item_id.ilike(needle)
-        )
-
+    stmt = apply_item_filters(
+        select(Main34Item).where(Main34Item.store_id == store_id),
+        status=status,
+        shelf_status=shelf_status,
+        q=q,
+    )
+    total = int(
+        (
+            await db.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+    )
+    order = (Main34Item.updated_at.desc(), Main34Item.item_id.asc())
     rows = list(
         (
-            await db.execute(
-                stmt
-                .order_by(
-                    Main34Item.updated_at.desc(), Main34Item.item_id.asc()
-                )
-                .offset(offset)
-                .limit(limit)
-            )
+            await db.execute(stmt.order_by(*order).offset(offset).limit(limit))
         ).scalars()
     )
     last_scanned_at = (
@@ -141,13 +180,15 @@ async def list_workbench_items(
             .limit(1)
         )
     ).scalar_one_or_none()
-
     return WorkbenchListResponse(
         store_id=store_id,
         supported=supported,
         platforms=platforms,
+        batch_jobs_supported=supported,
         last_scanned_at=last_scanned_at,
         counts=counts,
+        total=total,
+        shelf_counts=shelf_counts,
         items=await repo.hydrate_items(db, rows),
     )
 
@@ -192,6 +233,7 @@ async def attach_candidate(
         workbench_item_id=item.id,
         store_id=store_id,
         item_id=item.item_id,
+        slot_index=body.slot_index,
         task_id=body.task_id,
         image_path=image_path,
         prompt_version=body.prompt_version,
@@ -225,7 +267,7 @@ async def download_approved_candidates_archive(
         get_approved_candidates_resolver
     ),
 ):
-    """Download a ZIP of human-approved 3:4 candidates named 1_<itemId>_<n>.jpg."""
+    """Download the human-approved candidates for both main-image aspects."""
     await repo.require_taobao_store(db, store_id)
     item = await repo.find_item(db, store_id, item_id)
     try:
@@ -273,10 +315,10 @@ async def request_writeback(
     resolve_approved: ApprovedCandidatesResolverFn = Depends(
         get_approved_candidates_resolver
     ),
+    item: Main34Item = Depends(_claim_writeback_item),
 ):
     """Request multi-slot writeback through the verified gate; defaults to HUMAN_REQUIRED."""
     store = await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
     try:
         candidates = await resolve_target_candidates(
             db,
@@ -313,6 +355,11 @@ async def request_writeback(
             item=item_out,
         )
 
+    active = await repo.active_candidates_for_item(db, item.id)
+    active_ids = {candidate.candidate_id for candidate in active}
+    if any(candidate.candidate_id not in active_ids for candidate in candidates):
+        raise HTTPException(409, '候选图已被替换，请刷新并确认最新图片。')
+
     slot_targets, manual_slots = build_slot_targets(store_id, item, candidates)
     primary = next(
         (
@@ -329,6 +376,8 @@ async def request_writeback(
 
     snap = multi_candidate_snapshot(item, candidates)
     recorded_occ, occ_missing = parse_item_slot_occupancy(item)
+    if snap.human_decision and any(not can_approve_candidate(c) for c in candidates):
+        raise HTTPException(409, '本次写回包含尚未通过 AI 审核的候选图。')
     if contract.channel == 'http':
         if _user.role == AI_BOT_ROLE:
             raise HTTPException(
@@ -424,17 +473,7 @@ async def request_writeback(
         outcome.readback_status == ReadbackStatus.MATCHED
         and outcome.after_snapshot is not None
     ):
-        item.current_3_4_images = json.dumps(
-            [
-                img.model_dump(mode='json')
-                for img in outcome.after_snapshot.images_3_4
-            ],
-            ensure_ascii=False,
-        )
-        if hasattr(item, 'slot_occupancy'):
-            item.slot_occupancy = snapshot_to_slot_occupancy_json(
-                outcome.after_snapshot
-            )
+        apply_readback_images(item, outcome.after_snapshot)
 
     await db.commit()
     await db.refresh(item)
@@ -598,17 +637,7 @@ async def request_readback(
             outcome.readback_status == ReadbackStatus.MATCHED
             and outcome.after_snapshot is not None
         ):
-            item.current_3_4_images = json.dumps(
-                [
-                    img.model_dump(mode='json')
-                    for img in outcome.after_snapshot.images_3_4
-                ],
-                ensure_ascii=False,
-            )
-            if hasattr(item, 'slot_occupancy'):
-                item.slot_occupancy = snapshot_to_slot_occupancy_json(
-                    outcome.after_snapshot
-                )
+            apply_readback_images(item, outcome.after_snapshot)
         await db.commit()
         await db.refresh(item)
         await db.refresh(wb)

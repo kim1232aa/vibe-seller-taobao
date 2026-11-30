@@ -100,6 +100,7 @@ function renderRow(
             actionLoading={false}
             onGenerateOrRetry={vi.fn()}
             onRetrySlot={vi.fn()}
+            onResetItem={vi.fn()}
             onViewReason={vi.fn()}
             onOpenReview={vi.fn()}
             onOpenLightbox={opts.onOpenLightbox ?? vi.fn()}

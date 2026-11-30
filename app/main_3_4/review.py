@@ -88,6 +88,7 @@ class VisionReviewInput(BaseModel):
     slot_index: int | None = None
     generation_method: str | None = None
     strict_text_check: bool = False
+    target_aspect: str = '3:4'
 
 
 class VisionReviewOutcome(BaseModel):
@@ -130,6 +131,7 @@ def check_image_bytes(
     max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
+    expected_aspect: ImageAspect = ImageAspect.PORTRAIT,
 ) -> DeterministicCheckResult:
     """Run layer-1 deterministic validation on raw image bytes."""
     size_bytes = len(data)
@@ -179,12 +181,18 @@ def check_image_bytes(
         )
 
     aspect = image_aspect(decoded.width, decoded.height, tolerance)
-    if aspect == ImageAspect.SQUARE:
-        reasons.append('square_aspect_for_3_4_slot')
-    elif aspect != ImageAspect.PORTRAIT:
-        reasons.append('wrong_aspect_ratio')
+    if expected_aspect == ImageAspect.SQUARE:
+        if aspect != ImageAspect.SQUARE:
+            reasons.append('wrong_aspect_ratio')
+        min_w, min_h = MIN_WIDTH, MIN_WIDTH
+    else:
+        if aspect == ImageAspect.SQUARE:
+            reasons.append('square_aspect_for_3_4_slot')
+        elif aspect != ImageAspect.PORTRAIT:
+            reasons.append('wrong_aspect_ratio')
+        min_w, min_h = MIN_WIDTH, MIN_HEIGHT
 
-    if decoded.width < MIN_WIDTH or decoded.height < MIN_HEIGHT:
+    if decoded.width < min_w or decoded.height < min_h:
         reasons.append('undersized_image')
 
     if decoded.is_blank:
@@ -208,6 +216,7 @@ def check_image_file(
     max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
+    expected_aspect: ImageAspect = ImageAspect.PORTRAIT,
 ) -> DeterministicCheckResult:
     """Read *path* and run layer-1 deterministic image checks."""
     file_path = Path(path)
@@ -225,6 +234,7 @@ def check_image_file(
         max_bytes=max_bytes,
         tolerance=tolerance,
         solid_tolerance=solid_tolerance,
+        expected_aspect=expected_aspect,
     )
 
 
@@ -457,17 +467,22 @@ async def run_ai_review(
     slot_index: int | None = None,
     generation_method: str | None = None,
     strict_text_check: bool = False,
+    target_aspect: str = '3:4',
     max_bytes: int = DEFAULT_MAX_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
 ) -> AIReviewResult:
     """Execute deterministic checks first, then vision review if they pass."""
+    expected_aspect = (
+        ImageAspect.SQUARE if target_aspect == '1:1' else ImageAspect.PORTRAIT
+    )
     deterministic = await asyncio.to_thread(
         check_image_file,
         image_path,
         max_bytes=max_bytes,
         tolerance=tolerance,
         solid_tolerance=solid_tolerance,
+        expected_aspect=expected_aspect,
     )
     if not deterministic.ok:
         return AIReviewResult(
@@ -485,6 +500,7 @@ async def run_ai_review(
             slot_index=slot_index,
             generation_method=generation_method,
             strict_text_check=strict_text_check,
+            target_aspect=target_aspect,
         ),
         reviewer=reviewer,
     )

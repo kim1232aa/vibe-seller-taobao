@@ -96,7 +96,9 @@ def attached_file_line(path: str, model: str | None) -> str:
 
 
 def chat_attachment_lines(
-    profile_id: str | None, attachments: list[dict]
+    profile_id: str | None,
+    attachments: list[dict],
+    model_override: str | None = None,
 ) -> tuple[str, str | None]:
     """``(agent lines, notice)`` for a chat message's promoted files.
 
@@ -104,7 +106,7 @@ def chat_attachment_lines(
     """
     if not attachments:
         return '', None
-    model = profile_model(profile_id)
+    model = model_override or profile_model(profile_id)
     lines = '\n'.join(
         attached_file_line(a['abs_path'], model) for a in attachments
     )

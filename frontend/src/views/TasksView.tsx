@@ -17,6 +17,7 @@ import { ScheduleDetailView } from '../components/ScheduleDetailView'
 import { EditScheduleModal } from '../components/EditScheduleModal'
 import { SubtaskList } from '../components/SubtaskList'
 import { MobileMenuButton } from '../components/MobileMenuButton'
+import { TaskModelPicker, type TaskAISelection, type TaskModelPresets } from '../components/TaskModelPicker'
 import { getUI, hasProgressingTask } from '../taskStates'
 import type { Task, TaskStep, AgentMessage, TodoItem, AuthUser, Profile, Schedule, Store, ConversationItem, StagedAttachment } from '../types'
 import { TaskUsageMeter } from '../components/TaskUsageMeter'
@@ -26,6 +27,7 @@ import {
   MainImageWorkbenchGuide,
   StoreMainImageWorkbenchPane,
 } from '../components/mainImageWorkbenchGuide/MainImageWorkbenchGuide'
+import { CollectItemPane } from '../components/collect/CollectItemPane'
 import {
   formatTasksDate as formatDate,
   useTasksViewNavigation,
@@ -61,7 +63,9 @@ export interface TasksViewProps {
   chatAttachments: StagedAttachment[]
   setChatAttachments: React.Dispatch<React.SetStateAction<StagedAttachment[]>>
   debugMode: boolean; setDebugMode: React.Dispatch<React.SetStateAction<boolean>>
-  profiles: Profile[]; selectedProfileId: string; setSelectedProfileId: (id: string) => void
+  profiles: Profile[]
+  taskAI?: TaskAISelection; onTaskAIChange?: (selection: TaskAISelection) => void
+  taskModelPresets?: TaskModelPresets
   currentUser: AuthUser; showAllTasks: boolean
   openCreateModal: () => void; selectTask: (task: Task) => void
   stopAgent: () => Promise<void> | void; retryTask: (taskId: string) => Promise<void> | void
@@ -115,8 +119,9 @@ export function TasksView({
   debugMode,
   setDebugMode,
   profiles,
-  selectedProfileId,
-  setSelectedProfileId,
+  taskAI,
+  onTaskAIChange,
+  taskModelPresets,
   currentUser,
   showAllTasks,
   openCreateModal,
@@ -231,13 +236,19 @@ export function TasksView({
 
   const onetimeTasks = tasks.filter(task => !task.schedule_id)
 
+  const [selectedCollectRecordId, setSelectedCollectRecordId] = useState<string | null>(null)
+  const [collectRefreshTick, setCollectRefreshTick] = useState(0)
+
   const {
     isTaobaoOrTmall,
     isMainImageTab,
+    isCollectTab,
     setIsMainImageTabSelected,
+    setIsCollectTabSelected,
     onSelectOnetime,
     onSelectScheduled,
     onSelectMainImage,
+    onSelectCollect,
   } = useTasksViewNavigation({
     selectedStore,
     taskSubTab,
@@ -255,12 +266,13 @@ export function TasksView({
   const openingTask = taskLoad && (selectedTask?.id !== taskLoad.taskId || taskLoad.error != null) ? taskLoad : null
   // The header is up; its transcript is still on the way.
   const loadingTranscript = !!taskLoad && !openingTask
-  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask || (isMainImageTab && isTaobaoOrTmall))
+  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask || (isMainImageTab && isTaobaoOrTmall) || (isCollectTab && isTaobaoOrTmall))
   const onMobileBack = () => {
     // The opening / failed-to-open pane is route state: leave the route.
     if (openingTask) onLeaveTaskLoad?.()
     else if (selectedTask) setSelectedTask(null)
     else if (isMainImageTab) setIsMainImageTabSelected(false)
+    else if (isCollectTab) setIsCollectTabSelected(false)
     // A schedule detail is route state too: leave to ITS scope's list.
     else closeSchedule()
   }
@@ -295,15 +307,30 @@ export function TasksView({
                 onSelectOnetime={onSelectOnetime}
                 onSelectScheduled={onSelectScheduled}
                 onSelectMainImage={onSelectMainImage}
+                onSelectCollect={onSelectCollect}
+                isCollectTab={isCollectTab}
               />
             </div>
-            {showAllTasks && !isMainImageTab && taskSubTab === 'onetime' && (
+            {showAllTasks && !isMainImageTab && !isCollectTab && taskSubTab === 'onetime' && (
               <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 text-[11px] leading-snug text-amber-900">
                 {t('tasks.allStoresHint')}
               </div>
             )}
             <div className="flex-1 overflow-y-auto">
-              {isMainImageTab && isTaobaoOrTmall && selectedStore ? (
+              {isCollectTab && isTaobaoOrTmall ? (
+                <CollectItemPane
+                  mode="sidebar"
+                  stores={stores}
+                  selectedStore={selectedStore}
+                  selectedRecordId={selectedCollectRecordId}
+                  onSelectRecordId={setSelectedCollectRecordId}
+                  refreshTick={collectRefreshTick}
+                  onCollected={(recordId) => {
+                    setSelectedCollectRecordId(recordId)
+                    setCollectRefreshTick(c => c + 1)
+                  }}
+                />
+              ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
                 <MainImageWorkbenchGuide />
               ) : taskSubTab === 'onetime' ? (
                 tasksLoading ? (
@@ -396,6 +423,21 @@ export function TasksView({
         )}
         {openingTask ? (
           <TaskOpenState error={openingTask.error} onRetry={onRetryTaskLoad} />
+        ) : isCollectTab && isTaobaoOrTmall ? (
+          <CollectItemPane
+            mode="detail"
+            stores={stores}
+            selectedStore={selectedStore}
+            selectedRecordId={selectedCollectRecordId}
+            onSelectRecordId={setSelectedCollectRecordId}
+            refreshTick={collectRefreshTick}
+            onCollected={(recordId) => {
+              setSelectedCollectRecordId(recordId)
+              setCollectRefreshTick(c => c + 1)
+            }}
+            onRecordUpdated={() => setCollectRefreshTick(c => c + 1)}
+            onClose={() => setIsCollectTabSelected(false)}
+          />
         ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
           <StoreMainImageWorkbenchPane
             selectedStore={selectedStore}
@@ -656,36 +698,14 @@ export function TasksView({
             {/* Fixed footer */}
             <div className="bg-white border-t border-gray-200 px-4 sm:px-6 py-3">
               <div className="w-full space-y-2">
-              {/* Profile selector + Debug toggle row */}
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg">
-                  <svg className="w-3.5 h-3.5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 3.104v5.714a2.25 2.25 0 01-.659 1.591L5 14.5M9.75 3.104c-.251.023-.501.05-.75.082m.75-.082a24.301 24.301 0 014.5 0m0 0v5.714c0 .597.237 1.17.659 1.591L19.8 15.3M14.25 3.104c.251.023.501.05.75.082M19.8 15.3l-1.57.393A9.065 9.065 0 0112 15a9.065 9.065 0 00-6.23.693L5 14.5m14.8.8l1.402 1.402c1.232 1.232.65 3.318-1.067 3.611A48.309 48.309 0 0112 21c-2.773 0-5.491-.235-8.135-.687-1.718-.293-2.3-2.379-1.067-3.61L5 14.5" /></svg>
-                  <select
-                    value={selectedProfileId}
-                    onChange={e => setSelectedProfileId(e.target.value)}
-                    className="text-xs bg-transparent border-none outline-none cursor-pointer text-gray-700 pr-4 appearance-none"
-                    style={{ backgroundImage: 'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%239ca3af\' stroke-width=\'2\'%3E%3Cpath d=\'M6 9l6 6 6-6\'/%3E%3C/svg%3E")', backgroundRepeat: 'no-repeat', backgroundPosition: 'right 0 center' }}
-                  >
-                    {[...profiles].sort((a, b) => {
-                      const def = currentUser?.default_profile_id || 'default'
-                      if (a.id === def) return -1
-                      if (b.id === def) return 1
-                      return 0
-                    }).map(p => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </select>
-                </div>
-                {(() => {
-                  const taskProfile = selectedTask.ai_profile_id || 'default'
-                  const userDefault = currentUser?.default_profile_id || 'default'
-                  const isLegacyMatch = taskProfile === 'default' && selectedProfileId === userDefault
-                  return taskProfile !== selectedProfileId && !isLegacyMatch ? (
-                    <span className="text-xs text-amber-600">
-                      {t('chat.profileMismatch', { current: profiles.find(p => p.id === taskProfile)?.name || taskProfile })}
-                    </span>
-                  ) : null
-                })()}
+                {taskAI && onTaskAIChange && (
+                  <TaskModelPicker profiles={profiles} presets={taskModelPresets} selection={taskAI} onChange={onTaskAIChange} />
+                )}
+                {taskAI && (
+                  taskAI.profileId !== (selectedTask.ai_profile_id || currentUser?.default_profile_id || 'default') ||
+                  (taskAI.model?.trim() || null) !== (selectedTask.ai_model ?? null)
+                ) && <span className="text-xs text-amber-600">{t('chat.taskAIChangeHint')}</span>}
                 <button
                   onClick={() => { setEditingProfile(undefined); setShowProfileModal(true) }}
                   className="text-xs text-gray-400 hover:text-indigo-600"

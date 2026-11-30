@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from random import Random, SystemRandom
+from types import MappingProxyType
 from typing import Generic, Protocol, TypeVar
 from urllib.parse import urlsplit
 
@@ -47,6 +48,50 @@ class ImageEndpoint:
 @dataclass(frozen=True)
 class ImageEndpointConfig:
     routes: Mapping[ImageRoute, ImageEndpoint] = field(default_factory=dict)
+
+
+# Route endpoints recovered from a shipping publisher build. Only the routes
+# with an observed URL are listed; the rest stay unconfigured so callers get a
+# CONFIGURE attempt instead of a guessed endpoint.
+#
+# REGULAR: the stream-upload endpoint and its query are the ones that build
+# posts to, and the ones this project already uses for page-context uploads.
+# Mapping it to route 1 is inferred from the reference route name.
+# WANGPU_DECORATION: one hardcoded storefront endpoint. Its template/form/domain
+# ids are constants of the observed build and may differ per shop, and its field
+# is an 800x800 scene image, not a 3:4 main image.
+# BATCH and MEDIA: the reference build only names these routes; no URL was
+# recovered, so none is invented here.
+STREAM_UPLOAD_PREPARE_URL = (
+    'https://stream-upload.taobao.com/api/upload.api'
+    '?_input_charset=utf-8&appkey=tu&folderId=0'
+    '&picCompress=false&watermark=false'
+)
+
+WANGPU_DECORATION_PREPARE_URL = (
+    'https://sale.taobao.com/dpss/yinhe/upload/uploadImgNew.do'
+    '?templateId=60883&fieldKey=sc_item_img_800_800_scene'
+    '&formDefId=2624410&domainId=777335784595'
+    '&domainType=1001&bizId=5&bizType=22'
+)
+
+EVIDENCED_ROUTE_ENDPOINTS: Mapping[ImageRoute, ImageEndpoint] = (
+    MappingProxyType({
+        ImageRoute.REGULAR: ImageEndpoint(
+            STREAM_UPLOAD_PREPARE_URL,
+            frozenset({'https://stream-upload.taobao.com'}),
+        ),
+        ImageRoute.WANGPU_DECORATION: ImageEndpoint(
+            WANGPU_DECORATION_PREPARE_URL,
+            frozenset({'https://sale.taobao.com'}),
+        ),
+    })
+)
+
+
+def default_endpoints() -> ImageEndpointConfig:
+    """An endpoint table holding only routes whose URL was observed."""
+    return ImageEndpointConfig(dict(EVIDENCED_ROUTE_ENDPOINTS))
 
 
 @dataclass(frozen=True)

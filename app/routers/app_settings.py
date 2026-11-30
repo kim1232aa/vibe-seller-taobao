@@ -21,6 +21,7 @@ from app.scheduler.task_cleanup import (
 )
 from app.telemetry_events import TelemetryEvent
 from app.uploads import MAX_UPLOAD_SIZE
+from app.utils.captcha import set_captcha_auto_solve_env
 from app.utils.timezone import get_server_timezone
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ ALLOWED_KEYS = {
     'default_schedule_timezone',
     'telemetry_enabled',
     'skills_auto_sync_enabled',
+    'captcha_auto_solve',
     TASK_RETENTION_KEY,
 }
 
@@ -55,6 +57,7 @@ def _bucket_setting_value(key: str, value: str):
         'telemetry_enabled',
         'browser_headless',
         'skills_auto_sync_enabled',
+        'captcha_auto_solve',
     }:
         return value == 'true'
     if key == 'max_agent_concurrency':
@@ -108,6 +111,10 @@ async def get_settings(db: AsyncSession = Depends(get_db)):
         # Default: visible (false). Flip to 'true' in Settings → General
         # for server/headless environments.
         settings['browser_headless'] = 'false'
+    if 'captcha_auto_solve' not in settings:
+        # Default: manual (false). Flip to 'true' in Settings → General
+        # to enable automatic slider solving.
+        settings['captcha_auto_solve'] = 'false'
     if 'skills_auto_sync_enabled' not in settings:
         settings['skills_auto_sync_enabled'] = SKILLS_AUTO_SYNC_DEFAULT
     # The browser follows the backend: when the backend is not sending
@@ -143,6 +150,7 @@ async def update_settings(
         'telemetry_enabled',
         'browser_headless',
         'skills_auto_sync_enabled',
+        'captcha_auto_solve',
     }
     int_keys = {'max_agent_concurrency', TASK_RETENTION_KEY}
     # (key, lo, hi) — clamp ranges per int key.
@@ -228,6 +236,12 @@ async def update_settings(
             await kill_aux_daemons()
         except Exception:
             logger.exception('kill_aux_daemons failed')
+
+    # Project captcha_auto_solve onto CAPTCHA_AUTO_SOLVE env so runtime
+    # callers see the new value without a restart.
+    if 'captcha_auto_solve' in body:
+        row = await db.get(AppSettings, 'captcha_auto_solve')
+        set_captcha_auto_solve_env(bool(row and row.value == 'true'))
 
     # Telemetry — one event per accepted setting, with bucketed value.
     for key, value in accepted_settings.items():

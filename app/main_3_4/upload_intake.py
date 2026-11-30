@@ -39,15 +39,13 @@ from app.main_3_4.slot_state import (
     select_active_candidates_by_slot as select_active_candidates_by_slot,
 )
 from app.main_3_4.slot_utils import (
+    candidate_target_aspect as candidate_target_aspect,
     effective_slot_index as effective_slot_index,
     extract_source_url as extract_source_url,
     parse_slot_index_from_path as parse_slot_index_from_path,
 )
 from app.models.store import Store
-from app.taobao_publish.models import (
-    DEFAULT_ASPECT_TOLERANCE,
-    ImageAspect,
-)
+from app.taobao_publish.models import DEFAULT_ASPECT_TOLERANCE, ImageAspect
 from app.uploads import safe_suffix
 
 MAX_UPLOAD_BYTES = VERIFIED_MODAL_MAX_BYTES
@@ -277,6 +275,7 @@ def validate_uploaded_image_bytes(
     max_bytes: int = MAX_UPLOAD_BYTES,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     solid_tolerance: int = 2,
+    target_aspect: ImageAspect = ImageAspect.PORTRAIT,
 ) -> ValidatedUploadImage:
     """Run layer-1 deterministic validation on raw uploaded image bytes.
 
@@ -290,6 +289,7 @@ def validate_uploaded_image_bytes(
         max_bytes=max_bytes,
         tolerance=tolerance,
         solid_tolerance=solid_tolerance,
+        expected_aspect=target_aspect,
     )
     if not det.ok:
         messages: list[str] = []
@@ -322,16 +322,23 @@ def validate_uploaded_image_bytes(
                     f'{0.75 + tolerance:.2f}）'
                 )
             elif code == 'wrong_aspect_ratio':
+                expected = (
+                    '1:1' if target_aspect is ImageAspect.SQUARE else '3:4'
+                )
+                ratio = 1 if target_aspect is ImageAspect.SQUARE else 0.75
                 messages.append(
-                    '图片比例不是 3:4（wrong_aspect_ratio：'
+                    f'图片比例不是 {expected}（wrong_aspect_ratio：'
                     f'实测 {w}×{h}，宽高比 {ratio_text}，'
-                    f'要求 3:4 即 {0.75 - tolerance:.2f}~'
-                    f'{0.75 + tolerance:.2f}）'
+                    f'要求 {expected} 即 {ratio - tolerance:.2f}~'
+                    f'{ratio + tolerance:.2f}）'
                 )
             elif code == 'undersized_image':
+                min_height = (
+                    MIN_WIDTH if target_aspect is ImageAspect.SQUARE else MIN_HEIGHT
+                )
                 messages.append(
                     '图片尺寸不足（undersized_image：'
-                    f'实测 {w}×{h}，要求宽高至少 {MIN_WIDTH}×{MIN_HEIGHT}）'
+                    f'实测 {w}×{h}，要求宽高至少 {MIN_WIDTH}×{min_height}）'
                 )
             elif code == 'blank_or_solid_image':
                 kind = _classify_blank_or_solid(
@@ -414,6 +421,7 @@ def save_uploaded_slot_image(
     image_format: ReviewFormat,
     vibe_seller_dir: Path,
     contain_fn: Callable[[str], Path],
+    target_aspect: ImageAspect = ImageAspect.PORTRAIT,
 ) -> SavedSlotUpload:
     """Write validated bytes atomically under ``main_3_4/<store_slug>/``."""
     clean_item = validate_item_id_segment(item_id)
@@ -433,7 +441,9 @@ def save_uploaded_slot_image(
         )
 
     ext = 'png' if image_format == ReviewFormat.PNG else 'jpg'
-    base_name = candidate_filename(clean_item, valid_slot, ext=ext)
+    base_name = candidate_filename(
+        clean_item, valid_slot, ext=ext, target_aspect=target_aspect
+    )
     target_dir.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(
@@ -524,6 +534,7 @@ def resolve_candidate_out_extras(
         'generation_note': generation_note or meta_note,
         'risk': risk or meta_risk,
         'retry_count': retry_count,
+        'target_aspect': candidate_target_aspect(candidate),
         'width': w if isinstance(w, int) else None,
         'height': h if isinstance(h, int) else None,
         'size_bytes': sz if isinstance(sz, int) else None,

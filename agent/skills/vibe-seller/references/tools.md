@@ -129,6 +129,7 @@ one). The task starts on its own — you do not need to "run" it.
 | `title` | string | A short label for the task list. Either `description` or `title` is required: with no description the title doubles as the instruction, with no title one is derived from the description. |
 | `plan_mode` | bool | Optional. `false` runs straight through; `true` plans first and waits for `review_plan`. **Omit it and the owner's default applies, exactly like the web UI** — and the result echoes the resolved `plan_mode`, so you know which path you are on. See "Choosing plan mode" in SKILL.md. |
 | `profile_id` | string | Optional. Which AI profile runs the task. Omit to use the user's default profile. |
+| `model` | string | Optional. Model ID on the selected profile. Omit to use the profile's default model. |
 | `platform` | string | Optional. Marketplace platform code, for the concurrency rules that keep one browser session per platform. |
 | `country` | string | Optional. Marketplace country code, likewise. |
 | `attachments` | array | Optional. Files for the agent to work on: `[{filename, mime_type, content_base64}]`, each up to 10 MB, types png / jpeg / gif / webp / pdf. They land in the task workspace BEFORE the agent starts — the same upload-then-start chain the web UI's create dialog runs. |

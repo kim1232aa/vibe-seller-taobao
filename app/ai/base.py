@@ -35,6 +35,7 @@ class AIAgentBackend(ABC):
         auto_approve_plan: bool = False,
         store_slug: str | None = None,
         on_start: (Callable[[], Coroutine[Any, Any, bool]] | None) = None,
+        model_override: str | None = None,
     ) -> bool:
         """Start an agent run for a task.
 
@@ -45,6 +46,7 @@ class AIAgentBackend(ABC):
             mode: "execute", "plan_then_execute", or "auto"
             on_event: Optional callback for streaming events
             profile_id: AI profile environment to use
+            model_override: Task-specific model; None uses the profile model
             message_history: Prior conversation for context
             no_store: True if task has no associated store
             resume: Resume previous CLI session if available

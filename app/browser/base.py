@@ -9,6 +9,7 @@ class BrowserSessionInfo:
     cdp_port: int | None = None
     pid: int | None = None
     browser: Any = field(default=None, repr=False)  # Playwright Browser object
+    context: Any = field(default=None, repr=False)  # Playwright BrowserContext
     ws_endpoint: str | None = None
 
 

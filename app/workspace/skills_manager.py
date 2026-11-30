@@ -660,7 +660,9 @@ description: {description}
             )
         else:
             md_dest = root / 'SKILL.md'
-        md_dest.write_text(sanitize_text(skill_md), encoding='utf-8')
+        md_dest.write_text(
+            sanitize_text(skill_md), encoding='utf-8', newline=''
+        )
         for rel, content in payloads.items():
             dest = root / _check_skill_file_path(rel)
             if guard:
@@ -669,7 +671,9 @@ description: {description}
             if isinstance(content, bytes):
                 dest.write_bytes(content)
             else:
-                dest.write_text(sanitize_text(content), encoding='utf-8')
+                dest.write_text(
+                    sanitize_text(content), encoding='utf-8', newline=''
+                )
             if rel in exec_set:
                 dest.chmod(0o755)
 

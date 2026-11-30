@@ -112,6 +112,7 @@ class Task(Base):
     ai_profile_id: Mapped[str | None] = mapped_column(
         String(50), nullable=True, default='default'
     )
+    ai_model: Mapped[str | None] = mapped_column(String, nullable=True)
     # One of app.telemetry_events.TaskSource.
     source: Mapped[str | None] = mapped_column(String, nullable=True)
     # Usage totals across every run, metered per API call

@@ -23,6 +23,7 @@ from app.main_3_4.generator import (
 )
 
 DEFAULT_AI_ASPECT_RATIO = '3:4'
+VALID_TARGET_ASPECTS: tuple[str, ...] = ('3:4', '1:1')
 # Workbench-local default Magpie model. Live Magpie verification (2026-11-24)
 # observed HTTP 502 on global MAGPIE_MODEL_IDS[0] ('auto/MiniMax-Image'), while
 # 'gptfree-pool/gpt-image-2.6' consistently returned genuine 1086x1448 3:4
@@ -64,6 +65,16 @@ _MAX_TITLE_CHARS = 120
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+class PromptStyle(StrEnum):
+    """Which image-to-image brief the workbench sends."""
+
+    EXTEND = 'extend'
+    WHITE = 'white'
+    SCENE = 'scene'
+    # No fixed template: a model reads the original and writes the brief.
+    AUTO = 'auto'
+
+
 class GenerationMethod(StrEnum):
     """Per-slot generation strategy."""
 
@@ -74,10 +85,10 @@ class GenerationMethod(StrEnum):
 class AIMode(StrEnum):
     """How source pixels are handled in AI mode.
 
-    ``OUTPAINT`` (default): keeps the scaled original centered pixel-for-pixel
-    untouched while AI outpaints only the top/bottom background bands.
-    ``FULL_IMAGE`` (opt-in): sends the whole image for full AI generation with
-    explicit text-preservation prompt and risk label.
+    ``OUTPAINT`` (default): keeps the scaled original intact before encoding
+    while AI extends the background above and below it.
+    ``FULL_IMAGE`` (opt-in): redraws the whole image; original text and elements
+    may change even with a preservation prompt.
     ``CROP_RECOMPOSITE`` is kept only as a backwards-compatibility alias for
     ``OUTPAINT``; the legacy 3-strip cut path has been removed.
     """
@@ -198,8 +209,13 @@ class SlotGenerationOptions(BaseModel):
     generation_methods: dict[int, GenerationMethod] = {}
     ai_mode: AIMode = AIMode.OUTPAINT
     ai_modes: dict[int, AIMode] = {}
+    prompt_style: PromptStyle = PromptStyle.EXTEND
     ai_model: str | None = None
     ai_models: dict[int, str] = {}
+    reference_slots: list[int] | None = None
+    target_aspect: str = DEFAULT_AI_ASPECT_RATIO
+    # Model that writes the brief when prompt_style is AUTO (None = default).
+    prompt_model: str | None = None
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None
 
 
@@ -234,49 +250,113 @@ def _clean_title(title: str) -> str:
     return ' '.join((title or '').split())[:_MAX_TITLE_CHARS]
 
 
+# An image-to-image model redraws from the prompt: anything in the source it
+# is not told to keep may not survive. So each brief names what must stay
+# item by item, and existing copy is protected explicitly. "No text" as a
+# Keep everything else in the photo exactly as it is, including the copy the
+# product itself carries: a blanket "no text" instruction deletes the
+# product's own selling points, which is the opposite of what a Taobao 3:4
+# main image needs. The additions are named one by one (price, promotion,
+# brand) so the model cannot read "no new text" as applying to something else.
+_KEEP_EVERYTHING = (
+    'Keep everything else in the photo exactly as it is: the product, its '
+    'shape, colour, print and stitching, AND all existing text, labels, '
+    'badges and selling points, same wording, same place, same colour. '
+    'Do not add any new text, price, promotional wording, brand, logo, '
+    'frame line, watermark or extra product.'
+)
+
+_PROMPT_EXTEND = (
+    'Extend the background above and below the photo, matching the '
+    'existing light, shadow and surface texture so it reads as one '
+    'continuous photo. ' + _KEEP_EVERYTHING
+)
+
+_PROMPT_WHITE = (
+    'Replace only the background with a clean white studio backdrop and a '
+    'soft contact shadow; keep the product straight on and centered where '
+    'it already is. ' + _KEEP_EVERYTHING
+)
+
+_PROMPT_SCENE = (
+    'Replace only the background with warm ivory linen, lit by soft morning '
+    'window light from the left with gentle natural shadows; keep the '
+    'product where it already is in the frame. ' + _KEEP_EVERYTHING
+)
+
+_STYLE_PROMPTS = MappingProxyType({
+    PromptStyle.EXTEND: _PROMPT_EXTEND,
+    PromptStyle.WHITE: _PROMPT_WHITE,
+    PromptStyle.SCENE: _PROMPT_SCENE,
+})
+
+
+def parse_prompt_style(value: PromptStyle | str | None) -> PromptStyle:
+    if value is None:
+        return PromptStyle.EXTEND
+    if isinstance(value, PromptStyle):
+        return value
+    try:
+        return PromptStyle(str(value).strip().lower())
+    except ValueError as exc:
+        raise AIGenerationError(
+            _R.INVALID_REQUEST,
+            f'Invalid prompt_style {value!r}; '
+            'expected extend, white, scene or auto',
+        ) from exc
+
+
 def build_ai_generation_prompt(
     title: str,
     slot_index: int,
     *,
-    ai_mode: str = 'outpaint',
+    ai_mode: str = 'full_image',
+    prompt_style: PromptStyle | str = PromptStyle.EXTEND,
+    target_aspect: str = DEFAULT_AI_ASPECT_RATIO,
+    reference_count: int = 1,
 ) -> str:
-    """Build the Magpie image-generation prompt for slot *slot_index*."""
-    resolved = parse_ai_mode(ai_mode)
+    """Build a short image-to-image brief for slot *slot_index*.
+
+    Image editing models follow one to three sentences best, so the brief
+    names the change and what must stay put; composition constraints belong
+    to the size and mask, not to prose.
+    """
+    del ai_mode, slot_index
+    style = parse_prompt_style(prompt_style)
     clean_title = _clean_title(title)
-
-    if resolved is AIMode.OUTPAINT:
-        title_clause = (
-            f' Product title context: {clean_title}.' if clean_title else ''
-        )
-        return (
-            'This is an e-commerce product main photo that sits in the '
-            'vertical centre of a taller 3:4 canvas. '
-            f'Slot #{slot_index}.{title_clause} '
-            'Keep the whole centre area EXACTLY as it is: do not redraw, '
-            'move, resize, recolour or crop the product, props, or any text. '
-            'Only extend the background OUTWARD into the bands above and '
-            'below, matching the exact background colour, brightness, '
-            'lighting, and surface texture right at the top and bottom edges '
-            '(if the original background is plain solid white or flat solid '
-            'colour, keep the extended bands strictly flat solid colour with '
-            'no added folds, gradients, or shadows) so that it reads as one '
-            'continuous photograph. The new background must contain NO text, '
-            'NO logos, NO extra products, NO people and NO frame lines. '
-            'Output the full vertical 3:4 image.'
-        )
-
-    title_clause = f'商品标题参考：{clean_title}。' if clean_title else ''
-    return (
-        '请基于参考图生成一张 3:4 竖版电商主图。'
-        f'这是第 {slot_index} 张商品主图。{title_clause}'
-        '严格要求：'
-        '1. 输出必须为 3:4 竖版构图；'
-        '2. 必须逐字保留原图上所有文字（包括中文、数字、英文）的原样内容、'
-        '字形、笔画和相对位置，绝不可改写、遗漏、扭曲或重绘成乱码；'
-        '3. 不许改商品本身，严格保持商品的款式、外观、颜色、细节与主体比例，'
-        '禁止商品变形或明显缩小；'
-        '4. 禁止新增任何原图不存在的卖点、价格、促销语、品牌、角标、水印或额外元素。'
+    ref_prefix = (
+        f'All {reference_count} reference images show the same product from '
+        'different angles; preserve every consistent product detail. '
+        if reference_count > 1
+        else ''
     )
+    if parse_target_aspect(target_aspect) == '1:1':
+        if style is PromptStyle.WHITE:
+            lead = (
+                'Create a clean 1:1 square main product photo on a pure white '
+                'studio backdrop with soft contact shadow, showing a clear, '
+                'complementary view of the product. '
+            )
+        elif style is PromptStyle.SCENE:
+            title_part = f'Product: {clean_title}. ' if clean_title else ''
+            lead = (
+                title_part
+                + 'Create a clean 1:1 square main product photo in a warm '
+                'natural lifestyle setting with soft daylight, showing a '
+                'complementary view of the product. '
+            )
+        else:
+            title_part = f'Product: {clean_title}. ' if clean_title else ''
+            lead = (
+                title_part
+                + 'Create a clean 1:1 square main product photo showing a '
+                'well-composed complementary angle or detail of the product, '
+                'matching the reference lighting and surface style. '
+            )
+        return ref_prefix + lead + _KEEP_EVERYTHING
+    if style is PromptStyle.SCENE and clean_title:
+        return f'{ref_prefix}Product: {clean_title}. ' + _STYLE_PROMPTS[style]
+    return ref_prefix + _STYLE_PROMPTS[style]
 
 
 def ai_review_extra_instructions(generation_note: str = '') -> str:
@@ -306,20 +386,38 @@ def ai_review_extra_instructions(generation_note: str = '') -> str:
     return base
 
 
+def parse_target_aspect(value: str | None) -> str:
+    if value is None:
+        return DEFAULT_AI_ASPECT_RATIO
+    cleaned = str(value).strip()
+    if cleaned in VALID_TARGET_ASPECTS:
+        return cleaned
+    raise AIGenerationError(
+        _R.INVALID_REQUEST,
+        f'Invalid target_aspect {value!r}; expected 3:4 or 1:1',
+    )
+
+
 def ai_candidate_filename(
-    item_id: str, slot_index: int = 1, ext: str = 'jpg'
+    item_id: str,
+    slot_index: int = 1,
+    ext: str = 'jpg',
+    *,
+    target_aspect: str = DEFAULT_AI_ASPECT_RATIO,
 ) -> str:
-    """Format AI candidate filename ``1_<itemId>_<n>_ai.jpg``."""
+    """Format AI candidate filename ``1_<itemId>_<n>[_1x1]_ai.jpg``."""
     try:
         base = candidate_filename(item_id, slot_index, ext=ext)
     except GenerationError as exc:
         raise AIGenerationError(
             _R.INVALID_REQUEST, exc.detail, slot_index=slot_index
         ) from exc
+    aspect = parse_target_aspect(target_aspect)
+    tag = '_1x1_ai' if aspect == '1:1' else '_ai'
     stem, dot, suffix = base.rpartition('.')
     if not dot:
-        return f'{base}_ai'
-    return f'{stem}_ai.{suffix}'
+        return f'{base}{tag}'
+    return f'{stem}{tag}.{suffix}'
 
 
 def parse_slot_key(raw_key: str | int) -> int:
@@ -378,9 +476,14 @@ def build_slot_options(
     ai_modes: Mapping[str | int, AIMode | str] | None = None,
     ai_model: str | None = None,
     ai_models: Mapping[str | int, str] | None = None,
+    reference_slots: list[int] | None = None,
+    target_aspect: str | None = None,
+    prompt_style: PromptStyle | str | None = None,
+    prompt_model: str | None = None,
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None,
 ) -> SlotGenerationOptions | None:
     """Validate and pack per-item/per-slot generation options."""
+    resolved_aspect = parse_target_aspect(target_aspect)
     has_any = any((
         generation_method is not None,
         bool(generation_methods),
@@ -388,6 +491,9 @@ def build_slot_options(
         bool(ai_modes),
         ai_model is not None,
         bool(ai_models),
+        bool(reference_slots),
+        resolved_aspect == '1:1',
+        prompt_model is not None,
         ai_generate_fn is not None,
     ))
     if not has_any:
@@ -405,13 +511,31 @@ def build_slot_options(
         if str(v).strip()
     }
     clean_model = (ai_model or '').strip() or None
+    parsed_method = parse_method(generation_method)
+    if resolved_aspect == '1:1':
+        if (
+            generation_method is not None
+            and parsed_method is not GenerationMethod.AI
+        ):
+            raise AIGenerationError(
+                _R.INVALID_REQUEST,
+                'target_aspect=1:1 requires AI generation',
+            )
+        parsed_method = GenerationMethod.AI
+    cleaned_refs: list[int] | None = None
+    if reference_slots is not None:
+        cleaned_refs = [parse_slot_key(slot) for slot in reference_slots]
     return SlotGenerationOptions(
-        generation_method=parse_method(generation_method),
+        generation_method=parsed_method,
         generation_methods=per_slot_methods,
         ai_mode=parse_ai_mode(ai_mode),
         ai_modes=per_slot_modes,
         ai_model=clean_model,
         ai_models=per_slot_models,
+        reference_slots=cleaned_refs,
+        target_aspect=resolved_aspect,
+        prompt_style=parse_prompt_style(prompt_style),
+        prompt_model=(prompt_model or '').strip() or None,
         ai_generate_fn=ai_generate_fn,
     )
 
@@ -427,6 +551,10 @@ def extract_generation_request_kwargs(body: Any) -> dict[str, Any]:
         'ai_mode',
         'ai_modes',
         'ai_model',
+        'reference_slots',
+        'target_aspect',
+        'prompt_style',
+        'prompt_model',
     ):
         val = getattr(body, field, None)
         if val is not None:
@@ -480,6 +608,10 @@ def compute_ai_risk(
     if text_analysis.is_text_heavy:
         risks.append(RISK_TEXT_HEAVY)
     if ai_mode is AIMode.FULL_IMAGE:
+        # Every whole-frame regeneration gets this tag: the ~1-in-5 text
+        # corruption rate is measured on the MODE, not on whether this
+        # particular photo looked like it had copy. The tag is advisory and
+        # drives human review, so under-tagging is worse than over-tagging.
         risks.append(RISK_FULL_IMAGE_TEXT_DISTORTION)
     if seam_color_step_max is not None and seam_color_step_max > seam_threshold:
         risks.append(RISK_VISIBLE_SEAM)
@@ -566,3 +698,37 @@ def format_generation_note(
     if text_analysis is not None:
         payload['text_analysis'] = text_analysis.model_dump(mode='json')
     return json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# AUTO brief: a model reads the original and writes the image-edit brief.
+#
+# The three fixed styles are this workbench's guess at what a product needs.
+# AUTO replaces the guess with the model's own judgement, which is what
+# makes it work across categories (a plain brief works for white underwear
+# and fails for a fabric close-up with big selling-point copy).
+#
+# This constant is the instruction TO that model — never shown to the image
+# model. The model's reply becomes the brief.
+# ---------------------------------------------------------------------------
+
+AUTO_BRIEF_INSTRUCTION = (
+    'You are writing an image-editing brief for a product photo that must '
+    'become a 3:4 Taobao main image.\n'
+    'Step 1: describe what you actually see — the product, and every piece '
+    'of text, label, badge or selling point printed in the image.\n'
+    'Step 2: decide how to reach 3:4. Say only what must change.\n'
+    'Step 3: list what must survive, naming each element from step 1: the '
+    'product (shape, colour, print, stitching, count) and all of its '
+    'existing text — same wording, same position, same colour.\n'
+    'Rules for the brief:\n'
+    '- English, 2 to 4 sentences, plain prose.\n'
+    "- Never ask to remove or rewrite existing text: it is the product's "
+    'own copy. Forbid only NEW text, logos and watermarks.\n'
+    '- If the image has no text at all, say nothing about text.\n'
+    '- Reply with the brief only. No preamble, no quotes, no JSON, no '
+    'markdown.\n'
+    'Do not describe what to keep as "the product as it is" — name the '
+    'parts, because an image model redraws from your words and will drop '
+    'whatever you did not name.'
+)

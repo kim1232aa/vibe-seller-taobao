@@ -23,6 +23,9 @@ src/
     TimezoneSelect.tsx        # Native <select> backed by Intl.supportedValuesOf('timeZone') (no hardcoded list)
     QuestionBanner.tsx        # Agent question card: one pick per question, several for a `multiSelect` one (picks + typed text sent joined, `A, B, text`); once answered it is drawn as the answer card, and only a question replied to in chat instead keeps a summary line
     AttentionBanner.tsx       # ONE top bar for what waits on the user: replies > planner questions > task plans > schedule plans
+    mainImageWorkbench/       # Inventory table, slot actions, reviews, and material pages
+    mainImageWorkbenchGuide/  # Store task tabs, workbench guide, and pane wiring
+    collect/                  # Collection records, item details, and publish controls
     ui/
       StatusBadge.tsx         # Task status pill
       EventStatusBadge.tsx    # Event status pill
@@ -42,7 +45,8 @@ src/
       ToolCallCard.tsx        # ActivityGroup: one summary line per run ("Read notes.md, called the Ads API 2 times"), a live label on the in-flight run ("Running …", "Waiting for your answer"), expanding to purpose-named rows + thoughts; ToolCallLine for a lone call
       ThinkingBlock.tsx       # A lone thought: "Thinking..." + preview while streaming, its first line as narration once finished; WorkingIndicator fallback
   views/
-    TasksView.tsx             # Task list + task detail + agent session
+    TasksView.tsx             # Task list, task detail, agent session, and Taobao/Tmall seller tools
+    MainImageWorkbench.tsx    # 3:4 image inventory, generation, review, and writeback
     EventsView.tsx            # Event list + detail + activities
     WorkspaceView.tsx         # File editor + history viewer
     WorkspaceAssistantView.tsx  # Workspace AI chat interface
@@ -79,6 +83,44 @@ src/
 - **WorkspaceView**: File editor for knowledge/skills files, file history viewer
 - **WorkspaceAssistantView**: AI chat for workspace organization (default when entering Workspace)
 - **SettingsView**: Tabbed settings — Stores, General (cross-cutting defaults: default execution mode [Auto/Review segmented control], task retention, max concurrency, default schedule timezone via `TimezoneSelect`, fanout/single schedule default, telemetry opt-out), AI (backend status + AI profiles), Email (email accounts), Account (auth toggle, profile, password, users), Integrations (API keys first — `ApiTokensPanel.tsx`, personal API keys for external agents: list, mint with a name and expiry [never by default], revoke behind a confirm; the plaintext is shown once, in `ApiTokenCreatedModal.tsx`, next to copy-paste configs for Claude Code / Codex / WorkBuddy / Qoder / Hermes Agent / Pi built by `lib/apiTokenSnippets.ts` — then Google Workspace toggle with prereq check, chat bots (WeCom/DingTalk/Feishu/Slack, `ChatBotSection.tsx` — live platform badge from `/api/chat-bots/platforms`, and a per-platform security section built ONLY from the registry's `security_options`/`security_required`: DingTalk requires at least one of 加签 / 自定义关键词 / IP 地址段, Feishu offers the same three all-optional, WeCom/Slack show none — each ticked option reveals its own field; the edit form holds the server's MASKS for the webhook URL + secret — untouched means keep, typing a new value replaces — and admins get Show/Copy buttons via `SecretReveal.tsx` → `POST /api/secrets/reveal`), Dida365/TickTick, then custom MCP servers — `CustomMcpPanel.tsx`: admins paste a vendor's MCP config and give it a name — required by the panel, any text (「西柚MCP」); the row shows that name and, when it differs, the ASCII key the AI's tool names use (derived from the domain), Save connects first and shows the tool list (a server that does not connect is not saved), and each row has Test / Turn off / Delete; config and connection errors arrive with codes the panel says in the UI language (`customMcp.configErrors.*`, `customMcp.reasons.*`), falling back to the server's sentence; members see the list only). Masked-secret handling is app-wide: the profile modal (`ProfileModal.tsx`) shows masked env keys, sends `profile_id` with the validate probe so untouched keys probe the stored secret, and offers admin reveal; the vision panel, email-account rows and the Ziniao account form (Sidebar) carry the same admin Show/Copy. Each tab's body is a separate `components/settings/*Panel.tsx` component. The `SettingsTab` union type is exported from `SettingsView.tsx` and reused by `App.tsx`; each tab has a URL slug in `lib/route.ts` (`ai` ↔ `aiAgent`); the retired `api-tokens` slug redirects to Integrations, where the API-key card lives.
+
+## Taobao/Tmall seller tools
+
+`TasksView` exposes a **3:4 Main Image** tab and a collection tab (`采集`)
+for a selected Taobao/Tmall store. `components/mainImageWorkbenchGuide/`
+owns tab selection and the workbench guide/pane. These tabs use local view state;
+they are not additional URL routes.
+
+- **3:4 main-image workbench**: `views/MainImageWorkbench.tsx` manages the
+  inventory scan, filters, selection, and single-item or batch operations.
+  `components/mainImageWorkbench/` renders image slots, local uploads,
+  candidate comparisons, human review, and writeback evidence or manual
+  download options. A slot can have a square candidate, a portrait candidate, or both.
+  The square slot menu accepts a local file or generates from the checked original images. Upload prechecks display the requirements for the selected aspect, and server rejections appear beside the affected slot.
+  The review dialog shows each eligible square image and excludes saved candidates for slots that are already occupied. Approval and readback identify both slot and aspect. A single candidate can be reviewed while other slots remain empty. Regenerating a slot keeps the previous image and its review record. Writeback accepts the current candidate version.
+  `QianniuMaterialEntries.tsx` displays saved material and image-test pages
+  and offers an explicit live refresh. The workbench
+  fetches batch snapshots after `main_3_4_batch_progress` notifications from
+  `hooks/useSSE.ts`, or on a timer when SSE is unavailable.
+- **Collect and publish**: `components/collect/CollectItemPane.tsx` collects a
+  product link or ID and shows saved records in the middle pane.
+  `CollectedItemDetailPanel.tsx` renders the selected record with its detail
+  and publish history, and handles target-store selection, listing options,
+  preview, dry run and submission. After loading listing options, users can
+  view and remove individual defaults for the selected store and category.
+  Publish history shows ambiguous receipts for operator review, including the new item ID when supplied. After checking the destination, the operator can confirm the item exists and continue its detail backfill, or confirm that no item was created.
+  `PublishListingSettings.tsx` renders
+  listing and image settings. PC and wireless detail switches apply to the corresponding content in the create request, including prefilled fields. `PublishFilterSettings.tsx` keeps the quick
+  no-SKU, freight, title and price controls while exposing the full evidenced
+  filter set: violation, season, category, brand, seller, description, SKU
+  scope, blacklist, stock, sales, detail-image count and title-English limits.
+  `WarehousePublishPanel.tsx` and
+  `useWarehousePublish.ts` handle the separate prepare/send flow for eligible
+  records and targets. Same-store warehouse copy is eligible only for the
+  collecting Taobao store. Records that lack `collect_store_id` show the reason they are ineligible. Reopening the panel and reading the record restores its pending result. After checking the warehouse, the operator can enter the new listing ID or record that no listing exists. Confirmation updates the ledger without submitting another item.
+
+The API calls are grouped in `api.ts`; see [API routes](api.md) for request
+and response fields.
 
 ## In-app update UI
 

@@ -58,7 +58,7 @@ def _create_scheduler() -> AsyncIOScheduler:
 scheduler = _create_scheduler()
 
 
-def start_scheduler():
+def start_scheduler(*, keepalive_timezone: str | None = None):
     """Start the scheduler. Called during app lifespan."""
     if not scheduler.running:
         scheduler.start()
@@ -73,7 +73,7 @@ def start_scheduler():
     _register_task_cleanup()
     register_install_heartbeat(scheduler)
     register_ai_setup_check(scheduler)
-    register_taobao_keepalive(scheduler)
+    register_taobao_keepalive(scheduler, timezone=keepalive_timezone)
 
 
 def _register_waiting_checker():

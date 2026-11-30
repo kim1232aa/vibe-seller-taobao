@@ -17,6 +17,7 @@ from playwright.async_api import (
 )
 
 from app.browser import taobao_login_flow as login_flow
+from app.utils.captcha import is_captcha_auto_solve_enabled
 
 Cookie = Mapping[str, object]
 CdpSend = Callable[[str, dict], Awaitable[dict]]
@@ -696,7 +697,7 @@ async def autofill_login(
     timeout: float = 10,
     observe_for: float = 6,
     poll_interval: float = 0.2,
-    solve_slider: bool = True,
+    solve_slider: bool | None = None,
     settle_ms: float | None = None,
     sleep: login_flow.Sleep | None = None,
 ) -> LoginAttempt:
@@ -706,7 +707,9 @@ async def autofill_login(
     ``#nc_1_n1z`` slider, drag it to the end, click login again when a drag
     was attempted, then judge the session from cookies and tell bad
     credentials apart from a challenge a human must finish. ``solve_slider``
-    is the owner's switch: ``False`` only detects the slider and hands it
+    defaults to ``None``, which reads
+    :func:`app.utils.captcha.is_captcha_auto_solve_enabled` (``False`` /
+    manual by default); ``False`` only detects the slider and hands it
     over, dispatching no mouse event. Puzzle, click-select and SMS are never
     answered -- they are reported as ``needs_human_verification`` and the
     window stays open. A submitted result does not imply login success.
@@ -718,13 +721,18 @@ async def autofill_login(
     )
     if not result.submitted:
         return result
+    use_slider = (
+        is_captcha_auto_solve_enabled()
+        if solve_slider is None
+        else solve_slider
+    )
     outcome = await login_flow.complete_login_on_page(
         page,
         judge=_judge(spec),
         classify=_failure_of,
         recheck=lambda: inspect_login_failure(page, spec),
         frame_id=result.frame_id,
-        solve_drag=solve_slider,
+        solve_drag=use_slider,
         settle_ms=login_flow.SETTLE_MS if settle_ms is None else settle_ms,
         sleep=sleep,
     )

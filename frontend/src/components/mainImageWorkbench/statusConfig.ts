@@ -3,8 +3,10 @@ import type {
   AIReviewVerdict,
   CandidateOut,
   Main34Item,
+  ManualFallbackSlot,
   SlotStateKind,
   WorkbenchItemStatus,
+  WritebackPlanSlot,
 } from '../../types'
 
 export const DEFAULT_MANUAL_UPLOAD_URL =
@@ -98,12 +100,16 @@ export type ResolvedSlotVisualKind = SlotStateKind | 'unverified'
 export interface ResolvedSlot {
   slotIndex: number
   sourceUrl: string | null
+  referenceUrl: string | null
+  referenceSlotIndex: number | null
   sourceWidth: number | null
   sourceHeight: number | null
   sourceSizeBytes: number | null
   state: ResolvedSlotVisualKind
   qianniuImageUrl: string | null
   candidate: CandidateOut | null
+  squareCandidate: CandidateOut | null
+  squareDisplayUrl: string | null
   displayUrl: string | null
   aiReview: AIReviewResult | null
   aiVerdict: AIReviewVerdict | null
@@ -137,7 +143,7 @@ function extractCandidateReasons(cand: CandidateOut | null, aiReview: AIReviewRe
   return typeof legacyReject === 'string' && legacyReject.trim() ? [legacyReject.trim()] : []
 }
 
-const SLOT_FILENAME_RE = /^1_.+_([1-5])(?:_[A-Za-z0-9]+)?\.(?:jpg|jpeg|png|webp)$/i
+const SLOT_FILENAME_RE = /^1_.+_([1-5])(?:_[A-Za-z0-9_]+)?\.(?:jpg|jpeg|png|webp)$/i
 
 export function inferCandidateSlotIndex(cand: CandidateOut, fallbackPos: number): number {
   if (typeof cand.slot_index === 'number' && cand.slot_index >= 1 && cand.slot_index <= MAX_MAIN_SLOTS) {
@@ -165,8 +171,15 @@ export function resolveItemSlots(item: Main34Item): ResolvedSlot[] {
       : []
 
   const candidateBySlot = new Map<number, CandidateOut>()
+  const squareCandidateBySlot = new Map<number, CandidateOut>()
   legacyCandidates.forEach((cand, idx) => {
     const slotIdx = inferCandidateSlotIndex(cand, idx)
+    if (cand.target_aspect === '1:1') {
+      if (!squareCandidateBySlot.has(slotIdx)) {
+        squareCandidateBySlot.set(slotIdx, cand)
+      }
+      return
+    }
     if (!candidateBySlot.has(slotIdx)) {
       candidateBySlot.set(slotIdx, cand)
     }
@@ -180,10 +193,20 @@ export function resolveItemSlots(item: Main34Item): ResolvedSlot[] {
   for (let slotIndex = 1; slotIndex <= MAX_MAIN_SLOTS; slotIndex++) {
     const srcMeta = extractImageMeta(sources[slotIndex - 1])
     const explicit = slotStateByIdx.get(slotIndex)
-    const sourceUrl = explicit?.source_image_url || srcMeta.url || null
+    const sourceUrl = srcMeta.url.trim() || null
 
     const currentMeta = extractImageMeta(current34[slotIndex - 1])
     const cand = explicit?.candidate ?? candidateBySlot.get(slotIndex) ?? null
+    const sqCand = explicit?.square_candidate ?? squareCandidateBySlot.get(slotIndex) ?? null
+    const savedRef = cand?.reference_images?.map(extractImageUrl).find(url => url.trim())?.trim()
+    const refKey = savedRef?.replace(/^https?:/, '')
+    const matchedIndex = refKey ? sources.slice(0, MAX_MAIN_SLOTS).findIndex(
+      entry => extractImageUrl(entry).trim().replace(/^https?:/, '') === refKey,
+    ) : -1
+    const referenceSlotIndex = matchedIndex >= 0 ? matchedIndex + 1 : null
+    const referenceUrl = savedRef || explicit?.source_image_url || sourceUrl
+    const refMeta = matchedIndex >= 0 ? extractImageMeta(sources[matchedIndex])
+      : referenceUrl === sourceUrl ? srcMeta : extractImageMeta(null)
     const aiReview = parseCandidateAiReview(cand)
     const aiVerdict: AIReviewVerdict | null = aiReview?.verdict ?? null
     const aiReasons = extractCandidateReasons(cand, aiReview)
@@ -230,12 +253,16 @@ export function resolveItemSlots(item: Main34Item): ResolvedSlot[] {
     slots.push({
       slotIndex,
       sourceUrl,
-      sourceWidth: srcMeta.width,
-      sourceHeight: srcMeta.height,
-      sourceSizeBytes: srcMeta.sizeBytes,
+      referenceUrl,
+      referenceSlotIndex,
+      sourceWidth: refMeta.width,
+      sourceHeight: refMeta.height,
+      sourceSizeBytes: refMeta.sizeBytes,
       state,
       qianniuImageUrl,
       candidate: cand,
+      squareCandidate: sqCand,
+      squareDisplayUrl: getCandidateImageUrl(sqCand) || null,
       displayUrl,
       aiReview,
       aiVerdict,
@@ -374,8 +401,8 @@ export function getCheckCategoryMeta(key: string): { i18nKey: string; defaultLab
 
 export function resolveItemManualSlots(
   item: Main34Item,
-  planSlots?: { slot_index: number; candidate_id?: string; filename: string; source_index: number; download_url: string; source_image_url?: string | null }[],
-): { slot_index: number; candidate_id?: string; filename: string; source_index: number; download_url: string; source_image_url?: string | null }[] {
+  planSlots?: WritebackPlanSlot[],
+): ManualFallbackSlot[] {
   const wb = item.latest_writeback
   if (Array.isArray(wb?.manual_slots) && wb.manual_slots.length > 0) {
     return wb.manual_slots
@@ -385,12 +412,9 @@ export function resolveItemManualSlots(
   }
   if (Array.isArray(planSlots) && planSlots.length > 0) {
     return planSlots.map(s => ({
-      slot_index: s.slot_index,
-      candidate_id: s.candidate_id,
+      ...s,
       filename: s.filename || formatCandidateFilename(item.item_id, s.slot_index),
       source_index: s.source_index ?? s.slot_index,
-      download_url: s.download_url,
-      source_image_url: s.source_image_url,
     }))
   }
   return resolveItemSlots(item)
@@ -406,7 +430,7 @@ export function resolveItemManualSlots(
       ),
       source_index: s.candidate!.source_index ?? s.slotIndex,
       download_url: getCandidateImageUrl(s.candidate!),
-      source_image_url: s.sourceUrl,
+      source_image_url: s.referenceUrl,
     }))
 }
 

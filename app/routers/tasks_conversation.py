@@ -7,9 +7,10 @@ import logging
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app import question_cards, telemetry, vision
 from app.ai.claude_backend_manager import agent_manager
@@ -41,6 +42,8 @@ from app.routers.dida365_oauth import refresh_token_if_needed
 from app.routers.schedule_planning import retry_schedule_plan
 from app.routers.tasks_files import promote_staged_attachments
 from app.scheduler.task_queue import task_queue_scheduler
+from app.schemas.task import TaskAISelection
+from app.task_ai_selection import resolve_task_selection
 from app.task_chat_context import build_chat_context
 from app.task_delete import clear_gate_state
 from app.task_launch import schedule_or_run
@@ -117,11 +120,7 @@ async def send_task_message(
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
-    """Send a chat message to a running agent with profile switching support.
-
-    If profile_id differs from the task's current profile, the agent is
-    restarted with the new profile environment and full chat history.
-    """
+    """Send a chat message, restarting with history if its AI selection changes."""
     # A user message is a person's (the app, or their API token): it is
     # what lets an ad task execute what an audit proposed. The service
     # credential an agent's environment holds may not speak as them.
@@ -143,18 +142,23 @@ async def send_task_message(
     if not task:
         raise HTTPException(status_code=404, detail='Task not found')
 
+    try:
+        selection = TaskAISelection.model_validate(body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422, detail='Invalid AI provider or model ID.'
+        ) from exc
+    requested_profile_id, model = await resolve_task_selection(task, selection)
+    current_profile_id = task.ai_profile_id or DEFAULT_PROFILE_ID
+    is_profile_switch = requested_profile_id != current_profile_id
+    is_selection_switch = is_profile_switch or model != task.ai_model
+
     # User-action telemetry (both surfaces land here): a message on a
     # parked plan IS the reject verdict; anything else is a message.
     if task.status == TaskStatus.PLANNED:
         send_plan_verdict(task_id, approved=False)
     else:
         send_message_submitted(task_id)
-
-    requested_profile_id = body.get(
-        'profile_id', task.ai_profile_id or DEFAULT_PROFILE_ID
-    )
-    current_profile_id = task.ai_profile_id or DEFAULT_PROFILE_ID
-    is_profile_switch = requested_profile_id != current_profile_id
 
     # Promote staged chat attachments into the task workspace — the ONE
     # moment an attachment becomes visible to the agent. From here we keep
@@ -172,7 +176,7 @@ async def send_task_message(
     )
     display_content = agent_content = content
     file_lines, notice = await asyncio.to_thread(
-        chat_attachment_lines, requested_profile_id, attachments
+        chat_attachment_lines, requested_profile_id, attachments, model
     )
     if attachments:
         display_content = with_attachments(
@@ -189,15 +193,17 @@ async def send_task_message(
         role='user',
         content=display_content,
         seq=seq,
-        profile_id=requested_profile_id if is_profile_switch else None,
+        profile_id=requested_profile_id if is_selection_switch else None,
     )
     db.add(user_message)
 
-    # If profile changed, update task's attached profile
-    # and clear session_id (new profile = fresh session)
-    if is_profile_switch:
+    if is_selection_switch:
+        await agent_manager.stop(task_id)
         task.ai_profile_id = requested_profile_id
+        task.ai_model = model
+        # Force an UPDATE even if the old session wrote its ID while stopping.
         task.session_id = None
+        flag_modified(task, 'session_id')
         task.updated_at = datetime.now(UTC).isoformat()
 
     await db.commit()
@@ -225,6 +231,7 @@ async def send_task_message(
         'ok': True,
         'task_id': task_id,
         'profile_id': requested_profile_id,
+        'model': model,
         'content': display_content,
         'attachments': attachments,
     }
@@ -259,50 +266,29 @@ async def send_task_message(
     # — INTERRUPTS the gate so the message reaches the agent now instead
     # of buffering behind the blocked tool (neither fires once real work
     # resumes). The message is delivered below as the agent's next turn.
-    if not is_profile_switch:
+    if not is_selection_switch:
         await vision.interrupt_pending_confirm(task_id)
         await agent_manager.interrupt_pending_question(task_id)
-
-    # Check if agent is running and handle profile switch or send message
-    if agent_manager.is_running(task_id):
-        if is_profile_switch:
-            # Stop current agent - new one will start with new profile
-            await agent_manager.stop(task_id)
-        elif task.status != TaskStatus.PLANNED:
-            # Agent running with same profile - just send message.
-            # Skip when PLANNED: agent is blocked on plan approval
-            # hook and can't process stdin; must use reject_plan.
-            # Delivery is confirmed: a message racing the turn
-            # terminator (stdin just closed) returns False and falls
-            # through to the resume/fresh-session spawn below instead
-            # of being silently dropped into a dying pipe.
-            if await agent_manager.send_message(task_id, content):
-                # The task-level verdict is TURN-SCOPED: a delivered
-                # follow-up opens a new turn, so the prior turn's
-                # result/error must not survive it (the finished-task
-                # spawn path below clears the same fields). Without
-                # this, a turn-1 ``set_task_result``/``set_task_error``
-                # sticks: ``_save_result``'s preserve-existing rule
-                # then refuses the new turn's streamed result and the
-                # UI shows the stale verdict next to the new turn's
-                # answer. Gate redrives do NOT pass through here, so
-                # a converging turn keeps its accepted result.
-                clear_run_state(task)
-                task.updated_at = datetime.now(UTC).isoformat()
-                await db.commit()
-                await event_bus.emit(
-                    'task_update',
-                    {
-                        'task_id': task_id,
-                        'status': task.status,
-                        'error': None,
-                    },
-                )
-                return {**accepted, 'profile_switched': False}
+        # PLANNED sessions are blocked on the approval hook. A closed
+        # stdin also falls through to the follow-up launch below.
+        if (
+            task.status != TaskStatus.PLANNED
+            and agent_manager.is_running(task_id)
+            and await agent_manager.send_message(task_id, content)
+        ):
+            # The verdict belongs to the previous turn, not this reply.
+            clear_run_state(task)
+            task.updated_at = datetime.now(UTC).isoformat()
+            await db.commit()
+            await event_bus.emit(
+                'task_update',
+                {'task_id': task_id, 'status': task.status, 'error': None},
+            )
+            return {**accepted, 'profile_switched': False}
 
     # Determine if we can resume a CLI session (has full context)
     is_plan_feedback = task.status == TaskStatus.PLANNED
-    has_resumable_session = bool(task.session_id) and not is_profile_switch
+    has_resumable_session = bool(task.session_id) and not is_selection_switch
     # Context-rot guard: past a certain transcript size, a resumed
     # session carries more failed-attempt residue than signal (stale
     # paths, superseded conclusions) and re-verifies dead artifacts.
@@ -409,7 +395,7 @@ async def send_task_message(
         )
 
         # Try rejecting plan in running session (native mode)
-        rejected = await agent_manager.reject_plan(
+        rejected = not is_selection_switch and await agent_manager.reject_plan(
             task_id,
             feedback=content,
         )
@@ -428,6 +414,7 @@ async def send_task_message(
                 system_extra=system_extra,
                 mode='plan_then_execute',
                 profile_id=requested_profile_id,
+                model_override=model,
                 auto_approve_plan=await _follow_up_auto_approve(task, db),
                 resume=has_resumable_session,
                 revert_status=TaskStatus.PLANNED,
@@ -486,6 +473,7 @@ async def send_task_message(
                 system_extra=system_extra,
                 mode=follow_up_mode,
                 profile_id=requested_profile_id,
+                model_override=model,
                 auto_approve_plan=await _follow_up_auto_approve(task, db),
                 resume=has_resumable_session,
                 revert_status=TaskStatus(prev_status),
@@ -521,6 +509,7 @@ async def send_task_message(
                 system_extra=system_extra,
                 mode=follow_up_mode,
                 profile_id=requested_profile_id,
+                model_override=model,
                 auto_approve_plan=await _follow_up_auto_approve(task, db),
                 resume=has_resumable_session,
                 revert_status=TaskStatus(task.status),
@@ -613,8 +602,8 @@ async def answer_question(
     )
 
 
-class RetryRequest(BaseModel):
-    profile_id: str | None = None
+class RetryRequest(TaskAISelection):
+    pass
 
 
 @router.post('/{task_id}/retry')
@@ -641,6 +630,8 @@ async def retry_task(
         )
     # Decide BEFORE anything is wiped: a refusal must leave the task as
     # it was.
+    if body:
+        profile_id, model = await resolve_task_selection(task, body)
     reseed = await retry_schedule_plan(task, db)
 
     await db.execute(delete(TaskStep).where(TaskStep.task_id == task_id))
@@ -678,8 +669,10 @@ async def retry_task(
     if task.store_id:
         store = await db.get(Store, task.store_id)
 
-    if body and body.profile_id:
-        task.ai_profile_id = body.profile_id
+    if body:
+        if body.profile_id:
+            task.ai_profile_id = profile_id
+        task.ai_model = model
 
     task.status = TaskStatus.PENDING
     task.plan = None
@@ -759,6 +752,7 @@ async def retry_task(
         'task_id': task_id,
         'status': task.status,
         'profile_id': task.ai_profile_id,
+        'model': task.ai_model,
     }
 
 

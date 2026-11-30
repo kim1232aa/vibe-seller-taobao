@@ -23,7 +23,8 @@ export function WritebackPlanFilesList({
       className="mt-1 space-y-0.5 text-[10px] text-gray-600 w-full"
     >
       {slots.map(s => (
-        <li key={s.slot_index} className="flex items-center gap-1.5 flex-wrap">
+        <li key={`${s.target_aspect ?? '3:4'}-${s.slot_index}`} className="flex items-center gap-1.5 flex-wrap">
+          {s.target_aspect && <span className="font-mono text-gray-500">{s.target_aspect}</span>}
           <span className="font-mono text-gray-800">{s.filename}</span>
           <span className="text-gray-400">
             {t('mainImageWorkbench.honest.slotSourceShort', {
@@ -131,7 +132,8 @@ export function ManualFallbackBanner({
               {slots.length > 0 && (
                 <ul className="space-y-0.5 text-[11px] text-gray-700">
                   {slots.map(s => (
-                    <li key={s.slot_index} className="flex items-center gap-2 flex-wrap">
+                    <li key={`${s.target_aspect ?? '3:4'}-${s.slot_index}`} className="flex items-center gap-2 flex-wrap">
+                      {s.target_aspect && <span className="font-mono">{s.target_aspect}</span>}
                       <span>
                         {t('mainImageWorkbench.honest.slotMappingLine', {
                           slot: s.slot_index,

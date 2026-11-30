@@ -98,12 +98,15 @@ def candidate_filename(
     item_id: str,
     slot_index: int = 1,
     ext: str = 'jpg',
+    *,
+    target_aspect: str = '3:4',
 ) -> str:
-    """Format generated 3:4 filename using Qianniu's ``1_<itemId>_<n>.jpg`` rule."""
+    """Format a candidate filename with the main-image prefix and slot."""
     if not 1 <= slot_index <= MAX_MAIN_3_4_SLOTS:
         raise ValueError(
             f'slot_index must be between 1 and {MAX_MAIN_3_4_SLOTS}'
         )
     safe_item = re.sub(r'[^A-Za-z0-9_-]', '_', item_id.strip()) or 'item'
     clean_ext = ext.lstrip('.').lower() or 'jpg'
-    return f'{UPLOAD_PREFIX_MAIN}{safe_item}_{slot_index}.{clean_ext}'
+    suffix = '_1x1' if target_aspect == '1:1' else ''
+    return f'{UPLOAD_PREFIX_MAIN}{safe_item}_{slot_index}{suffix}.{clean_ext}'

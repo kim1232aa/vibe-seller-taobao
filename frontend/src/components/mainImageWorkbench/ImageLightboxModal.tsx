@@ -44,7 +44,11 @@ export function ImageLightboxModal({
   }, [onClose])
 
   const active = slots[slotIndex - 1] ?? slots[0]
-  const origKey = `orig-${slotIndex}-${active.sourceUrl || ''}`
+  const borrowedLabel = active.referenceSlotIndex && active.referenceSlotIndex !== slotIndex
+    ? t('mainImageWorkbench.table.borrowedReference', { index: active.referenceSlotIndex })
+    : !active.sourceUrl && active.referenceUrl
+      ? t('mainImageWorkbench.table.recordedReference') : null
+  const origKey = `orig-${slotIndex}-${active.referenceUrl || ''}`
   const candKey = `cand-${slotIndex}-${active.displayUrl || ''}`
 
   const origDim = naturalDims[origKey]
@@ -196,7 +200,7 @@ export function ImageLightboxModal({
           <div className="bg-white rounded-lg border border-gray-200 p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-gray-800">
-                {t('mainImageWorkbench.lightbox.originalLabel', {
+                {borrowedLabel || t('mainImageWorkbench.lightbox.originalLabel', {
                   index: slotIndex,
                   defaultValue: `第 #${slotIndex} 张 1:1 原图`,
                 })}
@@ -217,11 +221,11 @@ export function ImageLightboxModal({
               </div>
             </div>
             <div className="flex-1 min-h-[280px] max-h-[55vh] overflow-auto bg-gray-50 rounded border border-gray-100 flex items-center justify-center p-2">
-              {active.sourceUrl ? (
+              {active.referenceUrl ? (
                 <img
                   data-testid="lightbox-original-img"
-                  src={active.sourceUrl}
-                  alt={t('mainImageWorkbench.table.originalImageAlt', {
+                  src={active.referenceUrl}
+                  alt={borrowedLabel || t('mainImageWorkbench.table.originalImageAlt', {
                     index: slotIndex,
                     defaultValue: `原图 ${slotIndex}`,
                   })}

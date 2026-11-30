@@ -37,6 +37,7 @@ async def spawn_followup_agent(
     revert_error: str | None = None,
     revert_error_category: str | None = None,
     resume: bool = True,
+    model_override: str | None = None,
 ):
     """Run agent_manager.run() off the request path.
 
@@ -62,6 +63,7 @@ async def spawn_followup_agent(
             system_extra=system_extra,
             mode=mode,
             profile_id=profile_id,
+            **({'model_override': model_override} if model_override else {}),
             resume=resume,
             auto_approve_plan=auto_approve_plan,
             store_slug=(_store_slug(store.name, store.id) if store else None),

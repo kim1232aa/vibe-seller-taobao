@@ -157,6 +157,7 @@ A few cross-border scenarios it's commonly used for:
 | **Email handling** | Sorts buyer messages, forwards important ones to the group chat, drafts replies. | [Daily email digest to WeCom](https://docs.vibe-sellers.com/en/example-email-wecom/) |
 | **From other AI tools** | Say it in Codex, Claude and the like — Vibe Seller fetches the data from Seller Central, that tool's AI analyses it. | [Export a Ziniao store's finances with Codex](https://docs.vibe-sellers.com/en/example-mcp/) |
 | **Listing publication** | Creates new listings from a template — title, bullets, photos, A+ content, variations. | |
+| **Qianniu main images & publishing** | Upload a local image to a 1:1 square or 3:4 portrait slot, or choose several originals for AI generation. Review candidates before writing them back, then verify the saved image by aspect and slot. The collection and publishing workflow uses the source listing’s main and detail images. | |
 | **Inventory check** | Pulls stock levels; low-stock SKUs get pushed to the group chat automatically. | |
 | **Warehouse / inbound setup** | Creates inbound shipments, allocates SKUs to FBA / FBN, prints box labels. | |
 | **Logistics lookup** | Tracks in-transit shipments, freight delivery, customs clearance; flagged shipments get filed as TickTick todos. | |
@@ -213,13 +214,14 @@ At its core it is **an AI agent + the Ziniao browser (or plain Chrome) + built-i
 agent opens the store's back office and storefront the way you would — clicking, reading,
 filling in forms, downloading.
 
-Amazon and Noon get the most built-in tools:
+Built-in tools for Amazon, Noon, and Qianniu include:
 
 - **Amazon** (every marketplace): built-in Skills for ads, reports, listings, FBA inbound,
   invoices and product images, plus the [Amazon Ads API](https://docs.vibe-sellers.com/en/ads-api/) connection so ad work
   goes through the API — faster and steadier;
 - **Noon**: built-in Skills for ads, report exports, listings and FBN;
-- **Qianniu**: built-in Skills for ads and listings.
+- **Qianniu** (Taobao / Tmall): built-in Skills for ads, listings, 3:4 main-image completion,
+  and collection, plus a main-image workbench and a product collection and publishing UI.
 
 Other platforms have no dedicated Skill, and the agent still does back-office and storefront
 work through Ziniao or a plain browser. The first runs may take a few extra tries; the paths

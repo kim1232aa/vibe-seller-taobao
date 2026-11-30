@@ -168,7 +168,7 @@ def _vc(tr: _FakeTransport, *, logged_in=True, store='acme-shop'):
             else None
         )
 
-    return writeback.WritebackContract(tr, r, _sess)
+    return writeback.WritebackContract(tr, r, _sess, channel='cdp')
 
 
 @contextmanager
@@ -631,6 +631,36 @@ class TestModelsAndRouterAPI:
         dl_url = ok_att.json()['latest_candidate']['download_url']
         assert (await c.get(dl_url)).status_code == 200
 
+    async def test_attach_existing_image_persists_the_requested_slot(
+        self,
+        authenticated_client: AsyncClient,
+        async_db_session: AsyncSession,
+        ws_dir,
+    ):
+        store = await _mk_store(async_db_session, 'acme-slot', ['taobao'])
+        item_id = 'widget-006'
+        client = authenticated_client
+        scan = await _post(client, store.id, 'scan', {
+            'items': [{'item_id': item_id}],
+        })
+        assert scan.status_code == 200, scan.text
+        image = ws_dir / 'tasks' / 'task-1' / 'generated_images' / 'candidate.png'
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_bytes(_make_png(750, 1000))
+
+        attached = await _post(client, store.id, f'items/{item_id}/candidates', {
+            'task_id': 'task-1',
+            'image_path': 'generated_images/candidate.png',
+            'slot_index': 5,
+        })
+        assert attached.status_code == 200, attached.text
+        assert attached.json()['latest_candidate']['slot_index'] == 5
+
+        inventory = await client.get(f'/api/stores/{store.id}/main-3-4/items')
+        assert inventory.status_code == 200, inventory.text
+        item, = inventory.json()['items']
+        assert item['latest_candidate']['slot_index'] == 5
+
     async def test_full_workbench_api_generate_gate_persist_and_readback(
         self,
         authenticated_client: AsyncClient,
@@ -711,7 +741,7 @@ class TestModelsAndRouterAPI:
             'latest_writeback'
         ]
         assert wb['gate_resolution'] == 'human_required'
-        assert wb['gate_code'] == 'unverified_writeback_route'
+        assert wb['gate_code'] == 'session_unavailable'
         assert wb['download_url'] == gate['download_url']
         assert wb['manual_upload_url'] == qianniu_spec.DEFAULT_MANUAL_UPLOAD_URL
         assert (await c.get(wb['download_url'])).content == good.read_bytes()

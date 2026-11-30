@@ -80,7 +80,7 @@ export function Slot34Card({
       data-slot-state={slot.state}
       data-drag-over={handlers?.isDragTarget ? 'true' : undefined}
       {...dragHandlers}
-      className={`w-[54px] h-[72px] aspect-[3/4] rounded border relative overflow-hidden shrink-0 transition-all ${slotCardBorder(slot, Boolean(handlers?.isDragTarget))}`}
+      className={`w-[44px] h-[59px] aspect-[3/4] rounded border relative overflow-hidden shrink-0 transition-all ${slotCardBorder(slot, Boolean(handlers?.isDragTarget))}`}
     >
       {hasImage ? (
         <button

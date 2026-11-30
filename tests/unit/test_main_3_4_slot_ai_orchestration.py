@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.main_3_4 import orchestrator
 from app.main_3_4.ai_generator import (
     RISK_FULL_IMAGE_TEXT_DISTORTION,
-    RISK_NONE,
     RISK_TEXT_HEAVY,
     AIGenerationFailureReason,
     AIMode,
@@ -182,7 +181,12 @@ async def test_per_slot_mixed_extend_and_ai_preserves_index_and_metadata(
         abs(ai_calls[1]['ref_center'][c] - (45, 175, 90)[c]) <= 6
         for c in range(3)
     )
-    assert '逐字保留' in ai_calls[1]['prompt']
+    # Existing copy must be named as kept: "no text" as a blanket rule would
+    # delete the product's own selling points (the 2026-11 bug).
+    assert 'all existing text, labels, badges and selling points' in (
+        ai_calls[1]['prompt']
+    )
+    assert 'Do not add any new text' in ai_calls[1]['prompt']
 
     assert [c.filename for c in res.candidates] == [
         f'1_{ITEM_1}_1.jpg',
@@ -244,6 +248,7 @@ async def test_item_level_ai_never_silently_downgrades_text_heavy_slot(
         output_dir=tmp_path / 'all_ai',
         clock=lambda: FROZEN_NOW,
         generation_method='ai',
+        ai_mode='full_image',
         ai_generate_fn=_stub_ai,
     )
     assert called == 2
@@ -251,8 +256,13 @@ async def test_item_level_ai_never_silently_downgrades_text_heavy_slot(
         f'1_{ITEM_1}_1_ai.jpg',
         f'1_{ITEM_1}_2_ai.jpg',
     ]
-    assert wrapped.ai_candidates[1].risk == RISK_TEXT_HEAVY
-    assert wrapped.ai_candidates[2].risk == RISK_NONE
+    # Never silently downgraded: a text-heavy slot keeps its risk tag. Under
+    # FULL_IMAGE both tags apply (text-heavy source + whole-frame rewrite),
+    # and every FULL_IMAGE slot carries the rewrite tag by design.
+    assert wrapped.ai_candidates[1].risk == (
+        f'{RISK_TEXT_HEAVY},{RISK_FULL_IMAGE_TEXT_DISTORTION}'
+    )
+    assert wrapped.ai_candidates[2].risk == RISK_FULL_IMAGE_TEXT_DISTORTION
 
 
 async def test_ai_partial_and_total_failures_stay_honest_without_extend_faking(

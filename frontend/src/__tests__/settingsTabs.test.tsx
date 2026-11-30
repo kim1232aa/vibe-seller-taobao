@@ -71,6 +71,15 @@ describe('Settings tab redesign', () => {
       expect('tab_eventSync' in s).toBe(false)
       expect('tab_apiTokens' in s).toBe(false)
     })
+
+    it('captchaAutoSolveTitle and captchaAutoSolveDesc exist in EN and ZH', () => {
+      const enSettings = (enTranslation as SettingsTranslations).settings
+      const zhSettings = (zhTranslation as SettingsTranslations).settings
+      expect(enSettings.captchaAutoSolveTitle).toBeTruthy()
+      expect(enSettings.captchaAutoSolveDesc).toBeTruthy()
+      expect(zhSettings.captchaAutoSolveTitle).toMatch(/[\u4e00-\u9fff]/)
+      expect(zhSettings.captchaAutoSolveDesc).toMatch(/[\u4e00-\u9fff]/)
+    })
   })
 
   describe('SettingsView source', () => {

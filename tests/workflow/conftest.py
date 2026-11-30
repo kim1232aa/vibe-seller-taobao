@@ -30,6 +30,7 @@ from sqlalchemy.pool import StaticPool
 # import is only for its side effect on Base.metadata.
 from app import models  # noqa: F401
 from app.auth import create_token
+from app.browser.external_cdp import ExternalBrowserMixin
 from app.config import AI_BOT_ROLE, AI_BOT_USER_ID
 from app.database import get_db
 from app.main import app
@@ -342,9 +343,13 @@ def install_fake_agent(fake_agent, monkeypatch):
 
 @pytest.fixture
 def mock_browser_wf(monkeypatch):
-    class _Mock:
+    class _Mock(ExternalBrowserMixin):
         def __init__(self):
             self.config_calls = []
+            self._backends = {}
+            self._active_sessions = {}
+            self._proxy_ports = {}
+            self._init_external_sessions()
 
         async def ensure_session(self, store, db):
             pass
@@ -373,12 +378,43 @@ def mock_browser_wf(monkeypatch):
         def remove_browser_entry(self, store_name, backend, store_id=None):
             pass
 
+        def get_browser(self, store_id):
+            return None
+
+        def get_context(self, store_id):
+            return None
+
+        def get_cdp_port(self, store_id):
+            return self._get_external_cdp_port(store_id)
+
+        def is_store_busy(self, store_id):
+            return False
+
+        async def open_keepalive_tab(self, store_id, url):
+            return None
+
+        def refuse_other_ziniao_account(self, account_id, who):
+            pass
+
+        def has_live_ziniao(self):
+            return False
+
+        async def ensure_ziniao_ready(
+            self, store, db, *, wait_s=None, session_start=False
+        ):
+            pass
+
     mock = _Mock()
     monkeypatch.setattr('app.browser.manager.browser_manager', mock)
     monkeypatch.setattr('app.routers.tasks_conversation.browser_manager', mock)
     monkeypatch.setattr('app.task_runner_auto.browser_manager', mock)
     monkeypatch.setattr('app.task_runner_exec.browser_manager', mock)
     monkeypatch.setattr('app.routers.stores.browser_manager', mock)
+    monkeypatch.setattr('app.routers.browser.browser_manager', mock)
+    monkeypatch.setattr('app.routers.external_browser.browser_manager', mock)
+    monkeypatch.setattr('app.routers.collect.browser_manager', mock)
+    monkeypatch.setattr('app.routers.ziniao_accounts.browser_manager', mock)
+    monkeypatch.setattr('app.scheduler.task_queue.browser_manager', mock)
     return mock
 
 

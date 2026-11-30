@@ -219,8 +219,6 @@ describe('TasksView Run Now button reflects scheduleTasks', () => {
     setOtherAnswer: vi.fn(),
     submitAllAnswers: vi.fn(),
     profiles: [],
-    selectedProfileId: 'default',
-    setSelectedProfileId: vi.fn(),
     questionBannerRef: { current: null },
     selectedSchedule: makeSchedule(),
     toggleSchedulePause: vi.fn(),

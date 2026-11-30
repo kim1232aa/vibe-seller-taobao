@@ -8,7 +8,8 @@ import io
 from PIL import Image
 import pytest
 
-from app import mcp_server, vision, vision_catalog, vision_models
+from app import mcp_server, vision, vision_catalog, vision_magpie, vision_models
+from app.main_3_4.ai_generator import AI_SLOT_DEADLINE_S
 from app.mcp_tool_schemas import TOOLS
 
 pytestmark = pytest.mark.unit
@@ -287,6 +288,33 @@ async def test_magpie_request_body_has_ratio_and_hits_generations(
     assert body['size'] == vision.magpie_size('3:4')
     auth = (_RecordingClient.last_headers or {}).get('Authorization', '')
     assert auth == f'Bearer {_PLACEHOLDER_KEY}'
+
+
+async def test_magpie_transport_does_not_cut_off_the_slot_deadline(
+    monkeypatch, tmp_path
+):
+    _reset_client(_png(768, 1024))
+    _no_network_magpie(monkeypatch, tmp_path)
+    monkeypatch.setenv('MAGPIE_API_KEY', _PLACEHOLDER_KEY)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'https://magpie.test')
+    captured = {}
+
+    class TimeoutClient(_RecordingClient):
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(vision_magpie.httpx, 'AsyncClient', TimeoutClient)
+    await vision.generate_image(
+        prompt='p',
+        model='gptfree-pool/gpt-image-2.6',
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+    )
+
+    assert captured['timeout'] >= AI_SLOT_DEADLINE_S
 
 
 def test_magpie_size_is_computed_from_ratio_not_a_single_hardcoded_pair():

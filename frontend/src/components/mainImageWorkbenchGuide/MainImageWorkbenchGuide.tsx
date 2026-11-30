@@ -9,6 +9,8 @@ export interface TasksViewSubTabsProps {
   onSelectOnetime: () => void
   onSelectScheduled: () => void
   onSelectMainImage: () => void
+  onSelectCollect: () => void
+  isCollectTab: boolean
 }
 
 export function TasksViewSubTabs({
@@ -18,6 +20,8 @@ export function TasksViewSubTabs({
   onSelectOnetime,
   onSelectScheduled,
   onSelectMainImage,
+  onSelectCollect,
+  isCollectTab,
 }: TasksViewSubTabsProps) {
   const { t } = useTranslation()
 
@@ -26,7 +30,7 @@ export function TasksViewSubTabs({
       <button
         onClick={onSelectOnetime}
         className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${
-          !isMainImageTab && taskSubTab === 'onetime' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
+          !isMainImageTab && !isCollectTab && taskSubTab === 'onetime' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
         }`}
       >
         {t('schedules.oneTimeTasks')}
@@ -41,10 +45,20 @@ export function TasksViewSubTabs({
           {t('mainImageWorkbench.tabTitle', '主图补齐')}
         </button>
       )}
+      {isTaobaoOrTmall && (
+        <button
+          onClick={onSelectCollect}
+          className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${
+            isCollectTab ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
+          }`}
+        >
+          {t('collect.tabTitle', '采集')}
+        </button>
+      )}
       <button
         onClick={onSelectScheduled}
         className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${
-          !isMainImageTab && taskSubTab === 'scheduled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
+          !isMainImageTab && !isCollectTab && taskSubTab === 'scheduled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
         }`}
       >
         {t('schedules.scheduledTasks')}

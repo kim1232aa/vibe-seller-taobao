@@ -38,8 +38,9 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize('review_body', [{}, {'auto_retry': True}])
 async def test_ai_reject_auto_retry_regenerates_twice_then_parks(
-    authenticated_client, async_db_session, ws_dir
+    authenticated_client, async_db_session, ws_dir, review_body
 ):
     """Negative control 3: auto_retry regenerates via orchestrator & parks at 2."""
     store = await mk_store(async_db_session, name='acme-shop')
@@ -70,7 +71,7 @@ async def test_ai_reject_auto_retry_regenerates_twice_then_parks(
         # Rejection 1 -> auto-retry 1 regenerates new candidate -> ai_reviewing.
         r1 = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
-            json={'auto_retry': True},
+            json=review_body,
         )
         assert r1.status_code == 200
         b1 = r1.json()
@@ -84,7 +85,7 @@ async def test_ai_reject_auto_retry_regenerates_twice_then_parks(
         # Rejection 2 -> auto-retry 2 regenerates new candidate -> ai_reviewing.
         r2 = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
-            json={'auto_retry': True},
+            json=review_body,
         )
         assert r2.status_code == 200
         b2 = r2.json()
@@ -98,7 +99,7 @@ async def test_ai_reject_auto_retry_regenerates_twice_then_parks(
         # Rejection 3 -> exhausted 2 auto retries -> parks at ai_rejected.
         r3 = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
-            json={'auto_retry': True},
+            json=review_body,
         )
         assert r3.status_code == 200
         b3 = r3.json()
@@ -298,7 +299,7 @@ async def test_writeback_typed_gate_and_human_review_remain_fail_closed(
     assert wb_body['gate_resolution'] == GateResolution.HUMAN_REQUIRED.value
     assert (
         wb_body['gate']['code']
-        == WritebackGateCode.UNVERIFIED_WRITEBACK_ROUTE.value
+        == WritebackGateCode.SESSION_UNAVAILABLE.value
     )
     assert (
         wb_body['item']['status'] == WorkbenchItemStatus.PENDING_WRITEBACK.value

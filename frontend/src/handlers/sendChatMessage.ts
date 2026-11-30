@@ -6,6 +6,8 @@ import { LONG_TIMEOUT_MS } from '../lib/requestDeadline'
 interface SendChatResponse {
   woken?: boolean
   profile_switched?: boolean
+  profile_id?: string
+  model?: string | null
   // Canonical transcript content (prose + markdown-image attachments) the
   // server stored — the client echoes it so the optimistic bubble matches
   // the SSE copy exactly (dedup by content) and shows thumbnails.
@@ -26,6 +28,7 @@ export interface SendChatDeps {
   chatInput: string
   attachments: StagedAttachment[]
   profileId: string
+  modelOverride?: string | null
   conversationItems: ConversationItem[]
   sendingRef: React.MutableRefObject<boolean>
   setChatInput: (v: string) => void
@@ -49,11 +52,11 @@ export interface SendChatDeps {
  * did not accept the message (error, unreachable, or past the request
  * deadline) so the caller can say so.
  */
-export async function sendChatMessage(deps: SendChatDeps): Promise<void> {
+export async function sendChatMessage(deps: SendChatDeps): Promise<boolean> {
   const { selectedTask } = deps
   const content = deps.chatInput.trim()
   const attachmentIds = deps.attachments.map(a => a.id)
-  if (!selectedTask || (!content && !attachmentIds.length) || deps.sendingRef.current) return
+  if (!selectedTask || (!content && !attachmentIds.length) || deps.sendingRef.current) return false
   deps.sendingRef.current = true
   deps.setChatInput('')
   deps.setAttachments([])
@@ -66,7 +69,10 @@ export async function sendChatMessage(deps: SendChatDeps): Promise<void> {
   try {
     const response = await deps.api.post(
       `/api/tasks/${selectedTask.id}/messages`,
-      { content, profile_id: deps.profileId, attachment_ids: attachmentIds },
+      {
+        content, profile_id: deps.profileId, attachment_ids: attachmentIds,
+        ...(deps.modelOverride !== undefined ? { model: deps.modelOverride } : {}),
+      },
       // Stored server-side before it answers, and a profile switch can
       // take a while: a short deadline reported a delivered message as
       // failed, and resending it duplicated it.
@@ -94,9 +100,18 @@ export async function sendChatMessage(deps: SendChatDeps): Promise<void> {
       deps.setSelectedTask(prev => prev && prev.id === id ? { ...prev, status: 'queued' } : prev)
       deps.setTasks(prev => prev.map(t2 => t2.id === id ? { ...t2, status: 'queued' } : t2))
     }
-    if (response.profile_switched) {
-      deps.setSelectedTask(prev => prev && prev.id === id ? { ...prev, ai_profile_id: deps.profileId } : prev)
+    const profileId = response.profile_id ?? (response.profile_switched ? deps.profileId : undefined)
+    const model = response.model
+    if (profileId !== undefined || model !== undefined) {
+      const patch = (task: Task): Task => task.id === id ? {
+        ...task,
+        ai_profile_id: profileId ?? task.ai_profile_id,
+        ai_model: model === undefined ? task.ai_model : model,
+      } : task
+      deps.setSelectedTask(prev => prev ? patch(prev) : prev)
+      deps.setTasks(prev => prev.map(patch))
     }
+    return true
   } finally {
     // A rejection propagates: the composer shows why and restores the
     // text. Swallowing it here made a failed send look like a sent one

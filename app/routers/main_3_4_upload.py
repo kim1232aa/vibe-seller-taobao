@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -25,6 +25,7 @@ from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.review import VisionReviewer, run_ai_review
 from app.main_3_4.schemas import CandidateOut, WorkbenchItemOut
+from app.main_3_4.slot_utils import candidate_target_aspect
 from app.main_3_4.state import (
     AIOutcome,
     StateTransitionError,
@@ -50,6 +51,7 @@ from app.main_3_4.upload_intake import (
 from app.main_3_4.wiring import get_vision_reviewer, monotonic_iso_clock
 from app.models.main_3_4 import Main34Candidate
 from app.models.user import User
+from app.taobao_publish.models import ImageAspect
 
 upload_router = APIRouter()
 
@@ -64,12 +66,31 @@ def _refuse_ai_bot(user: User, action: str) -> None:
         )
 
 
-def _reference_for_slot(sources: list[Any], slot_index: int) -> list[str]:
-    if 1 <= slot_index <= len(sources):
-        url = extract_source_url(sources[slot_index - 1])
-        if url:
-            return [url]
-    return []
+def _reference_for_slot(
+    sources: list[Any], slot_index: int, reference_slots: str | None = None
+) -> list[str]:
+    if reference_slots is None:
+        if 1 <= slot_index <= len(sources):
+            url = extract_source_url(sources[slot_index - 1])
+            if url:
+                return [url]
+        return [url for row in sources if (url := extract_source_url(row))]
+    try:
+        indices = [int(part.strip()) for part in reference_slots.split(',')]
+    except ValueError as exc:
+        raise UploadValidationError(
+            ('invalid_reference_slots',), '参考图格位必须是逗号分隔的整数。'
+        ) from exc
+    if not indices or any(not 1 <= index <= len(sources) for index in indices):
+        raise UploadValidationError(
+            ('invalid_reference_slots',), '参考图格位超出当前原图范围（invalid_reference_slots）。'
+        )
+    urls = [extract_source_url(sources[index - 1]) for index in indices]
+    if not all(urls):
+        raise UploadValidationError(
+            ('invalid_reference_slots',), '所选参考图格位没有可用原图。'
+        )
+    return list(dict.fromkeys(url for url in urls if url is not None))
 
 
 async def _parse_auto_review_flag(request: Request, query_flag: bool) -> bool:
@@ -96,6 +117,7 @@ async def _run_optional_slot_review(
     slot_index: int,
     reference_images: list[str],
     reviewer: VisionReviewer | None,
+    target_aspect: str = '3:4',
 ):
     kwargs: dict[str, Any] = {
         'item_id': item_id,
@@ -113,6 +135,7 @@ async def _run_optional_slot_review(
             ('slot_index', slot_index),
             ('generation_method', UPLOAD_GENERATION_METHOD),
             ('strict_text_check', False),
+            ('target_aspect', target_aspect),
         ):
             if key in sig.parameters or accepts_kw:
                 kwargs[key] = value
@@ -133,6 +156,7 @@ def _build_candidate_record(
     generation_note: str,
     risk: str,
     created_at: str,
+    target_aspect: str = '3:4',
 ) -> Main34Candidate:
     cols = set(Main34Candidate.__table__.columns.keys())
     kwargs: dict[str, Any] = {
@@ -148,6 +172,8 @@ def _build_candidate_record(
         'human_review': None,
         'created_at': created_at,
     }
+    if 'target_aspect' in cols:
+        kwargs['target_aspect'] = target_aspect
     if 'slot_index' in cols:
         kwargs['slot_index'] = slot_index
     if 'generation_method' in cols:
@@ -189,13 +215,16 @@ async def upload_slot_image(
     request: Request,
     file: UploadFile = File(...),
     auto_review: bool = Query(False),
+    target_aspect: Literal['1:1', '3:4'] = Query('3:4'),
+    reference_slots: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     reviewer: VisionReviewer | None = Depends(get_vision_reviewer),
 ):
-    """Upload a local 3:4 image directly into one workbench slot (1..5)."""
+    """Upload a local 1:1 or 3:4 image into one workbench slot (1..5)."""
     _refuse_ai_bot(user, 'upload')
     store = await repo.require_taobao_store(db, store_id)
+    aspect = ImageAspect(target_aspect)
 
     try:
         validate_slot_index(slot_index)
@@ -218,6 +247,12 @@ async def upload_slot_image(
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
+    sources = repo.parse_json_list(item.source_images)
+    try:
+        ref_images = _reference_for_slot(sources, slot_index, reference_slots)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
     try:
         raw_bytes = await read_upload_bytes_bounded(
             file, max_bytes=MAX_UPLOAD_BYTES
@@ -227,6 +262,7 @@ async def upload_slot_image(
             raw_bytes,
             filename=file.filename,
             max_bytes=MAX_UPLOAD_BYTES,
+            target_aspect=aspect,
         )
         saved = await asyncio.to_thread(
             save_uploaded_slot_image,
@@ -237,14 +273,12 @@ async def upload_slot_image(
             image_format=validated.image_format,
             vibe_seller_dir=repo.VIBE_SELLER_DIR,
             contain_fn=repo.contain_candidate_path,
+            target_aspect=aspect,
         )
     except UploadValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-    sources = repo.parse_json_list(item.source_images)
-    ref_images = _reference_for_slot(sources, slot_index)
 
     effective_auto_review = await _parse_auto_review_flag(request, auto_review)
     ai_review_json: str | None = None
@@ -259,6 +293,7 @@ async def upload_slot_image(
             slot_index=slot_index,
             reference_images=ref_images,
             reviewer=reviewer,
+            target_aspect=target_aspect,
         )
         ai_review_json = json.dumps(
             review_result.model_dump(mode='json'), ensure_ascii=False
@@ -294,6 +329,7 @@ async def upload_slot_image(
         generation_note=generation_note,
         risk=validated.risk,
         created_at=now,
+        target_aspect=target_aspect,
     )
     db.add(candidate)
     item.status = next_snap.status.value
@@ -323,8 +359,9 @@ async def withdraw_slot_candidate(
     slot_index: int,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
+    target_aspect: Literal['1:1', '3:4'] = '3:4',
 ):
-    """Withdraw workbench candidate(s) for one slot without touching Qianniu."""
+    """Withdraw the workbench candidates for one slot and aspect."""
     _refuse_ai_bot(user, 'withdraw')
     await repo.require_taobao_store(db, store_id)
     try:
@@ -347,7 +384,10 @@ async def withdraw_slot_candidate(
         ).scalars()
     )
     to_remove = [
-        c for c in all_cands if (effective_slot_index(c) or 1) == slot_index
+        c
+        for c in all_cands
+        if (effective_slot_index(c) or 1) == slot_index
+        and candidate_target_aspect(c) == target_aspect
     ]
     if not to_remove:
         raise HTTPException(

@@ -10,70 +10,96 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+import json
 import re
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from app.config import LOCALHOST
 from app.main_3_4.qianniu_spec import ALL_SUCAI_ROUTE_SPEC
+from app.main_3_4.scanner import EXPECTED_TD_COUNT
 from app.main_3_4.sucai_steps import DEFAULT_DIALOG_TIMEOUT_MS
 
 DEFAULT_CDP_TIMEOUT_MS = DEFAULT_DIALOG_TIMEOUT_MS
 DEFAULT_SETTLE_TIMEOUT_MS = 5_000
 DEFAULT_POLL_INTERVAL_S = 0.1
-
 _INDEX_TAG_RE = re.compile(r'\b(td|th|tr)\[(\d+)\]')
-_ALL_SUCAI_SETTLE_JS = (
-    '() => {'
-    '  const href = window.location.href || "";'
-    '  const body = document.body ? (document.body.innerText || "") : "";'
-    '  if (href.includes("login.taobao.com")'
-    '      || href.includes("loginmyseller.taobao.com")'
-    '      || href.includes("login.m.taobao.com")'
-    '      || document.querySelector("#login, #login-box, .login-box,'
-    ' #baxia-dialog-content, #nc_1_wrapper")'
-    '      || body.includes("亲，请登录")'
-    '      || body.includes("密码登录")'
-    '      || body.includes("扫码登录")) return true;'
-    '  const node = document.querySelector("#icestarkNode");'
-    '  if (!node) return false;'
-    '  const txt = node.innerText || "";'
-    '  const pagMatch = txt.match(/共\\s*(\\d+)\\s*件商品/);'
-    '  if (!pagMatch) return false;'
-    '  const total = parseInt(pagMatch[1], 10);'
-    '  const trs = Array.from(node.querySelectorAll("table tbody tr"));'
-    '  const counts = trs'
-    '    .map(tr => tr.querySelectorAll("td").length)'
-    '    .filter(n => n > 0);'
-    '  if (total === 0) return counts.length === 0;'
-    '  if (counts.length < 1) return false;'
-    '  const first = counts[0];'
-    '  if (first < 2) return false;'
-    '  return counts.every(c => c === first);'
-    '}'
-)
-_SETTLE_EVIDENCE_JS = (
-    '(() => {'
-    '  const href = window.location.href || "";'
-    '  const node = document.querySelector("#icestarkNode");'
-    '  if (!node) return {has_icestark: false, rows: 0, cells: 0,'
-    ' pagination: "", href};'
-    '  const trs = Array.from(node.querySelectorAll("table tbody tr"));'
-    '  const counts = trs'
-    '    .map(tr => tr.querySelectorAll("td").length)'
-    '    .filter(n => n > 0);'
-    '  const m = (node.innerText || "").match(/共\\s*\\d+\\s*件商品/);'
-    '  return {'
-    '    has_icestark: true,'
-    '    rows: counts.length,'
-    '    raw_rows: trs.length,'
-    '    cells: counts.length ? counts[0] : 0,'
-    '    cell_counts: counts.slice(0, 10),'
-    '    pagination: m ? m[0] : "",'
-    '    href'
-    '  };'
-    '})()'
-)
+_SETTLE_EVIDENCE_JS = rf"""(() => {{
+  const href = window.location.href || '';
+  const body = document.body?.innerText || '';
+  const login = href.includes('login.taobao.com')
+    || href.includes('loginmyseller.taobao.com')
+    || href.includes('login.m.taobao.com')
+    || !!document.querySelector('#login, #login-box, .login-box, '
+      + '#baxia-dialog-content, #nc_1_wrapper')
+    || body.includes('亲，请登录')
+    || body.includes('密码登录')
+    || body.includes('扫码登录');
+  const node = document.querySelector('#icestarkNode');
+  if (login || !node) return {{ready: login, login, has_icestark: !!node}};
+
+  const loading = [...node.querySelectorAll('.next-loading-tip')].some(el =>
+    el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility === 'visible');
+  const totalPattern = /共\s*(\d+)\s*件商品/;
+  let pag = null;
+  for (const el of node.querySelectorAll(
+    '.next-pagination, [class*="pagination"], [class*="total"]')) {{
+    pag = (el.innerText || '').match(totalPattern);
+    if (pag) break;
+  }}
+  pag ||= (node.innerText || '').match(totalPattern);
+  const params = new URL(href).searchParams;
+  const page = Number(params.get('current') || 1);
+  const size = Number(params.get('pageSize') || 20);
+  const total = pag ? Number(pag[1]) : null;
+  const validPage = Number.isSafeInteger(page) && page > 0 &&
+    Number.isSafeInteger(size) && size > 0;
+  const expected = total !== null && validPage
+    ? Math.max(0, Math.min(size, total - (page - 1) * size)) : null;
+
+  const active = [...node.querySelectorAll(
+    '.next-pagination-item.next-current, .next-pagination-item[aria-current="page"]'
+  )].map(el => Number((el.innerText || '').trim())).find(n => n > 0) || null;
+  const rows = [...node.querySelectorAll('table tbody tr')]
+    .map(tr => tr.querySelectorAll("td")).filter(tds => tds.length > 0);
+  const placeholder = rows.length === 1 && rows[0].length === 1;
+  const wrongWidth = rows.some(cells => cells.length !== {EXPECTED_TD_COUNT});
+  const ids = new Set();
+  for (const cells of rows) {{
+    if (cells.length !== {EXPECTED_TD_COUNT}) continue;
+    const text = cells[{ALL_SUCAI_ROUTE_SPEC.item_cell_index}].innerText || '';
+    const id = text.match(/ID[:：]\s*([A-Za-z0-9_-]+)/);
+    if (id) ids.add(id[1]);
+  }}
+  const empty = total === 0 && rows.length === 0;
+  const complete = expected > 0 && rows.length === expected &&
+    ids.size === expected;
+  return {{
+    ready: !loading && validPage && (empty || complete),
+    wrong_shape: !loading && total !== null && wrongWidth && !placeholder,
+    page, active_page: active, id_signature: [...ids].sort().join(','), placeholder,
+    has_icestark: true,
+    rows: rows.length,
+    cells: rows[0]?.length || 0,
+    product_rows: ids.size,
+    expected_rows: expected,
+    pagination: pag ? pag[0] : '',
+    loading,
+  }};
+}})()"""
+
+
+def _settle_condition(page: int, previous_signature: str) -> str:
+    return f"""() => {{
+      const state = {_SETTLE_EVIDENCE_JS};
+      const target = state.page === {page} &&
+        (state.active_page === null || state.active_page === {page});
+      const changed = !{json.dumps(previous_signature)} ||
+        state.id_signature !== {json.dumps(previous_signature)};
+      return state.login || (target && (state.wrong_shape || (changed && state.ready)));
+    }}"""
 
 
 def _import_async_playwright() -> Any:
@@ -169,10 +195,11 @@ class CdpSucaiDriver:
         self._row_selector = row_selector
         self._poll_interval_s = float(poll_interval_s)
         self._closed = False
+        self._settled_page: int | None = None
+        self._settled_signature = ''
 
     @property
     def page(self) -> Any:
-        """Underlying Playwright ``Page`` (or compatible test double)."""
         return self._page
 
     @classmethod
@@ -299,20 +326,24 @@ class CdpSucaiDriver:
             )
         return target
 
-    async def _probe_settle_evidence(self) -> str:
+    async def _probe_settle_evidence(self) -> dict[str, Any]:
         try:
             raw = await self._page.evaluate(_SETTLE_EVIDENCE_JS)
-        except Exception as exc:
-            return f'evidence_error={type(exc).__name__}'
-        if not isinstance(raw, dict):
-            return f'evidence={raw!r}'
-        rows = raw.get('rows', 0)
-        cells = raw.get('cells', 0)
-        pag = raw.get('pagination', '')
-        has_node = raw.get('has_icestark', False)
+        except Exception:
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _format_settle_evidence(raw: dict[str, Any]) -> str:
         return (
-            f'rows={rows} cells={cells} has_icestark={has_node} '
-            f'pagination={pag!r}'
+            f'rows={raw.get("rows", 0)} cells={raw.get("cells", 0)} '
+            f'has_icestark={raw.get("has_icestark", False)} '
+            f'pagination={raw.get("pagination", "")!r} '
+            f'loading={raw.get("loading")} '
+            f'product_rows={raw.get("product_rows")} '
+            f'expected_rows={raw.get("expected_rows")} '
+            f'active_page={raw.get("active_page")} '
+            f'placeholder={raw.get("placeholder")}'
         )
 
     async def _settle_if_all_sucai(self, url: str) -> None:
@@ -321,23 +352,38 @@ class CdpSucaiDriver:
         wait_fn = getattr(self._page, 'wait_for_function', None)
         if not callable(wait_fn):
             return
+        raw_page = parse_qs(urlsplit(url).query).get('current', ['1'])[0]
+        page = int(raw_page) if raw_page.isascii() and raw_page.isdigit() else 1
+        previous = self._settled_signature if page != self._settled_page else ''
         try:
             await wait_fn(
-                _ALL_SUCAI_SETTLE_JS,
+                _settle_condition(page, previous),
                 timeout=self._settle_timeout_ms,
             )
         except Exception as exc:
-            evidence = await self._probe_settle_evidence()
+            evidence = self._format_settle_evidence(
+                await self._probe_settle_evidence()
+            )
             raise CdpDriverError(
                 'settle_all_sucai',
                 ALL_SUCAI_ROUTE_SPEC.row_selector,
-                (
-                    f'all_sucai table did not settle within '
-                    f'{self._settle_timeout_ms}ms ({evidence}): {exc}'
-                ),
+                f'all_sucai page {page} did not settle within '
+                f'{self._settle_timeout_ms}ms ({evidence}): {exc}',
                 url=self._safe_page_url(),
                 cause=exc,
             ) from exc
+        state = await self._probe_settle_evidence()
+        if state.get('wrong_shape'):
+            evidence = self._format_settle_evidence(state)
+            raise CdpDriverError(
+                'settle_all_sucai',
+                ALL_SUCAI_ROUTE_SPEC.row_selector,
+                f'all_sucai page {page} has an unexpected table ({evidence})',
+                url=self._safe_page_url(),
+            )
+        if state.get('ready') and not state.get('login'):
+            self._settled_page = page
+            self._settled_signature = state.get('id_signature') or ''
 
     async def current_url(self) -> str:
         """Return the active page URL, probing ``location.href`` if blank."""

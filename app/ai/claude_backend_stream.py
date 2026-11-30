@@ -11,6 +11,7 @@ import json
 import logging
 import time
 
+from app.ai.claude_backend_persist import session_matches_task
 from app.ai.claude_backend_turn_hold import (
     REDRIVE_INSTRUCTION,
     open_work_banner,
@@ -634,7 +635,11 @@ class _StreamMixin:
                     # For --resume runs this is a no-op (value
                     # already in DB); for fresh runs it's the
                     # end-of-plan-phase checkpoint.
-                    if self.session_id:
+                    if self.session_id and session_matches_task(
+                        task,
+                        getattr(self, 'profile_id', 'default'),
+                        getattr(self, 'model_override', None),
+                    ):
                         task.session_id = self.session_id
                     await db.commit()
                     await event_bus.emit(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-import json
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -20,46 +19,47 @@ from app.main_3_4.ai_orchestration import (
     resolve_candidate_generation_method,
     run_orchestrator_with_ai,
 )
+from app.main_3_4.concurrency import REVIEW_SLOT_CONCURRENCY
+from app.main_3_4.item_claims import claim_workbench_item
 from app.main_3_4.orchestrator import (
     FetcherLike,
     OrchestrationConflictError,
     OrchestrationError,
 )
 from app.main_3_4.review import AIReviewResult, VisionReviewer, run_ai_review
-from app.main_3_4.scan_transport import (
-    CdpScanDriver,
-    scan_store_inventory,
-    upsert_scan_entries,
-)
-from app.main_3_4.scanner import QianniuScanTransport, ScannedWorkbenchItem
+from app.main_3_4.review_concurrency import review_slot_results
+from app.main_3_4.reviewer_select import review_targets, reviewer_for_model
+from app.main_3_4.scan_transport import CdpScanDriver, execute_store_scan
+from app.main_3_4.scanner import QianniuScanTransport
 from app.main_3_4.schemas import (
     AIReviewRequest,
     AIReviewResponse,
     GenerateRequest,
     HumanReviewRequest,
     RetryRequest,
-    ScanItemInput,
     ScanRequest,
     ScanResponse,
     WorkbenchItemOut,
     WritebackPlanResponse,
 )
 from app.main_3_4.slot_state import (
+    can_approve_candidate,
     candidate_human_decision,
     compute_human_review_item_outcome,
-    infer_implicit_retry_slots,
     missing_unfilled_slots_for_resume,
     parse_slot_occupancy,
     resolve_retry_next_snapshot,
+    reviewable_candidates,
     select_active_candidates_by_slot,
     select_primary_candidate,
-    validate_explicit_retry_slots,
 )
 from app.main_3_4.slot_utils import (
     build_human_review_record,
-    build_slot_retry_plan,
+    candidate_reference_slots,
+    candidate_target_aspect,
     collect_active_ai_review_summary,
     effective_slot_index,
+    filter_supported_kwargs,
     format_ai_reject_reason,
     reference_images_for_candidate,
     select_primary_ai_review_candidate,
@@ -83,16 +83,24 @@ from app.main_3_4.state import (
 )
 from app.main_3_4.wiring import (
     CandidateGeneratorFn,
+    _unwrap_dep,
     format_scan_error_detail,
+    get_browser_manager,
     get_candidate_generator,
+    get_mtop_scan_transport,
     get_scan_driver,
     get_source_fetcher,
     get_vision_reviewer,
     monotonic_iso_clock,
+    resolve_managed_mtop_cookies,
 )
 from app.models.main_3_4 import Main34Candidate, Main34Item
 from app.models.user import User
-from app.taobao_publish.submit_contract import GateResolution
+from app.routers.main_3_4_action_helpers import (
+    explicit_generate_slot_opts as _explicit_generate_slot_opts,
+    merge_retry_plan as _merge_retry_plan,
+    resolve_retry_target_slots as _resolve_retry_target_slots,
+)
 
 actions_router = APIRouter()
 
@@ -106,18 +114,6 @@ def _refuse_task_agent(user: User) -> None:
                 'a 3:4 candidate image'
             ),
         )
-
-
-async def _upsert_scan_entries(
-    db: AsyncSession,
-    store_id: str,
-    entries: Sequence[ScanItemInput | ScannedWorkbenchItem],
-    now: str,
-) -> list[Main34Item]:
-    try:
-        return await upsert_scan_entries(db, store_id, entries, now)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
 
 
 async def _call_orchestrator(
@@ -218,39 +214,6 @@ async def _run_generation_step(
     return await repo.hydrate_item(db, item)
 
 
-async def _scan_human_gate(
-    db: AsyncSession, store_id: str, detail: str
-) -> ScanResponse:
-    return ScanResponse(
-        ok=False,
-        store_id=store_id,
-        scanned_count=0,
-        gate_resolution=GateResolution.HUMAN_REQUIRED.value,
-        detail=detail,
-        counts=await repo.build_counts(db, store_id),
-        items=[],
-    )
-
-
-def _build_scan_ok_response(
-    store_id: str,
-    now: str,
-    counts: dict[str, int],
-    items: list[WorkbenchItemOut],
-    detail: str | None = None,
-) -> ScanResponse:
-    return ScanResponse(
-        ok=True,
-        store_id=store_id,
-        scanned_count=len(items),
-        gate_resolution=GateResolution.RESOLVED.value,
-        detail=detail,
-        last_scanned_at=now,
-        counts=counts,
-        items=items,
-    )
-
-
 @actions_router.post('/scan', response_model=ScanResponse)
 async def trigger_scan(
     store_id: str,
@@ -260,43 +223,19 @@ async def trigger_scan(
     scan_driver: CdpScanDriver | QianniuScanTransport | None = Depends(
         get_scan_driver
     ),
+    mtop_transport: Any = Depends(get_mtop_scan_transport),
+    manager: Any = Depends(get_browser_manager),
 ):
-    """Scan Qianniu inventory via injected CDP driver or surface human gate."""
-    await repo.require_taobao_store(db, store_id)
-    now = repo.now_iso()
-    if body.items:
-        touched = await _upsert_scan_entries(db, store_id, body.items, now)
-        return _build_scan_ok_response(
-            store_id,
-            now,
-            await repo.build_counts(db, store_id),
-            await repo.hydrate_items(db, touched),
-        )
-    if scan_driver is None:
-        return await _scan_human_gate(
-            db,
-            store_id,
-            'SCANNER_UNAVAILABLE: No verified Qianniu scanner injected; '
-            'provide scanned item records to inventory',
-        )
-    scan_result = await scan_store_inventory(scan_driver)
-    if not scan_result.ok:
-        return await _scan_human_gate(
-            db, store_id, format_scan_error_detail(scan_result.error)
-        )
-    touched = await _upsert_scan_entries(db, store_id, scan_result.items, now)
-    anomaly_detail = (
-        f'ANOMALIES: {len(scan_result.anomalies)} item(s) with 0 source 1:1 '
-        'images'
-        if scan_result.anomalies
-        else None
-    )
-    return _build_scan_ok_response(
+    """Scan Qianniu inventory progressively via MTOP or CDP fallback."""
+    return await execute_store_scan(
+        db,
         store_id,
-        now,
-        await repo.build_counts(db, store_id),
-        await repo.hydrate_items(db, touched),
-        detail=anomaly_detail,
+        body,
+        scan_driver=scan_driver,
+        mtop_transport=_unwrap_dep(mtop_transport, get_mtop_scan_transport),
+        manager=_unwrap_dep(manager, get_browser_manager),
+        cookies_resolver=resolve_managed_mtop_cookies,
+        error_formatter=format_scan_error_detail,
     )
 
 
@@ -305,16 +244,14 @@ async def trigger_scan(
 )
 async def start_item_generation(
     store_id: str,
-    item_id: str,
     body: GenerateRequest = Body(default_factory=GenerateRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     fetcher: FetcherLike = Depends(get_source_fetcher),
     orchestrate: CandidateGeneratorFn = Depends(get_candidate_generator),
+    item: Main34Item = Depends(claim_workbench_item),
 ):
     """Transition into GENERATING and generate empty 3:4 slots (resumable)."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
     all_cands = await repo.list_candidates(db, item.id)
     active = select_active_candidates_by_slot(all_cands)
     snap = repo.snapshot_from_records(item, select_primary_candidate(active))
@@ -324,10 +261,22 @@ async def start_item_generation(
         raise HTTPException(
             status_code=409, detail='Item generation is already in progress'
         )
+    has_explicit = any(
+        val is not None
+        for val in (
+            body.slot_indices,
+            body.borrow_source_slot,
+            body.reference_slots,
+            body.target_aspect,
+        )
+    )
     if snap.status in (
         WorkbenchItemStatus.UNSCANNED,
         WorkbenchItemStatus.MISSING_3_4,
     ):
+        slot_opts = (
+            _explicit_generate_slot_opts(item, body) if has_explicit else None
+        )
         return await _run_generation_step(
             db,
             store_id,
@@ -339,18 +288,31 @@ async def start_item_generation(
             orchestrate=orchestrate,
             allow_retry=False,
             automatic=False,
+            slot_opts=slot_opts,
             generation_kwargs=extract_generation_request_kwargs(body),
         )
     if snap.status in (
         WorkbenchItemStatus.AI_REVIEWING,
         WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+        WorkbenchItemStatus.PENDING_WRITEBACK,
+        WorkbenchItemStatus.DONE,
     ):
-        missing = missing_unfilled_slots_for_resume(
-            repo.parse_json_list(item.source_images),
-            parse_slot_occupancy(item.slot_occupancy),
-            active,
-        )
-        if missing:
+        if has_explicit:
+            slot_opts = _explicit_generate_slot_opts(
+                item, body, resume_missing_slots=True
+            )
+        else:
+            missing = missing_unfilled_slots_for_resume(
+                repo.parse_json_list(item.source_images),
+                parse_slot_occupancy(item.slot_occupancy),
+                active,
+            )
+            slot_opts = (
+                {'target_slots': missing, 'resume_missing_slots': True}
+                if missing
+                else None
+            )
+        if slot_opts is not None:
             return await _run_generation_step(
                 db,
                 store_id,
@@ -362,10 +324,7 @@ async def start_item_generation(
                 orchestrate=orchestrate,
                 allow_retry=False,
                 automatic=False,
-                slot_opts={
-                    'target_slots': missing,
-                    'resume_missing_slots': True,
-                },
+                slot_opts=slot_opts,
                 generation_kwargs=extract_generation_request_kwargs(body),
             )
     raise HTTPException(
@@ -387,24 +346,6 @@ def _status_snapshot_for_resume(
     )
 
 
-def _merge_retry_plan(
-    all_cands: Sequence[Main34Candidate],
-    target_slots: Sequence[int] | None,
-    *,
-    increment_retry: bool,
-) -> dict[str, Any]:
-    if not target_slots:
-        return {'target_slots': None}
-    overrides, counts = build_slot_retry_plan(
-        all_cands, target_slots, increment_retry=increment_retry
-    )
-    return {
-        'target_slots': list(target_slots),
-        'slot_method_overrides': overrides or None,
-        'slot_retry_counts': counts or None,
-    }
-
-
 async def _handle_ai_rejected_outcome(
     db: AsyncSession,
     store_id: str,
@@ -415,14 +356,22 @@ async def _handle_ai_rejected_outcome(
     fresh_results: Mapping[str, AIReviewResult],
     *,
     auto_retry: bool,
+    scoped: bool,
     fetcher: FetcherLike,
     orchestrate: CandidateGeneratorFn,
 ) -> tuple[bool, bool]:
     item.last_error = format_ai_reject_reason(
         rejected_cands, fresh_results, repo.parse_json_dict
     )
+    if scoped:
+        rejected_cands = [
+            c
+            for c in rejected_cands
+            if c.candidate_id in fresh_results
+            and effective_slot_index(c) is not None
+        ]
     next_snap = apply_ai_review(snap, AIOutcome.REJECT)
-    if not auto_retry:
+    if not auto_retry or not rejected_cands:
         item.status = next_snap.status.value
         item.auto_retry_count = next_snap.auto_retry_count
         item.updated_at = repo.now_iso()
@@ -443,35 +392,66 @@ async def _handle_ai_rejected_outcome(
     item.updated_at = repo.now_iso()
     await db.commit()
     await db.refresh(item)
-    slot_list = [effective_slot_index(c) for c in rejected_cands]
-    retry_slots = (
-        sorted({int(s) for s in slot_list if s is not None})
-        if all(s is not None for s in slot_list)
-        else None
+    sources = repo.parse_json_list(item.source_images)
+    groups: dict[str, list[Main34Candidate]] = {}
+    for cand in rejected_cands:
+        groups.setdefault(candidate_target_aspect(cand), []).append(cand)
+    after_iso = max((c.created_at for c in all_cands), default=None)
+    retried = False
+    errors = []
+    for aspect, candidates in groups.items():
+        history = [c for c in all_cands if candidate_target_aspect(c) == aspect]
+        slots = {effective_slot_index(c) for c in candidates}
+        retry_slots = (
+            None if None in slots else sorted(s for s in slots if s is not None)
+        )
+        options = _merge_retry_plan(
+            history, retry_slots, increment_retry=True, sources=sources
+        )
+        references = {}
+        for candidate in candidates:
+            slot = effective_slot_index(candidate)
+            refs = candidate_reference_slots(candidate, sources)
+            if slot is not None and refs:
+                references[slot] = refs
+        if references:
+            options['slot_reference_slots'] = references
+        options['target_aspect'] = aspect
+        if item.status != WorkbenchItemStatus.AI_REJECTED.value:
+            item.status = WorkbenchItemStatus.AI_REJECTED.value
+            await db.commit()
+        try:
+            await _call_orchestrator(
+                orchestrate,
+                db,
+                store_id,
+                item.item_id,
+                fetcher=fetcher,
+                allow_retry=True,
+                automatic=not retried,
+                after_iso=after_iso,
+                slot_opts=options,
+                extra_kwargs=merge_retry_generation_kwargs(None, history),
+            )
+        except OrchestrationError as exc:
+            errors.append(str(exc))
+            await _revert_failed_generation(
+                db,
+                item,
+                WorkbenchItemStatus.AI_REVIEWING
+                if retried
+                else WorkbenchItemStatus.MISSING_3_4,
+                str(exc),
+            )
+        else:
+            retried = True
+            after_iso = item.updated_at
+    if retried and errors:
+        item.last_error = '；'.join(errors)
+        await db.commit()
+    return retried, not retried and not can_auto_retry(
+        item.auto_retry_count, DEFAULT_MAX_AUTO_RETRIES
     )
-    try:
-        await _call_orchestrator(
-            orchestrate,
-            db,
-            store_id,
-            item.item_id,
-            fetcher=fetcher,
-            allow_retry=True,
-            automatic=True,
-            after_iso=max((c.created_at for c in all_cands), default=None),
-            slot_opts=_merge_retry_plan(
-                all_cands, retry_slots, increment_retry=True
-            ),
-            extra_kwargs=merge_retry_generation_kwargs(None, all_cands),
-        )
-        return True, False
-    except OrchestrationError as exc:
-        await _revert_failed_generation(
-            db, item, WorkbenchItemStatus.MISSING_3_4, str(exc)
-        )
-        return False, not can_auto_retry(
-            item.auto_retry_count, DEFAULT_MAX_AUTO_RETRIES
-        )
 
 
 @actions_router.post(
@@ -479,29 +459,24 @@ async def _handle_ai_rejected_outcome(
 )
 async def trigger_ai_review(
     store_id: str,
-    item_id: str,
     body: AIReviewRequest = Body(default_factory=AIReviewRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     reviewer: VisionReviewer | None = Depends(get_vision_reviewer),
     fetcher: FetcherLike = Depends(get_source_fetcher),
     orchestrate: CandidateGeneratorFn = Depends(get_candidate_generator),
+    item: Main34Item = Depends(claim_workbench_item),
 ):
     """Run per-slot deterministic + reference-paired vision AI review."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
+    reviewer = reviewer_for_model(reviewer, body.review_model)
     all_cands = await repo.list_candidates(db, item.id)
     active = select_active_candidates_by_slot(all_cands)
 
+    scoped = bool(body.candidate_id or body.slot_indices)
     if body.candidate_id:
         to_review = [await repo.target_candidate(db, item, body.candidate_id)]
     else:
-        if not active:
-            raise HTTPException(
-                status_code=404, detail='No candidate image attached for item'
-            )
-        unreviewed = [c for c in active if c.ai_review is None]
-        to_review = unreviewed if unreviewed else active
+        to_review = review_targets(active, body.slot_indices)
 
     snap = repo.snapshot_from_records(item, to_review[0])
     try:
@@ -517,33 +492,37 @@ async def trigger_ai_review(
 
     sources = repo.parse_json_list(item.source_images)
     fresh_results: dict[str, AIReviewResult] = {}
-    for cand in to_review:
-        resolved_path = await asyncio.to_thread(
-            repo.resolve_candidate_path, cand
+
+    async def review(cand: Main34Candidate, reviewer: VisionReviewer | None):
+        path = await asyncio.to_thread(repo.resolve_candidate_path, cand)
+        method = cand.generation_method or resolve_candidate_generation_method(
+            cand
         )
-        refs = reference_images_for_candidate(
-            cand, sources, repo.parse_json_list
+        review_kwargs = filter_supported_kwargs(
+            run_ai_review,
+            {
+                'item_id': item.item_id,
+                'title': item.title,
+                'reference_images': reference_images_for_candidate(
+                    cand, sources, repo.parse_json_list
+                ),
+                'reviewer': reviewer,
+                'slot_index': effective_slot_index(cand),
+                'generation_method': method,
+                'strict_text_check': method.strip().lower() == 'ai',
+            },
+            {'target_aspect': candidate_target_aspect(cand)},
         )
-        cand_method = (
-            cand.generation_method or resolve_candidate_generation_method(cand)
-        )
-        strict = cand_method.strip().lower() == 'ai'
-        res = await run_ai_review(
-            resolved_path,
-            item_id=item.item_id,
-            title=item.title,
-            reference_images=refs,
-            reviewer=reviewer,
-            slot_index=effective_slot_index(cand),
-            generation_method=cand_method,
-            strict_text_check=strict,
-        )
-        cand.ai_review = json.dumps(
-            res.model_dump(mode='json'), ensure_ascii=False
-        )
-        await db.commit()
-        await db.refresh(cand)
-        fresh_results[cand.candidate_id] = res
+        return await run_ai_review(path, **review_kwargs)
+
+    for start in range(0, len(to_review), REVIEW_SLOT_CONCURRENCY):
+        slots = to_review[start : start + REVIEW_SLOT_CONCURRENCY]
+        async with review_slot_results(slots, reviewer, review) as results:
+            async for cand, res in results:
+                cand.ai_review = res.model_dump_json()
+                await db.commit()
+                await db.refresh(cand)
+                fresh_results[cand.candidate_id] = res
 
     review_entries, verdicts, rejected_cands, has_unreviewed = (
         collect_active_ai_review_summary(
@@ -551,6 +530,10 @@ async def trigger_ai_review(
         )
     )
 
+    if scoped:
+        review_entries = [
+            r for r in review_entries if r.candidate_id in fresh_results
+        ]
     agg_status = aggregate_item_ai_status(
         verdicts, has_unreviewed_slots=has_unreviewed
     )
@@ -564,6 +547,7 @@ async def trigger_ai_review(
             rejected_cands,
             fresh_results,
             auto_retry=body.auto_retry,
+            scoped=scoped,
             fetcher=fetcher,
             orchestrate=orchestrate,
         )
@@ -593,52 +577,22 @@ async def trigger_ai_review(
     )
 
 
-async def _resolve_retry_target_slots(
-    db: AsyncSession,
-    item: Main34Item,
-    body: RetryRequest,
-    active: Sequence[Main34Candidate],
-) -> tuple[list[int] | None, bool]:
-    sources = repo.parse_json_list(item.source_images)
-    occupancy = parse_slot_occupancy(item.slot_occupancy)
-    if not (body.slot_indices or body.candidate_ids):
-        return (
-            infer_implicit_retry_slots(item.status, sources, occupancy, active),
-            False,
-        )
-    raw_slots = list(body.slot_indices or ())
-    for cid in body.candidate_ids or ():
-        cand = await repo.target_candidate(db, item, cid)
-        s_idx = effective_slot_index(cand)
-        if s_idx is not None:
-            raw_slots.append(s_idx)
-    if not raw_slots:
-        return None, True
-    try:
-        validated = validate_explicit_retry_slots(raw_slots, sources, occupancy)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return sorted(validated), True
-
-
 @actions_router.post('/items/{item_id}/retry', response_model=WorkbenchItemOut)
 async def retry_item_generation(
     store_id: str,
-    item_id: str,
     body: RetryRequest = Body(default_factory=RetryRequest),
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
     fetcher: FetcherLike = Depends(get_source_fetcher),
     orchestrate: CandidateGeneratorFn = Depends(get_candidate_generator),
+    item: Main34Item = Depends(claim_workbench_item),
 ):
     """Regenerate rejected or explicitly selected 3:4 slots."""
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
     all_cands = await repo.list_candidates(db, item.id)
     active = select_active_candidates_by_slot(all_cands)
     snap = repo.snapshot_from_records(item, select_primary_candidate(active))
 
-    target_slots, explicit = await _resolve_retry_target_slots(
+    target_slots, explicit, resolved_aspect = await _resolve_retry_target_slots(
         db, item, body, active
     )
     has_human_rejected = any(
@@ -654,6 +608,23 @@ async def retry_item_generation(
     except (RetryLimitExceededError, StateTransitionError) as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
+    slot_opts = _merge_retry_plan(
+        all_cands,
+        target_slots,
+        increment_retry=body.automatic,
+        sources=repo.parse_json_list(item.source_images),
+        borrow_source_slot=body.borrow_source_slot,
+    )
+    if body.reference_slots is not None:
+        slot_opts['reference_slots'] = list(body.reference_slots)
+    if resolved_aspect is not None:
+        slot_opts['target_aspect'] = resolved_aspect
+    gen_kwargs = merge_retry_generation_kwargs(body, all_cands)
+    if resolved_aspect is not None:
+        gen_kwargs['target_aspect'] = resolved_aspect
+    if body.reference_slots is not None:
+        gen_kwargs['reference_slots'] = list(body.reference_slots)
+
     return await _run_generation_step(
         db,
         store_id,
@@ -665,10 +636,8 @@ async def retry_item_generation(
         orchestrate=orchestrate,
         allow_retry=True,
         automatic=body.automatic,
-        slot_opts=_merge_retry_plan(
-            all_cands, target_slots, increment_retry=body.automatic
-        ),
-        generation_kwargs=merge_retry_generation_kwargs(body, all_cands),
+        slot_opts=slot_opts,
+        generation_kwargs=gen_kwargs,
     )
 
 
@@ -728,7 +697,15 @@ async def record_human_review(
             await repo.target_candidate(db, item, body.candidate_id)
         )
 
+    sources = repo.parse_json_list(item.source_images)
+    occupancy = parse_slot_occupancy(item.slot_occupancy)
+    active = select_active_candidates_by_slot(await repo.list_candidates(db, item.id))
+    eligible = reviewable_candidates(sources, occupancy, active)
+    if any(c not in eligible for c in targeted):
+        raise HTTPException(409, '候选图已被替换或该比例的格位已有图片，请刷新后核对。')
     for cand in targeted:
+        if body.decision == 'approve' and not can_approve_candidate(cand):
+            raise HTTPException(409, '请先完成这张候选图的 AI 审核，已驳回的图需重做。')
         try:
             apply_human_review(
                 repo.snapshot_from_records(item, cand),
@@ -743,15 +720,8 @@ async def record_human_review(
     )
     for cand in targeted:
         cand.human_review = payload
-    active = select_active_candidates_by_slot(
-        await repo.list_candidates(db, item.id)
-    )
     item.status, item.last_error = compute_human_review_item_outcome(
-        body.decision,
-        note,
-        repo.parse_json_list(item.source_images),
-        parse_slot_occupancy(item.slot_occupancy),
-        active,
+        body.decision, note, sources, occupancy, eligible
     )
     item.updated_at = now
     await db.commit()

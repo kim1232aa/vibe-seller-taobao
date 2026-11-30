@@ -239,7 +239,27 @@ Skills can declare `requires: [<prereq-skill-name>]` in their YAML frontmatter. 
 
 Several skills are layered: e.g. `noon-ads` needs `noon-shared`'s login flow and URL map before any ad work makes sense. The frontmatter names the layering once; the hint reminds an agent that skipped the prerequisite, without blocking the skill it asked for.
 
-Each e-commerce platform ships as one such family: `amazon-shared` + `amazon-{ads,listing}`, `noon-shared` + `noon-{ads,…}`, and — for Taobao/Tmall — `qianniu-shared` + `qianniu-{listing,ads}`. Qianniu differs from the Amazon/Noon (Ziniao) families in its browser layer: it runs on the **chrome** backend with a **human-in-the-loop login** (QR scan or slider-captcha + SMS — no auto-captcha), a wrong-account hard gate, and a promo/公告 popup-close loop; its exports are GB18030-encoded CSV. All writes (Excel `批量导入`, ad-plan changes) are surfaced for human review, never auto-executed.
+Each e-commerce platform ships as one such family: `amazon-shared` +
+`amazon-{ads,listing}`, `noon-shared` + `noon-{ads,…}`, and — for
+Taobao/Tmall — `qianniu-shared` with `qianniu-listing`, `qianniu-ads`,
+`qianniu-collect`, `qianniu-main-image`, `qianniu-growth`, and `qianniu-sycm`.
+`qianniu-main-image-ops` builds on `qianniu-main-image`.
+
+Unlike the Amazon/Noon (Ziniao) skills, the Qianniu skills use the **chrome**
+backend with a **human-in-the-loop login**: scan a QR code or complete login
+in the visible store browser. The post-submit helper can make a bounded
+attempt at the supported rightward slider, but the automatic attempt is off
+by default (`captcha_auto_solve` in Settings → General, mirrored to
+`CAPTCHA_AUTO_SOLVE`). The normal skill flow does not call the autofill
+helper, and keepalive never fills a login form or attempts a slider. If
+verification is still required, the user takes over in the browser; puzzle,
+click-select, and SMS challenges are always manual. See
+[Taobao-family browser sessions](browser.md#taobao-family-browser-sessions).
+
+The shared skill checks the account against the bound store, closes
+promo/公告 popups, and documents GB18030-encoded CSV exports. The listing
+and ads skills surface writes such as Excel `批量导入` and ad-plan changes
+for human review rather than executing them automatically.
 
 ### Frontmatter format
 

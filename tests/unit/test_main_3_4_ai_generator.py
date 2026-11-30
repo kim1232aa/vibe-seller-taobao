@@ -47,12 +47,16 @@ from app.main_3_4.ai_generator import (
     resolve_slot_method,
     scale_source_for_outpaint,
 )
-from app.main_3_4.ai_generator_prompts import parse_ai_mode
+from app.main_3_4.ai_generator_prompts import (
+    extract_generation_request_kwargs,
+    parse_ai_mode,
+)
 from app.main_3_4.generator import (
     TARGET_HEIGHT,
     TARGET_WIDTH,
     candidate_filename,
 )
+from app.main_3_4.schemas import GenerateRequest
 
 pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -189,38 +193,53 @@ def test_resolve_slot_method_never_silently_downgrades_user_ai_choice():
     )
 
 
-def test_prompts_and_qc_mapping_cover_outpaint_and_full_image_constraints():
-    outpaint_prompt = build_ai_generation_prompt(
-        'Acme Cotton Briefs', 2, ai_mode='outpaint'
+def test_prompt_styles_are_short_image_to_image_briefs():
+    # Every addition the old briefs named is still named: price, promotion,
+    # brand, frame line, watermark, extra product.
+    additions = (
+        'Do not add any new text, price, promotional wording, brand, logo, '
+        'frame line, watermark or extra product.'
     )
-    assert '3:4' in outpaint_prompt
-    assert 'Slot #2' in outpaint_prompt
-    assert 'Keep the whole centre area EXACTLY as it is' in outpaint_prompt
-    assert 'NO text' in outpaint_prompt
-    assert 'NO logos' in outpaint_prompt
-    assert 'NO extra products' in outpaint_prompt
-    assert 'NO frame lines' in outpaint_prompt
 
-    full_prompt = build_ai_generation_prompt(
-        'Acme Cotton Briefs', 3, ai_mode='full_image'
-    )
-    assert '3:4' in full_prompt
-    assert '逐字保留' in full_prompt
-    assert (
-        '中文' in full_prompt
-        and '数字' in full_prompt
-        and '英文' in full_prompt
-    )
-    assert '不许改商品本身' in full_prompt
-    assert '卖点' in full_prompt and '价格' in full_prompt
-    assert '促销语' in full_prompt and '品牌' in full_prompt
+    extend = build_ai_generation_prompt('Acme Briefs', 2)
+    assert extend.startswith('Extend the background')
+    # The product itself must not be altered.
+    assert 'the product, its shape, colour, print and stitching' in extend
+    # Existing copy is a selling point, not clutter: it must be named as kept.
+    assert 'all existing text, labels, badges and selling points' in extend
+    assert additions in extend
+    # A blanket "no text" deletes the product's own copy (the 2026-11 bug).
+    assert 'No text, no logos' not in extend
 
+    white = build_ai_generation_prompt('Acme Briefs', 2, prompt_style='white')
+    assert 'Replace only the background' in white
+    assert 'white studio backdrop' in white
+    assert 'all existing text, labels, badges and selling points' in white
+    assert additions in white
+
+    scene = build_ai_generation_prompt('Acme Briefs', 2, prompt_style='scene')
+    assert scene.startswith('Product: Acme Briefs.')
+    assert 'ivory linen' in scene
+    assert 'all existing text, labels, badges and selling points' in scene
+    assert additions in scene
+
+    for prompt in (extend, white, scene):
+        # Still a brief, not a wall of constraints.
+        assert len(prompt) < 600
+        assert 'No text, no logos' not in prompt
+
+
+def test_invalid_prompt_style_is_rejected():
+    with pytest.raises(AIGenerationError):
+        build_ai_generation_prompt('x', 1, prompt_style='collage')
+
+
+def test_qc_mapping_and_review_instructions_still_cover_checks():
     extra = ai_review_extra_instructions('{"seam_y":[240,1680]}')
     assert '无乱码' in extra and 'text_matches_original' in extra
     assert '货对版' in extra and 'same_product' in extra
     assert '无变形' in extra and 'no_artifacts' in extra
-    assert '新增' in extra and '接缝' in extra
-    assert 'seam_y' in extra
+    assert '接缝' in extra and 'seam_y' in extra
     assert set(AI_QC_CHECK_MAP) >= {'货对版', '无乱码', '无变形'}
 
 
@@ -293,6 +312,7 @@ async def test_generate_ai_outpaint_default_preserves_original_center_and_record
         title='Widget Pack',
         output_dir=out_dir,
         staging_dir=tmp_path / 'stage',
+        ai_mode='outpaint',
     )
 
     # Verify Magpie contract via app.vision.generate_image & workbench default model.
@@ -372,6 +392,7 @@ async def test_outpaint_flags_visible_seam_and_handles_non_square_source(
         'widget-006',
         1,
         output_dir=tmp_path / 'out_wide',
+        ai_mode='outpaint',
         generate_image_fn=_clashing_ai,
     )
     geom = res.outpaint_geometry
@@ -411,7 +432,7 @@ async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
     assert captured['ref_size'] == (800, 800)
     assert captured['aspect_ratio'] == '3:4'
     assert captured['model'] == 'gptfree-pool/gpt-image-2.6'
-    assert '逐字保留' in captured['prompt']
+    assert captured['prompt'].startswith('Extend the background')
     assert res.ai_mode is AIMode.FULL_IMAGE
     assert res.risk == RISK_FULL_IMAGE_TEXT_DISTORTION
     assert res.outpaint_geometry is None
@@ -569,3 +590,13 @@ def test_filename_uniqueness_and_module_line_limit_hygiene():
         assert os_path_tok not in text
         assert not drive_re.search(text)
         assert not exe_re.search(text)
+
+
+def test_generate_request_carries_prompt_style_into_options():
+    body = GenerateRequest(generation_method='ai', prompt_style='scene')
+    kwargs = extract_generation_request_kwargs(body)
+    opts = build_slot_options(**kwargs)
+
+    assert kwargs['prompt_style'] == 'scene'
+    assert opts is not None
+    assert str(opts.prompt_style) == 'scene'

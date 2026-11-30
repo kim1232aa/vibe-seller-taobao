@@ -255,6 +255,7 @@ async def auto_run_task(task_id: str, store: Store | None):
             system_extra=bundle.system_extra,
             mode=bundle.mode,
             profile_id=task.ai_profile_id or DEFAULT_PROFILE_ID,
+            **({'model_override': task.ai_model} if task.ai_model else {}),
             no_store=not store,
             # One rule for every launch path: a planner only hands its
             # plan to the schedule as a proposal, non-plan-mode tasks

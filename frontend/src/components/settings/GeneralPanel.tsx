@@ -23,6 +23,7 @@ export function GeneralPanel({ currentUser, setCurrentUser }: GeneralPanelProps)
   const [defaultTimezone, setDefaultTimezone] = useState<string>(browserZone)
   const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>(true)
   const [browserHeadless, setBrowserHeadless] = useState<boolean>(false)
+  const [captchaAutoSolve, setCaptchaAutoSolve] = useState<boolean>(false)
   const [skillsAutoSync, setSkillsAutoSync] = useState<boolean>(true)
 
   useEffect(() => {
@@ -35,6 +36,9 @@ export function GeneralPanel({ currentUser, setCurrentUser }: GeneralPanelProps)
       }
       if (s.browser_headless !== undefined) {
         setBrowserHeadless(s.browser_headless === 'true')
+      }
+      if (s.captcha_auto_solve !== undefined) {
+        setCaptchaAutoSolve(s.captcha_auto_solve === 'true')
       }
       if (s.default_schedule_phase_mode === 'fanout' || s.default_schedule_phase_mode === 'single') {
         setDefaultPhaseMode(s.default_schedule_phase_mode)
@@ -106,6 +110,16 @@ export function GeneralPanel({ currentUser, setCurrentUser }: GeneralPanelProps)
     }
     setBrowserHeadless(next)
     try { await api.put('/api/settings', { browser_headless: next }) } catch { /* ignore */ }
+  }
+
+  const saveCaptchaAutoSolve = async (next: boolean) => {
+    const prev = captchaAutoSolve
+    setCaptchaAutoSolve(next)
+    try {
+      await api.put('/api/settings', { captcha_auto_solve: next })
+    } catch {
+      setCaptchaAutoSolve(prev)
+    }
   }
 
   const setDefaultPlanMode = async (newVal: boolean) => {
@@ -269,6 +283,23 @@ export function GeneralPanel({ currentUser, setCurrentUser }: GeneralPanelProps)
             />
             <span className="w-10 h-5 bg-gray-300 rounded-full relative transition-colors peer-checked:bg-indigo-600">
               <span className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform ${browserHeadless ? 'translate-x-5' : ''}`}></span>
+            </span>
+          </label>
+        </div>
+        <div className="flex items-center justify-between p-3 bg-gray-50 rounded-lg gap-3 mt-3">
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium">{t('settings.captchaAutoSolveTitle')}</p>
+            <p className="text-xs text-gray-500">{t('settings.captchaAutoSolveDesc')}</p>
+          </div>
+          <label className="inline-flex items-center cursor-pointer">
+            <input
+              type="checkbox"
+              className="sr-only peer"
+              checked={captchaAutoSolve}
+              onChange={e => saveCaptchaAutoSolve(e.target.checked)}
+            />
+            <span className="w-10 h-5 bg-gray-300 rounded-full relative transition-colors peer-checked:bg-indigo-600">
+              <span className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform ${captchaAutoSolve ? 'translate-x-5' : ''}`}></span>
             </span>
           </label>
         </div>

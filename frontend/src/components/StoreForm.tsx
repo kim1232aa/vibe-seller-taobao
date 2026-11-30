@@ -112,7 +112,7 @@ export function StoreForm({
   const [name, setName] = useState(initialValues?.name || '')
   const [backend] = useState(initialValues?.browser_backend || 'chrome')
   const [platforms, setPlatforms] = useState<string[]>(
-    initialValues?.platforms || ['amazon']
+    initialValues?.platforms || ['taobao']
   )
   const [showProxy, setShowProxy] = useState(
     !!(initialValues?.browser_config?.proxy_server || initialValues?.browser_config?.proxy_bypass)
@@ -241,18 +241,22 @@ export function StoreForm({
     const bc: Record<string, string> = {}
     if (backend === 'chrome' && proxyServer.trim()) bc.proxy_server = proxyServer.trim()
     if (backend === 'chrome' && proxyBypass.trim()) bc.proxy_bypass = proxyBypass.trim()
-    const platformCountries: Record<string, string[]> = { ...(initialValues?.platform_countries || {}) }
-    if (platforms.includes('taobao') && !(platformCountries.taobao?.length)) platformCountries.taobao = ['CN']
-    if (platforms.includes('tmall') && !(platformCountries.tmall?.length)) platformCountries.tmall = ['CN']
-    const defaultCountries: string[] = []
-    if (platforms.some(p => p === 'amazon' || p === 'noon')) defaultCountries.push('US')
-    if (platforms.some(p => p === 'taobao' || p === 'tmall')) defaultCountries.push('CN')
+    const existingPc = initialValues?.platform_countries || {}
+    const platformCountries: Record<string, string[]> = {}
+    for (const p of platforms) {
+      if (existingPc[p]?.length) {
+        platformCountries[p] = existingPc[p]
+      } else {
+        platformCountries[p] = p === 'taobao' || p === 'tmall' ? ['CN'] : ['US']
+      }
+    }
+    const defaultCountries = Array.from(new Set(Object.values(platformCountries).flat()))
     onSubmit({
       name: name.trim(),
       browser_backend: backend,
       browser_config: bc,
       platforms,
-      countries: initialValues?.countries?.length ? initialValues.countries : defaultCountries,
+      countries: defaultCountries,
       platform_countries: platformCountries,
       ...(backend === 'ziniao' && ziniaoProps.selectedZiniaoAccountId ? {
         ziniao_account_id: ziniaoProps.selectedZiniaoAccountId,

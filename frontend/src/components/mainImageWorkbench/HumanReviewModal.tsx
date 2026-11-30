@@ -1,7 +1,7 @@
 import type React from 'react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Main34Item } from '../../types'
+import type { CandidateOut, Main34Item } from '../../types'
 import {
   formatBytes,
   formatCandidateFilename,
@@ -24,6 +24,12 @@ export interface HumanReviewModalProps {
   rejectNote: string
   setRejectNote: (note: string) => void
   submittingReview: boolean
+}
+
+function canApprove(candidate: CandidateOut): boolean {
+  const verdict = candidate.ai_review?.verdict
+  const aiGenerated = candidate.generation_method === 'ai' || (!candidate.generation_method && /_ai\.[^./]+$/i.test(candidate.image_path))
+  return aiGenerated ? verdict === 'pass' || verdict === 'needs_human' : verdict !== 'reject'
 }
 
 export function HumanReviewModal({
@@ -60,6 +66,10 @@ export function HumanReviewModal({
 
   const activeSlot = slots[activeSlotIndex - 1] ?? slots[0]
   const activeCandidate = activeSlot.candidate
+  const borrowedLabel = activeSlot.referenceSlotIndex && activeSlot.referenceSlotIndex !== activeSlotIndex
+    ? t('mainImageWorkbench.table.borrowedReference', { index: activeSlot.referenceSlotIndex })
+    : !activeSlot.sourceUrl && activeSlot.referenceUrl
+      ? t('mainImageWorkbench.table.recordedReference') : null
   const aiReview = activeSlot.aiReview
   const verdict = activeSlot.aiVerdict ?? (
     activeSlot.state === 'candidate' && reviewItem.status === 'pending_human_review' && aiReview
@@ -70,9 +80,16 @@ export function HumanReviewModal({
   const isReadyToWriteback = reviewItem.status === 'pending_writeback'
 
   const candidateSlots = slots.filter(s => s.state === 'candidate' && s.candidate)
-  const remainingUnapprovedIds = candidateSlots
-    .filter(s => !s.isApproved)
-    .map(s => s.candidate!.candidate_id)
+  const squareSlots = slots.filter(s => !s.sourceUrl && s.squareCandidate && s.squareDisplayUrl)
+  const currentCandidates = [
+    ...candidateSlots.filter(s => s.displayUrl).map(s => s.candidate!),
+    ...squareSlots.map(s => s.squareCandidate!),
+  ]
+  const approvable = currentCandidates.filter(canApprove)
+  const remainingUnapprovedIds = approvable.filter(c => !c.human_review?.decision).map(c => c.candidate_id)
+  const selectableIds = approvable.filter(c => selectedCandIds.has(c.candidate_id)).map(c => c.candidate_id)
+  const canRecheck = reviewItem.status === 'pending_human_review' && currentCandidates.length > 0 &&
+    currentCandidates.every(c => c.human_review?.decision === 'approve' && canApprove(c))
 
   const toggleCandidateSelect = (candidateId: string) => {
     setSelectedCandIds(prev => {
@@ -208,9 +225,9 @@ export function HumanReviewModal({
           <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium">
               <span>ℹ</span>
-              <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，尺寸 ≥ 200px')}</span>
+              <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，最小 750×1000')}</span>
             </div>
-            {!isReadOnly && candidateSlots.length > 0 && (
+            {!isReadOnly && (isReadyToWriteback || remainingUnapprovedIds.length > 0) && (
               <span
                 className={`px-2 py-0.5 rounded font-medium ${
                   isReadyToWriteback
@@ -219,10 +236,10 @@ export function HumanReviewModal({
                 }`}
               >
                 {isReadyToWriteback
-                  ? t('mainImageWorkbench.humanReview.allConfirmedReady', '全部空位已确认完成，可点击「补到千牛」写回商品')
+                  ? t('mainImageWorkbench.humanReview.allConfirmedReady', '本次候选图已确认，可以补到千牛')
                   : t('mainImageWorkbench.humanReview.remainingUnconfirmed', {
                       count: remainingUnapprovedIds.length,
-                      defaultValue: `还有 ${remainingUnapprovedIds.length} 格未确认，确认全部空格后才可补到千牛`,
+                      defaultValue: `还有 ${remainingUnapprovedIds.length} 张候选图待确认`,
                     })}
               </span>
             )}
@@ -251,7 +268,8 @@ export function HumanReviewModal({
                       <span className="font-semibold text-[11px] text-gray-800">
                         #{slot.slotIndex}
                       </span>
-                      {!isReadOnly && slot.state === 'candidate' && candId && (
+                      {!isReadOnly && slot.state === 'candidate' && candId
+                        && slot.candidate && canApprove(slot.candidate) && (
                         <input
                           type="checkbox"
                           data-testid={`review-slot-check-${slot.slotIndex}`}
@@ -291,17 +309,40 @@ export function HumanReviewModal({
             </div>
           </div>
 
+          {squareSlots.length > 0 && (
+            <div className="flex flex-wrap gap-3">
+              {squareSlots.map(slot => {
+                const cand = slot.squareCandidate!
+                const label = t('mainImageWorkbench.humanReview.squareCandidate', { index: slot.slotIndex })
+                const src = toInlinePreviewUrl(slot.squareDisplayUrl)
+                const canReview = remainingUnapprovedIds.includes(cand.candidate_id)
+                return (
+                  <div key={cand.candidate_id} className="space-y-1 rounded border p-2">
+                    <a href={src} target="_blank" rel="noreferrer"><img src={src} alt={label} className="h-28 w-28 object-contain" /></a>
+                    <label className="flex items-center gap-1">
+                      {!isReadOnly && canReview && <input type="checkbox" checked={selectedCandIds.has(cand.candidate_id)} onChange={() => toggleCandidateSelect(cand.candidate_id)} />}
+                      {label}
+                    </label>
+                    <span>{cand.human_review?.decision === 'approve' ? t('mainImageWorkbench.table.slotApproved')
+                      : cand.human_review?.decision === 'reject' ? t('mainImageWorkbench.table.slotRejected')
+                      : slot.squareCandidate?.ai_review?.verdict === 'reject' ? t('mainImageWorkbench.table.slotAiReject') : null}</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
           {/* Side-by-side comparison for active slot i */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-gray-800">
-                  {t('mainImageWorkbench.humanReview.slotOriginalTitle', {
+                  {borrowedLabel || t('mainImageWorkbench.humanReview.slotOriginalTitle', {
                     index: activeSlotIndex,
                     defaultValue: `第 #${activeSlotIndex} 张 1:1 原图`,
                   })}
                 </span>
-                {activeSlot.sourceUrl && onOpenLightbox && (
+                {activeSlot.referenceUrl && onOpenLightbox && (
                   <button
                     type="button"
                     onClick={() => onOpenLightbox(reviewItem, activeSlotIndex)}
@@ -312,10 +353,10 @@ export function HumanReviewModal({
                 )}
               </div>
               <div className="w-full aspect-square max-h-64 rounded border border-gray-200 bg-white overflow-hidden flex items-center justify-center">
-                {activeSlot.sourceUrl ? (
+                {activeSlot.referenceUrl ? (
                   <img
-                    src={activeSlot.sourceUrl}
-                    alt={t('mainImageWorkbench.table.originalImageAlt', {
+                    src={activeSlot.referenceUrl}
+                    alt={borrowedLabel || t('mainImageWorkbench.table.originalImageAlt', {
                       index: activeSlotIndex,
                       defaultValue: `原图 ${activeSlotIndex}`,
                     })}
@@ -443,7 +484,7 @@ export function HumanReviewModal({
                   <button
                     type="button"
                     data-testid="slot-approve-btn"
-                    disabled={submittingReview}
+                    disabled={submittingReview || !canApprove(activeCandidate)}
                     onClick={() => submitAndAdvance('approve', [activeCandidate.candidate_id])}
                     className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50"
                   >
@@ -461,8 +502,9 @@ export function HumanReviewModal({
                   {activeSlot.isRejected && onRetrySlot && (
                     <button
                       type="button"
+                      disabled={submittingReview || !(activeSlot.sourceUrl || activeSlot.referenceSlotIndex)}
                       onClick={() => onRetrySlot(reviewItem, activeSlotIndex)}
-                      className="px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100"
+                      className="px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-50"
                     >
                       {t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
                     </button>
@@ -588,21 +630,21 @@ export function HumanReviewModal({
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => submitAndAdvance('reject', Array.from(selectedCandIds))}
-                  disabled={submittingReview || selectedCandIds.size === 0}
+                  onClick={() => submitAndAdvance('reject', selectableIds)}
+                  disabled={submittingReview || selectableIds.length === 0}
                   className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
                 >
                   {t('mainImageWorkbench.humanReview.rejectSelectedSlots', '退回所选')}
                 </button>
                 <button
                   type="button"
-                  onClick={() => submitAndAdvance('approve', Array.from(selectedCandIds))}
-                  disabled={submittingReview || selectedCandIds.size === 0}
+                  onClick={() => submitAndAdvance('approve', selectableIds)}
+                  disabled={submittingReview || selectableIds.length === 0}
                   className="px-3 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-300 rounded-lg hover:bg-indigo-100 disabled:opacity-50"
                 >
                   {t('mainImageWorkbench.humanReview.confirmSelectedSlots', {
-                    count: selectedCandIds.size,
-                    defaultValue: `确认已选的 ${selectedCandIds.size} 张`,
+                    count: selectableIds.length,
+                    defaultValue: `确认已选的 ${selectableIds.length} 张`,
                   })}
                 </button>
               </div>
@@ -626,15 +668,19 @@ export function HumanReviewModal({
                     ? t('mainImageWorkbench.humanReview.submitting', '正在处理…')
                     : t('mainImageWorkbench.humanReview.confirmAllSlots', '全部确认')}
                 </button>
+                {canRecheck && <button type="button" disabled={submittingReview}
+                  onClick={() => submitAndAdvance('approve', currentCandidates.map(c => c.candidate_id))}
+                  className="px-3 py-1.5 border rounded">{t('mainImageWorkbench.humanReview.recheckApproval')}</button>}
                 {isReadyToWriteback && onWriteback && (
                   <button
                     type="button"
                     data-testid="modal-writeback-btn"
+                    disabled={submittingReview}
                     onClick={() => {
                       onClose()
                       onWriteback(reviewItem)
                     }}
-                    className="px-4 py-1.5 text-xs font-medium text-white bg-orange-600 rounded-lg hover:bg-orange-700 shadow-sm"
+                    className="px-4 py-1.5 text-xs font-medium text-white bg-orange-600 rounded-lg hover:bg-orange-700 disabled:opacity-50 shadow-sm"
                   >
                     {t('mainImageWorkbench.actions.writeback', '补到千牛（落位）')}
                   </button>

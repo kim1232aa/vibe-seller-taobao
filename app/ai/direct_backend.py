@@ -88,6 +88,7 @@ class DirectApiSession(
         task_dir: Path | None = None,
         persist_prompt: bool = True,
         *,
+        model_override: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         mcp_command: list[str] | None = None,
         mcp_cwd: Path | None = None,
@@ -98,6 +99,7 @@ class DirectApiSession(
         self.system_prompt_extra = system_prompt_extra
         self.mode = mode
         self.profile_id = profile_id
+        self.model_override = model_override
         self.message_history = message_history or []
         self.no_store = no_store
         self.auto_approve_plan = auto_approve_plan
@@ -273,7 +275,9 @@ class DirectApiSession(
         try:
             try:
                 settings = await asyncio.to_thread(
-                    direct_tools.api_settings, self.profile_id
+                    direct_tools.api_settings,
+                    self.profile_id,
+                    self.model_override,
                 )
                 (
                     self._protocol,

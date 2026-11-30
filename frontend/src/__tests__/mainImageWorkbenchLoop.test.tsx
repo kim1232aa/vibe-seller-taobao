@@ -121,7 +121,10 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
 
     await waitFor(() => {
       expect(aiReviewSpy).toHaveBeenCalledTimes(1)
-      expect(aiReviewSpy).toHaveBeenNthCalledWith(1, 'tb-loop', 'item-loop-1', { auto_retry: true })
+      expect(aiReviewSpy).toHaveBeenNthCalledWith(1, 'tb-loop', 'item-loop-1', {
+      auto_retry: true,
+      review_model: 'auto/gemini-4-hydrogen',
+    })
       expect(screen.getByTestId('ai-review-loop-banner')).toHaveTextContent('正在 AI 审核')
       expect(screen.getByTestId('item-status-badge')).toHaveTextContent('AI 审核中')
     })
@@ -285,7 +288,10 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
     retryResolver(regeneratedItem)
 
     await waitFor(() => {
-      expect(aiReviewSpy).toHaveBeenCalledWith('tb-loop', 'item-loop-1', { auto_retry: true })
+      expect(aiReviewSpy).toHaveBeenCalledWith('tb-loop', 'item-loop-1', {
+      auto_retry: true,
+      review_model: 'auto/gemini-4-hydrogen',
+    })
       expect(screen.getByText('AI 审核通过，请点击「去看图」进行人工确认')).toBeInTheDocument()
       expect(screen.getByTestId('item-status-badge')).toHaveTextContent('待人工看图')
     })
@@ -359,7 +365,10 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
     fireEvent.click(screen.getByRole('button', { name: '批量生成' }))
 
     await waitFor(() => {
-      expect(aiReviewSpy).toHaveBeenCalledWith('tb-loop', 'batch-1', { auto_retry: true })
+      expect(aiReviewSpy).toHaveBeenCalledWith('tb-loop', 'batch-1', {
+      auto_retry: true,
+      review_model: 'auto/gemini-4-hydrogen',
+    })
       expect(screen.getByText('AI 审核通过，请点击「去看图」进行人工确认')).toBeInTheDocument()
     })
   })

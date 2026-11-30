@@ -112,6 +112,7 @@ function renderRow(
             actionLoading={false}
             onGenerateOrRetry={opts.onGenerateOrRetry ?? vi.fn()}
             onRetrySlot={opts.onRetrySlot ?? vi.fn()}
+            onResetItem={vi.fn()}
             onViewReason={vi.fn()}
             onOpenReview={vi.fn()}
             onOpenLightbox={vi.fn()}
@@ -451,6 +452,106 @@ describe('Main 3:4 Per-Slot Local Image Upload (M39)', () => {
     expect(screen.getByText('Generate from Original #1')).toBeInTheDocument()
   })
 
+  it('uploads a missing 1:1 slot with chosen references without removing its 3:4 candidate', async () => {
+    const portrait = makeUploadedCandidate(5, { candidate_id: 'portrait-5' })
+    const item = makeItem({
+      source_images: [
+        'https://example.com/orig1.jpg',
+        'https://example.com/orig2.jpg',
+        'https://example.com/orig3.jpg',
+        'https://example.com/orig4.jpg',
+      ],
+      candidates: [portrait],
+      latest_candidate: portrait,
+    })
+    const square = makeUploadedCandidate(5, {
+      candidate_id: 'square-5',
+      target_aspect: '1:1',
+      width: 1440,
+      height: 1440,
+    })
+    const uploadSpy = vi.spyOn(main34Api, 'uploadSlotImage').mockResolvedValue(square)
+    const onItemUpdated = vi.fn()
+    render(
+      wrap(
+        <table><tbody><WorkbenchRow
+          item={item}
+          storeId={item.store_id}
+          isChecked={false}
+          onToggleSelect={vi.fn()}
+          actionLoading={false}
+          onGenerateOrRetry={vi.fn()}
+          onRetrySlot={vi.fn()}
+          onResetItem={vi.fn()}
+          onViewReason={vi.fn()}
+          onOpenReview={vi.fn()}
+          onOpenLightbox={vi.fn()}
+          onWriteback={vi.fn()}
+          onReadback={vi.fn()}
+          onViewEvidence={vi.fn()}
+          onItemUpdated={onItemUpdated}
+          precheckFile={async () => ({
+            ok: true,
+            width: 1440,
+            height: 1440,
+            sizeBytes: 180_000,
+            issues: [],
+          })}
+        /></tbody></table>,
+      ),
+    )
+
+    fireEvent.click(screen.getByTestId('slot-11-5-trigger'))
+    fireEvent.click(screen.getByTestId('slot-11-ref-3'))
+    fireEvent.click(screen.getByTestId('slot-11-upload-5'))
+    fireEvent.change(screen.getByTestId(`slot-file-input-square-${item.id}`), {
+      target: { files: [new File([new Uint8Array([1])], 'square.jpg', { type: 'image/jpeg' })] },
+    })
+
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalled())
+    expect(uploadSpy.mock.calls[0][4]).toMatchObject({
+      targetAspect: '1:1',
+      referenceSlots: [1, 2, 4],
+    })
+    const updated = onItemUpdated.mock.calls.at(-1)?.[0] as Main34Item
+    const slot = resolveItemSlots(updated)[4]
+    expect(slot.candidate?.candidate_id).toBe('portrait-5')
+    expect(slot.squareCandidate?.candidate_id).toBe('square-5')
+  })
+
+  it('explains square upload requirements and keeps the server error on that slot', async () => {
+    const item = makeItem({ source_images: ['https://example.com/orig1.jpg'] })
+    const upload = vi.spyOn(main34Api, 'uploadSlotImage').mockRejectedValue(
+      new Error('服务端拒绝了这张方图'),
+    )
+    renderRow(item, {
+      precheckFile: async (): Promise<LocalPrecheckResult> => ({
+        ok: false,
+        width: 600,
+        height: 800,
+        sizeBytes: 1000,
+        issues: [
+          { code: 'aspect', params: { width: 600, height: 800, ratio: '0.75' } },
+          { code: 'dimensions', params: { width: 600, height: 800 } },
+        ],
+      }),
+    })
+
+    fireEvent.click(screen.getByTestId('slot-11-2-trigger'))
+    fireEvent.click(screen.getByTestId('slot-11-upload-2'))
+    fireEvent.change(screen.getByTestId(`slot-file-input-square-${item.id}`), {
+      target: { files: [new File(['demo'], 'portrait.jpg', { type: 'image/jpeg' })] },
+    })
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent('要求 1:1')
+    expect(dialog).toHaveTextContent('750×750')
+    expect(upload).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByTestId('precheck-confirm-upload-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('服务端拒绝了这张方图')
+    expect(screen.getByTestId('slot-11-2')).toHaveAttribute('data-slot-state', 'empty')
+  })
+
   it('P1-1: confirming slot #1 in HumanReviewModal sends slot #1 candidate_id, NOT latest_candidate (last slot)', async () => {
     const store = makeStore({ id: 'tb-store-1', name: 'TB Multi', platforms: ['taobao'] })
     const cand1 = makeUploadedCandidate(1, { candidate_id: 'cand-slot-1' })
@@ -569,5 +670,39 @@ describe('Main 3:4 Per-Slot Local Image Upload (M39)', () => {
     } finally {
       globalThis.createImageBitmap = origBitmap
     }
+  })
+})
+
+describe('WorkbenchRow readback_checking recovery', () => {
+  it('offers a re-readback button that calls onReadback so the item is not stuck', () => {
+    const onReadback = vi.fn()
+    const item = makeItem({ status: 'readback_checking' })
+    render(
+      wrap(
+        <table>
+          <tbody>
+            <WorkbenchRow
+              item={item}
+              storeId={item.store_id}
+              isChecked={false}
+              onToggleSelect={vi.fn()}
+              actionLoading={false}
+              onGenerateOrRetry={vi.fn()}
+              onRetrySlot={vi.fn()}
+              onResetItem={vi.fn()}
+              onViewReason={vi.fn()}
+              onOpenReview={vi.fn()}
+              onOpenLightbox={vi.fn()}
+              onWriteback={vi.fn()}
+              onReadback={onReadback}
+              onViewEvidence={vi.fn()}
+            />
+          </tbody>
+        </table>,
+      ),
+    )
+    fireEvent.click(screen.getByTestId('action-readback-checking-btn'))
+    expect(onReadback).toHaveBeenCalledTimes(1)
+    expect(onReadback.mock.calls[0][0].id).toBe(item.id)
   })
 })

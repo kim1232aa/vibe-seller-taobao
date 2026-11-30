@@ -43,6 +43,7 @@ from app.scheduler.task_queue import task_queue_scheduler
 from app.schemas.task import TaskCreate, TaskResponse, TaskStepResponse
 from app.schemas.user import TaskModeToggle
 from app.subtask_rules import validate_parent_task
+from app.task_ai_selection import validate_model_profile
 from app.task_delete import delete_task as delete_task_record
 from app.task_launch import schedule_or_run
 from app.task_outcome import apply_outcome, resolve_outcome
@@ -188,6 +189,12 @@ async def create_task(
             False if data.parent_task_id else (current_user.plan_mode_default)
         )
 
+    profile_id = (
+        data.profile_id
+        or await resolve_owner_profile(current_user, db)
+        or DEFAULT_PROFILE_ID
+    )
+    await validate_model_profile(profile_id, data.model)
     task = Task(
         store_id=data.store_id,
         parent_task_id=data.parent_task_id,
@@ -200,11 +207,8 @@ async def create_task(
         status=TaskStatus.PENDING,
         plan_mode=plan_mode,
         source=source,
-        ai_profile_id=(
-            data.profile_id
-            or await resolve_owner_profile(current_user, db)
-            or DEFAULT_PROFILE_ID
-        ),
+        ai_profile_id=profile_id,
+        ai_model=data.model,
     )
     db.add(task)
     await db.commit()
@@ -380,6 +384,7 @@ async def start_agent(
         prompt,
         system_extra=system_extra,
         profile_id=task.ai_profile_id or DEFAULT_PROFILE_ID,
+        **({'model_override': task.ai_model} if task.ai_model else {}),
         store_slug=slug,
     )
     if not started:
@@ -436,6 +441,7 @@ async def design_task(
         system_extra=bundle.system_extra,
         mode=bundle.mode,
         profile_id=task.ai_profile_id or DEFAULT_PROFILE_ID,
+        **({'model_override': task.ai_model} if task.ai_model else {}),
         no_store=not task.store_id,
         store_slug=(_store_slug(store.name, store.id) if store else None),
         on_start=_on_design_start,

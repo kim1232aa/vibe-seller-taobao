@@ -148,6 +148,7 @@ class _PCImages(HTMLParser):
         self._urls = urls
         self._line_starts = [0, *(m.end() for m in re.finditer('\n', html))]
         self._edits: list[tuple[int, int, str]] = []
+        self.sources: list[str] = []
         self.missing: dict[str, None] = {}
         self.errors: list[PublishIssue] = []
         self.feed(html)
@@ -184,6 +185,7 @@ class _PCImages(HTMLParser):
             self._invalid_src()
             return
         source = sources[0]
+        self.sources.append(source)
         replacement = self._urls.get(source)
         if replacement is None:
             self.missing[source] = None
@@ -210,6 +212,13 @@ class _PCImages(HTMLParser):
             pos = end
         chunks.append(self._html[pos:])
         return ''.join(chunks)
+
+
+def pc_image_sources(html: str) -> tuple[str, ...]:
+    images = _PCImages(html, {})
+    if images.errors:
+        raise ValueError(f'无效详情图：{images.errors[0].path}')
+    return tuple(images.sources)
 
 
 def _mobile_matches(

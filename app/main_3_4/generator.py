@@ -586,7 +586,7 @@ def _verify_encoded_jpeg(
         )
 
 
-def _write_bytes_atomic(target: Path, data: bytes) -> None:
+def _write_bytes_atomic(target: Path, data: bytes) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f'.{target.stem}.', suffix='.tmp', dir=target.parent
@@ -595,11 +595,15 @@ def _write_bytes_atomic(target: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(data)
-            handle.flush()
-        tmp_path.replace(target)
-    except BaseException:
+        try:
+            os.link(tmp_path, target)
+        except OSError:
+            version = tempfile.mkdtemp(prefix='candidate-', dir=target.parent)
+            target = Path(version) / target.name
+            tmp_path.replace(target)
+        return target
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _prepare_slot_payload(
@@ -720,8 +724,8 @@ def generate_main_3_4_image(
         target_dir=target_dir,
         opts=opts,
     )
-    _write_bytes_atomic(result.output_path, jpeg_bytes)
-    return result
+    path = _write_bytes_atomic(result.output_path, jpeg_bytes)
+    return result.model_copy(update={'output_path': path})
 
 
 def generate_item_main_images(
@@ -781,8 +785,8 @@ def generate_item_main_images(
 
     outputs: list[GeneratedImageResult] = []
     for jpeg_bytes, result in prepared:
-        _write_bytes_atomic(result.output_path, jpeg_bytes)
-        outputs.append(result)
+        path = _write_bytes_atomic(result.output_path, jpeg_bytes)
+        outputs.append(result.model_copy(update={'output_path': path}))
 
     return ItemGenerationResult(
         store_slug=valid_slug,

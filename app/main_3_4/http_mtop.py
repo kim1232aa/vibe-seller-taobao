@@ -1,11 +1,12 @@
 """Single-attempt client for the Qianniu H5 MTOP protocol."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import hashlib
 import json
 import re
+import sys
 import time
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -16,6 +17,66 @@ BASE_URL = 'https://h5api.m.taobao.com/h5'
 APP_KEY = '12574478'
 ORIGIN = 'https://myseller.taobao.com'
 SESSION_NAMES = ('_m_h5_tk', '_m_h5_tk_enc', 'cookie2')
+_CHROME_MAJOR = '158'
+_CHROME_UA_VERSION = '158.0.0.0'
+
+
+def browser_client_headers(platform: str | None = None) -> dict[str, str]:
+    """Return consistent browser client hints matching the host platform."""
+    target = sys.platform if platform is None else platform
+    if target == 'darwin':
+        ua_os = 'Macintosh; Intel Mac OS X 10_15_7'
+        ch_platform = '"macOS"'
+    elif target.startswith('linux'):
+        ua_os = 'X11; Linux x86_64'
+        ch_platform = '"Linux"'
+    else:
+        ua_os = 'Windows NT 10.0; Win64; x64'
+        ch_platform = '"Windows"'
+    return {
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        'User-Agent': (
+            f'Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 '
+            f'(KHTML, like Gecko) Chrome/{_CHROME_UA_VERSION} Safari/537.36'
+        ),
+        'sec-ch-ua': f'"Chromium";v="{_CHROME_MAJOR}", "Not/A)Brand";v="8"',
+        'sec-ch-ua-mobile': '?0',
+        'sec-ch-ua-platform': ch_platform,
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-site',
+    }
+
+
+def _valid_cookie_pair(name: object, value: object) -> bool:
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not name or not value or name != name.strip():
+        return False
+    if any(ch in name for ch in ('=', ';', '\r', '\n', '\x00')):
+        return False
+    return not any(ch in value for ch in (';', '\r', '\n', '\x00'))
+
+
+def format_cookie_header(
+    cookies: Mapping[str, str], *, required: Sequence[str] = ()
+) -> str:
+    """Serialize sanitized cookie pairs deterministically with required keys first."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for name in required:
+        val = cookies.get(name)
+        if _valid_cookie_pair(name, val):
+            parts.append(f'{name}={val}')
+            seen.add(name)
+    for name in sorted(cookies):
+        if name in seen:
+            continue
+        val = cookies[name]
+        if _valid_cookie_pair(name, val):
+            parts.append(f'{name}={val}')
+            seen.add(name)
+    return '; '.join(parts)
 
 
 class MtopErrorKind(StrEnum):
@@ -193,9 +254,8 @@ async def call_mtop(
         'Origin': ORIGIN,
         'Referer': f'{ORIGIN}/home.htm/SellManage/all_sucai?current=1&pageSize=20',
         'Content-Type': 'application/x-www-form-urlencoded',
-        'Cookie': '; '.join(
-            f'{name}={session_cookies[name]}' for name in SESSION_NAMES
-        ),
+        **browser_client_headers(),
+        'Cookie': format_cookie_header(session_cookies, required=SESSION_NAMES),
     }
     try:
         async with httpx.AsyncClient(trust_env=False) as default_client:

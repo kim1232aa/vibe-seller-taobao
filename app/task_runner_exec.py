@@ -185,6 +185,7 @@ async def execute_planned_task(task_id: str, store: Store | None):
                 system_extra=bundle.system_extra,
                 mode=bundle.mode,
                 profile_id=(task.ai_profile_id or DEFAULT_PROFILE_ID),
+                **({'model_override': task.ai_model} if task.ai_model else {}),
                 message_history=history,
                 resume=True,
                 persist_prompt=not bundle.answered,
@@ -480,6 +481,7 @@ async def execute_woken_task(task_id: str, store: Store | None):
             system_extra=bundle.system_extra,
             mode=bundle.mode,
             profile_id=(task.ai_profile_id or DEFAULT_PROFILE_ID),
+            **({'model_override': task.ai_model} if task.ai_model else {}),
             message_history=history,
             resume=True,
             # RUNNING deferred to post-semaphore, same contract as

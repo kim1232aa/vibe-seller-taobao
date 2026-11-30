@@ -23,7 +23,7 @@ class Store(Base):
     ziniao_account_id: Mapped[str | None] = mapped_column(String, nullable=True)
     browser_oauth: Mapped[str | None] = mapped_column(String, nullable=True)
     platforms: Mapped[str] = mapped_column(
-        Text, nullable=False, default='["amazon"]'
+        Text, nullable=False, default='["taobao"]'
     )
     countries: Mapped[str] = mapped_column(
         Text, nullable=False, default='["US"]'

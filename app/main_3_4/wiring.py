@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
-import io
 import json
 import logging
 import os
-from pathlib import Path
 from typing import Any
-import zipfile
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
@@ -45,12 +42,12 @@ from app.main_3_4.session_provider import (
     make_session_provider,
     resolve_session_for_store,
 )
+from app.main_3_4.slot_utils import candidate_target_aspect, extract_source_url
 from app.main_3_4.source_fetcher import HttpSourceImageFetcher
 from app.main_3_4.state import HumanDecision, ItemStateSnapshot
 from app.main_3_4.sucai_readback import normalize_image_url
 from app.main_3_4.vision_reviewer import MagpieVisionReviewer
 from app.main_3_4.writeback import (
-    ExpectedSlotImage,
     QianniuItemSnapshot,
     SlotOccupancyEntry,
     WritebackContract,
@@ -58,10 +55,6 @@ from app.main_3_4.writeback import (
     WritebackSlotTarget,
 )
 from app.main_3_4.writeback_slots import (
-    READBACK_UNLOCK_GATE_CODE,
-    ReadbackLockState,
-    combine_readback_locks,
-    evaluate_readback_lock,
     parse_slot_index_from_filename,
     safe_slot_filename,
 )
@@ -164,11 +157,12 @@ async def get_writeback_contract(
     resolved_manager = _unwrap_dep(manager, get_browser_manager)
     resolved_connector = _unwrap_dep(connector, get_session_connector)
 
-    if (
-        request is not None
-        and request.url.path.endswith('/writeback')
-        and os.environ.get('VIBE_MAIN_3_4_WRITEBACK_CHANNEL') == 'http'
-    ):
+    if request is not None and not request.url.path.endswith((
+        '/writeback',
+        '/readback',
+    )):
+        return WritebackContract()
+    if os.environ.get('VIBE_MAIN_3_4_WRITEBACK_CHANNEL') != 'cdp':
         from app.main_3_4.http_qianniu import http_contract  # noqa: PLC0415
 
         return http_contract(store, platform_id, resolved_manager)
@@ -192,6 +186,7 @@ async def get_writeback_contract(
         return WritebackContract()
 
     return WritebackContract(
+        channel='cdp',
         transport=transport,
         verified_route=VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=make_session_provider(
@@ -199,6 +194,75 @@ async def get_writeback_contract(
         ),
         manual_upload_url=DEFAULT_MANUAL_UPLOAD_URL,
     )
+
+
+def get_mtop_scan_transport() -> Any:
+    """Dependency hook for an explicit MTOP scan transport override in tests."""
+    return None
+
+
+def is_external_store_session(store: Any, manager: Any) -> bool:
+    """True when *store* uses an external browser (cookie export forbidden)."""
+    if store is not None and getattr(store, 'external_cdp_port', None):
+        return True
+    if store is None or manager is None:
+        return False
+    ext_fn = getattr(manager, 'is_external_session', None)
+    if callable(ext_fn) and ext_fn(store.id):
+        return True
+    src_fn = getattr(manager, 'active_session_source', None)
+    return bool(callable(src_fn) and src_fn(store.id) == 'external')
+
+
+async def resolve_managed_mtop_cookies(
+    store: Any,
+    manager: Any,
+) -> dict[str, str]:
+    """Load vault cookies ONLY for managed stores; always ``{}`` for external."""
+    if store is None or is_external_store_session(store, manager):
+        return {}
+    from app.browser import cookie_vault, taobao_auth  # noqa: PLC0415
+    from app.browser.chrome import PROFILES_DIR  # noqa: PLC0415
+    from app.browser.wrapper import store_slug  # noqa: PLC0415
+    from app.main_3_4.http_qianniu import (  # noqa: PLC0415
+        _extract_http_cookies,
+        _has_required_http_cookies,
+    )
+
+    platform_id = next(
+        (p for p in store_platforms(store) if p in ('taobao', 'tmall')),
+        'taobao',
+    )
+    spec = taobao_auth.platform_of(platform_id, 'seller')
+    if spec is None:
+        return {}
+    vault = cookie_vault.CookieVault(PROFILES_DIR)
+    profile = PROFILES_DIR / store_slug(store.name, store.id)
+    try:
+        records = await vault.load(profile, spec)
+    except (ValueError, cookie_vault.VaultUnavailableError):
+        records = []
+    jar = _extract_http_cookies(records)
+    if _has_required_http_cookies(jar):
+        return jar
+    src_fn = getattr(manager, 'active_session_source', None)
+    get_browser = getattr(manager, 'get_browser', None)
+    if (
+        callable(src_fn)
+        and src_fn(store.id) == 'managed'
+        and callable(get_browser)
+    ):
+        browser = get_browser(store.id)
+        contexts = getattr(browser, 'contexts', None) or ()
+        if contexts:
+            try:
+                live = await contexts[0].cookies()
+            except Exception:
+                live = []
+            live_jar = _extract_http_cookies(live)
+            if _has_required_http_cookies(live_jar):
+                return live_jar
+    return {}
 
 
 async def get_scan_driver(
@@ -408,8 +472,10 @@ def build_slot_targets(
     targets: list[WritebackSlotTarget] = []
     manual_slots: list[ManualFallbackSlotOut] = []
     for slot_idx, cand in paired:
+        aspect = candidate_target_aspect(cand)
         fname = safe_slot_filename(
-            item.item_id, slot_idx, fallback_path=cand.image_path
+            item.item_id, slot_idx,
+            fallback_path=cand.image_path, target_aspect=aspect,
         )
         src_idx, src_url = _resolve_source_index(cand, source_urls, slot_idx)
         dl_url = (
@@ -424,12 +490,14 @@ def build_slot_targets(
                 filename=fname,
                 source_index=src_idx,
                 source_image_url=src_url,
+                target_aspect=aspect,
             )
         )
         manual_slots.append(
             ManualFallbackSlotOut(
                 slot_index=slot_idx,
                 candidate_id=cand.candidate_id,
+                target_aspect=aspect,
                 filename=fname,
                 source_index=src_idx,
                 source_image_url=src_url,
@@ -511,6 +579,30 @@ def snapshot_to_slot_occupancy_json(snapshot: QianniuItemSnapshot) -> str:
         for slot_idx in range(1, MAX_MAIN_3_4_SLOTS + 1)
     ]
     return json.dumps(rows, ensure_ascii=False)
+
+
+def apply_readback_images(
+    item: Main34Item,
+    snapshot: QianniuItemSnapshot,
+) -> None:
+    item.current_3_4_images = json.dumps(
+        [img.model_dump(mode='json') for img in snapshot.images_3_4],
+        ensure_ascii=False,
+    )
+    item.slot_occupancy = snapshot_to_slot_occupancy_json(snapshot)
+    if snapshot.images_1_1 is not None:
+        existing = repo.parse_json_list(item.source_images)
+        sources = []
+        for index, img in enumerate(snapshot.images_1_1):
+            prior = existing[index] if index < len(existing) else None
+            url = extract_source_url(prior)
+            sources.append(
+                prior
+                if url
+                and normalize_image_url(url) == normalize_image_url(img.url)
+                else img.model_dump(mode='json', exclude_none=True)
+            )
+        item.source_images = json.dumps(sources, ensure_ascii=False)
 
 
 def multi_candidate_snapshot(
@@ -606,52 +698,6 @@ def serialize_after_snapshot(
     return json.dumps(payload, ensure_ascii=False)
 
 
-def extract_expected_slots_from_wb(
-    wb: Main34Writeback | None,
-    *,
-    candidate_id: str | None,
-    targets: Sequence[WritebackSlotTarget],
-) -> tuple[ExpectedSlotImage, ...]:
-    """Restore persisted per-slot expectations from ``wb.after_snapshot``.
-
-    When ``wb`` recorded a multi-slot writeback batch containing ``candidate_id``,
-    keep the full batch's ``expected_slots`` so a legacy single-``candidate_id``
-    readback request never skips verifying sibling slots or marks an item done
-    while another slot in the batch is missing.
-    """
-    if wb is not None and wb.after_snapshot:
-        raw_after = repo.parse_json_dict(wb.after_snapshot) or {}
-        raw_expected = raw_after.get('expected_slots')
-        if isinstance(raw_expected, list) and raw_expected:
-            parsed: list[ExpectedSlotImage] = []
-            for entry in raw_expected:
-                if isinstance(entry, dict):
-                    try:
-                        parsed.append(ExpectedSlotImage.model_validate(entry))
-                    except ValueError:
-                        continue
-            if parsed:
-                batch_ids = {
-                    exp.candidate_id for exp in parsed if exp.candidate_id
-                }
-                if (
-                    candidate_id is None
-                    or candidate_id in batch_ids
-                    or wb.candidate_id == candidate_id
-                ):
-                    return tuple(parsed)
-    if len(targets) > 1:
-        return tuple(
-            ExpectedSlotImage(
-                slot_index=t.slot_index,
-                candidate_id=t.candidate_id,
-                local_path=t.image_path,
-            )
-            for t in targets
-        )
-    return ()
-
-
 def build_action_response(
     outcome: WritebackOutcome,
     *,
@@ -708,100 +754,18 @@ def build_action_response(
     )
 
 
-def resolve_and_pack_archive(
-    entries: Sequence[tuple[Main34Candidate, int]],
-    item_id: str,
-) -> bytes:
-    """Resolve contained paths and build a ZIP archive (run via ``to_thread``)."""
-    resolved: list[tuple[Path, str]] = []
-    for candidate, slot_idx in entries:
-        path = repo.resolve_candidate_path(candidate, require_exists=True)
-        arcname = safe_slot_filename(
-            item_id, slot_idx, fallback_path=candidate.image_path
-        )
-        resolved.append((path, arcname))
+# Names moved to wiring_readback; re-exported so `wiring.<name>` (and the
+# tests that monkeypatch it) keep resolving.
+from app.main_3_4.wiring_readback import (  # noqa: E402
+    extract_expected_slots_from_wb,
+    resolve_and_pack_archive,
+    resolve_item_readback_lock,
+    select_readback_writeback,
+)
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path, arcname in resolved:
-            zf.writestr(arcname, file_path.read_bytes())
-    return buf.getvalue()
-
-
-def _row_touches_candidate(row: Main34Writeback, candidate_id: str) -> bool:
-    if row.gate_code == READBACK_UNLOCK_GATE_CODE:
-        return True
-    if row.candidate_id == candidate_id:
-        return True
-    after = repo.parse_json_dict(row.after_snapshot) or {}
-    batch_ids = after.get('candidate_ids')
-    return isinstance(batch_ids, list) and candidate_id in batch_ids
-
-
-async def resolve_item_readback_lock(
-    db: AsyncSession,
-    workbench_item_id: str,
-    candidate_ids: Sequence[str] = (),
-) -> tuple[ReadbackLockState, list[Main34Writeback]]:
-    """Compute fact-based readback lock across item and candidate histories.
-
-    Queries all ``Main34Writeback`` rows ordered deterministically by
-    ``(created_at, writeback_id)`` and evaluates item-level and each candidate's
-    history without ``or`` short-circuiting: if any scope is locked, the item
-    is locked.
-    """
-    rows = list(
-        (
-            await db.execute(
-                select(Main34Writeback)
-                .where(Main34Writeback.workbench_item_id == workbench_item_id)
-                .order_by(
-                    Main34Writeback.created_at.asc(),
-                    Main34Writeback.writeback_id.asc(),
-                )
-            )
-        ).scalars()
-    )
-    states = [evaluate_readback_lock(rows)]
-    for cid in candidate_ids:
-        cand_rows = [r for r in rows if _row_touches_candidate(r, cid)]
-        if cand_rows:
-            states.append(evaluate_readback_lock(cand_rows))
-    return combine_readback_locks(*states), rows
-
-
-def _is_meaningful_readback_row(row: Main34Writeback) -> bool:
-    if row.gate_code == READBACK_UNLOCK_GATE_CODE:
-        return False
-    if row.status in ('readback_failed', 'pending_publish', 'done'):
-        return True
-    if row.expected_url or row.expected_image_id:
-        return True
-    after = repo.parse_json_dict(row.after_snapshot) or {}
-    return bool(after.get('expected_slots'))
-
-
-def select_readback_writeback(
-    all_rows: Sequence[Main34Writeback],
-    *,
-    candidate_ids: Sequence[str],
-    explicit_candidate_id: str | None,
-) -> Main34Writeback | None:
-    """Pick the active writeback context for ``POST /readback`` without ``or`` gaps."""
-    desc = list(reversed(all_rows))
-    if not desc:
-        return None
-    if explicit_candidate_id:
-        cand_rows = [
-            r for r in desc if _row_touches_candidate(r, explicit_candidate_id)
-        ]
-        for row in cand_rows:
-            if _is_meaningful_readback_row(row):
-                return row
-    for row in desc:
-        if _is_meaningful_readback_row(row):
-            return row
-    for row in desc:
-        if row.gate_code != READBACK_UNLOCK_GATE_CODE:
-            return row
-    return desc[0]
+__all__ = [
+    'extract_expected_slots_from_wb',
+    'resolve_and_pack_archive',
+    'resolve_item_readback_lock',
+    'select_readback_writeback',
+]

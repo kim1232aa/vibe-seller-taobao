@@ -120,7 +120,8 @@ def _contract(
         )
 
     return WritebackContract(
-        transport=transport, verified_route=ROUTE, session_provider=_sess
+        channel='cdp', transport=transport, verified_route=ROUTE,
+        session_provider=_sess,
     )
 
 

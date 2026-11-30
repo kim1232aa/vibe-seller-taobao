@@ -147,7 +147,7 @@ async def manage_store(ctx: McpContext, args: dict) -> dict:
             browser_config=args.get('browser_config') or {},
             ziniao_account_id=opt_str(args, 'ziniao_account_id'),
             browser_oauth=opt_str(args, 'browser_oauth'),
-            platforms=args.get('platforms') or ['amazon'],
+            platforms=args.get('platforms') or ['taobao'],
             countries=args.get('countries') or ['US'],
             platform_countries=args.get('platform_countries') or {},
         )

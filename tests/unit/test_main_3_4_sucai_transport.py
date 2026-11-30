@@ -438,6 +438,7 @@ async def test_single_slot_m14_execute_writeback_integration() -> None:
     out = await execute_writeback(
         req,
         WritebackContract(
+            channel='cdp',
             transport=transport,
             verified_route=VERIFIED_ALL_SUCAI_ROUTE,
             session_provider=_sess,
@@ -671,6 +672,7 @@ async def test_additional_gates_capacity_timeout_and_execute_writeback_sentinel(
     out = await execute_writeback(
         req,
         WritebackContract(
+            channel='cdp',
             transport=transport,
             verified_route=VERIFIED_ALL_SUCAI_ROUTE,
             session_provider=_sess,

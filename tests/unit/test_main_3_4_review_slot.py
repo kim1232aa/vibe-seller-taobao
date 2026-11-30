@@ -90,10 +90,20 @@ def test_build_review_prompt_comparison_and_strict_ai_toggle():
     )
     ext_prompt = build_review_prompt(ext_in, has_reference_image=True)
     assert '图 1 是原图' in ext_prompt
-    assert '图 2 是 3:4 候选图' in ext_prompt
-    assert '原图上本来就有的文字' in ext_prompt
+    assert '图 2 是根据图 1 生成的 3:4 候选图' in ext_prompt
+    # Consistency with the original is the first duty, in this order.
+    assert '审核第一要务是候选图与原图的一致性' in ext_prompt
+    assert '商品主体一致' in ext_prompt
+    assert '卖点一致' in ext_prompt
+    assert '没有新增' in ext_prompt
+    # Frame/background changes are explicitly not a difference.
+    assert '不算差异' in ext_prompt
+    # Pre-existing original text is never treated as an addition.
+    assert '原图本来就有的文字、水印和角标不算新增' in ext_prompt
     assert 'added_elements' in ext_prompt
     assert 'corrupted_original_text' in ext_prompt
+    assert 'subject_same' in ext_prompt
+    assert 'text_same' in ext_prompt
     assert '额外严格核对' not in ext_prompt
     for key in VISION_CHECK_KEYS:
         assert key in ext_prompt
@@ -157,7 +167,7 @@ async def test_inspect_sends_two_images_original_first_then_candidate(tmp_path):
     assert img_parts[1].startswith('data:image/jpeg;base64,')
     text_part = next(p['text'] for p in content if p.get('type') == 'text')
     assert '图 1 是原图' in text_part
-    assert '图 2 是 3:4 候选图' in text_part
+    assert '图 2 是根据图 1 生成的 3:4 候选图' in text_part
 
 
 def test_parse_separates_added_elements_vs_corrupted_original_text():
@@ -342,3 +352,154 @@ async def test_endpoint_ai_review_reviews_every_slot_with_paired_reference(
     assert (
         body['item']['status'] == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
     )
+
+
+def _pair_reviewer(reply: dict, prompt_tokens: int = 4252):
+    client = _FakeMagpieClient(
+        _chat(json.dumps(reply, ensure_ascii=False), prompt_tokens)
+    )
+    return MagpieVisionReviewer(
+        api_key=_KEY, base_url=_BASE, client=client
+    ), client
+
+
+async def test_pass_with_subject_changed_is_rejected_not_deferred(tmp_path):
+    """A reported product change beats the model's own PASS verdict."""
+    cand_path = tmp_path / '1_100000000001_1_ai.jpg'
+    cand_path.write_bytes(_PNG)
+    reviewer, _ = _pair_reviewer({
+        'verdict': 'pass',
+        'original_subject': 'three white briefs with bows',
+        'candidate_subject': 'one white brief',
+        'subject_same': False,
+        'original_text': ['AAA级抗菌', '舞蹈考级'],
+        'candidate_text': ['AAA级抗菌', '舞蹈考级'],
+        'text_same': True,
+        'added_elements': [],
+        'corrupted_original_text': [],
+        'reasons': [],
+        'checks': {k: True for k in VISION_CHECK_KEYS},
+    })
+    out = await reviewer.inspect(
+        VisionReviewInput(
+            item_id=ITEM_1,
+            title='纯棉三条装',
+            candidate_image_path=str(cand_path),
+            reference_images=('https://img.alicdn.test/orig_1.jpg',),
+            slot_index=1,
+            generation_method='ai',
+            strict_text_check=True,
+        )
+    )
+    assert out.verdict is AV.REJECT
+    assert 'subject_changed' in out.reasons
+
+
+async def test_pass_with_original_text_dropped_is_rejected(tmp_path):
+    """A dropped selling point beats the model's own PASS verdict."""
+    cand_path = tmp_path / '1_100000000001_4_ai.jpg'
+    cand_path.write_bytes(_PNG)
+    reviewer, _ = _pair_reviewer({
+        'verdict': 'pass',
+        'original_subject': 'white combed cotton fabric close-up',
+        'candidate_subject': 'white combed cotton fabric close-up',
+        'subject_same': True,
+        'original_text': [
+            '婴幼儿精梳棉',
+            '第五代面料升级/40支精梳棉',
+            '纯棉',
+            '弹力',
+        ],
+        'candidate_text': ['纯棉', '弹力'],
+        'text_same': False,
+        'added_elements': [],
+        'corrupted_original_text': [],
+        'reasons': [],
+        'checks': {k: True for k in VISION_CHECK_KEYS},
+    })
+    out = await reviewer.inspect(
+        VisionReviewInput(
+            item_id=ITEM_1,
+            title='纯棉内裤',
+            candidate_image_path=str(cand_path),
+            reference_images=('https://img.alicdn.test/orig_4.jpg',),
+            slot_index=4,
+            generation_method='ai',
+            strict_text_check=True,
+        )
+    )
+    assert out.verdict is AV.REJECT
+    assert 'original_text_missing_or_damaged' in out.reasons
+
+
+async def test_consistent_pair_passes_on_new_schema(tmp_path):
+    """The describe-then-compare reply shape is a valid, non-blind PASS."""
+    cand_path = tmp_path / '1_100000000001_1_ai.jpg'
+    cand_path.write_bytes(_PNG)
+    reviewer, _ = _pair_reviewer({
+        'verdict': 'pass',
+        'original_subject': 'three white briefs with bows',
+        'candidate_subject': 'three white briefs with bows',
+        'subject_same': True,
+        'original_text': ['不贵！很舒服', 'AAA级抗菌+无痕缝制', '舞蹈考级'],
+        'candidate_text': ['不贵！很舒服', 'AAA级抗菌+无痕缝制', '舞蹈考级'],
+        'text_same': True,
+        'added_elements': [],
+        'corrupted_original_text': [],
+        'reasons': [],
+        'checks': {k: True for k in VISION_CHECK_KEYS},
+    })
+    out = await reviewer.inspect(
+        VisionReviewInput(
+            item_id=ITEM_1,
+            title='纯棉三条装',
+            candidate_image_path=str(cand_path),
+            reference_images=('https://img.alicdn.test/orig_1.jpg',),
+            slot_index=1,
+            generation_method='ai',
+            strict_text_check=True,
+        )
+    )
+    assert out.verdict is AV.PASS
+
+
+async def test_needs_human_with_consistency_violation_is_rejected(tmp_path):
+    """A blind-ish deferral cannot wave through a reported change."""
+    cand_path = tmp_path / '1_100000000001_1_ai.jpg'
+    cand_path.write_bytes(_PNG)
+    reviewer, _ = _pair_reviewer({
+        'verdict': 'needs_human',
+        'original_subject': 'three white briefs with bows',
+        'candidate_subject': 'three white briefs with bows',
+        'subject_same': True,
+        'original_text': ['舞蹈考级'],
+        'candidate_text': ['舞蹈考级'],
+        'text_same': False,
+        'reasons': ['画面较暗，无法确认细节'],
+        'checks': {k: True for k in VISION_CHECK_KEYS},
+    })
+    out = await reviewer.inspect(
+        VisionReviewInput(
+            item_id=ITEM_1,
+            title='纯棉三条装',
+            candidate_image_path=str(cand_path),
+            reference_images=('https://img.alicdn.test/orig_1.jpg',),
+            slot_index=1,
+            generation_method='ai',
+            strict_text_check=True,
+        )
+    )
+    assert out.verdict is AV.REJECT
+
+
+def test_known_text_only_model_is_refused():
+    """A model that said it cannot see images never reaches the gateway."""
+    from app.main_3_4.vision_reviewer import (  # noqa: PLC0415
+        VERIFIED_REVIEW_MODEL_IDS,
+    )
+
+    assert 'auto/gpt-6.1-sol' not in VERIFIED_REVIEW_MODEL_IDS
+    with pytest.raises(vision.VisionConfigError):
+        MagpieVisionReviewer(
+            api_key=_KEY, base_url=_BASE, model='auto/gpt-6.1-sol'
+        )

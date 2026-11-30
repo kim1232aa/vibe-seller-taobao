@@ -101,6 +101,7 @@ class AgentSession(
         auto_approve_plan: bool = False,
         task_dir: Path | None = None,
         persist_prompt: bool = True,
+        model_override: str | None = None,
     ):
         self.task_id = task_id
         self.prompt = prompt
@@ -108,6 +109,7 @@ class AgentSession(
         self.system_prompt_extra = system_prompt_extra
         self.mode = mode  # "execute" or "plan_then_execute"
         self.profile_id = profile_id
+        self.model_override = model_override
         self.message_history = message_history or []
         self.no_store = no_store
         self.auto_approve_plan = auto_approve_plan
@@ -335,6 +337,8 @@ class AgentSession(
                 )
 
         env = ProfileManager.get_env_for_profile(self.profile_id)
+        if self.model_override is not None:
+            env = {**env, 'ANTHROPIC_MODEL': self.model_override}
         self._usage_provider = provider_for_preset(preset_id_for_env(env))
         user_settings = uses_user_settings(self.profile_id)
         load_global_mcp = ProfileManager.get_load_global_mcp(self.profile_id)
@@ -347,6 +351,13 @@ class AgentSession(
             **launch_settings(),
             **isolation_settings(VIBE_SELLER_DIR, env),
         }
+        if self.model_override is not None:
+            # The launch's ONE --settings payload also carries the task
+            # model so it cannot be outranked by a lower-priority file.
+            settings['env'] = {
+                **(settings.get('env') or {}),
+                'ANTHROPIC_MODEL': self.model_override,
+            }
         # A proxy that refuses connections fails every model call (#168).
         await drop_dead_proxy(
             env,

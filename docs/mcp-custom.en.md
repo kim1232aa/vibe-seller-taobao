@@ -94,8 +94,8 @@ see which of its tools ran (here, Get keyword info):
 ## Good to know
 
 - Only an admin can add, turn off or delete servers.
-- Once added, every user's tasks can use it, scheduled ones included;
-  changes apply from a task's next run.
+- Claude Code and Kimi Code tasks load enabled connectors on launch, including scheduled tasks. Changes apply on the next launch.
+- Direct API tasks can use Vibe Seller's built-in MCP tools. Use a Claude Code or Kimi Code runtime for custom connectors.
 - **Turn off** a server to pause it — no need to delete it.
 - Only add services you trust: when a task calls one of its tools, what
   the call carries (keywords, say) goes to that service and is billed by

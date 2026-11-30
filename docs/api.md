@@ -76,7 +76,7 @@ and the reveal endpoint below.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/secrets/reveal` | **Admin only**, and an interactive admin at that: members get 403 for every credential class, and ANY `vst_` API-token caller gets 403 (an admin's token included — tokens never read secrets). Body `{resource, id, field}` → `{resource, id, field, value}`. Resources: `profile` (`field` = one secret-classified env KEY, e.g. `ANTHROPIC_AUTH_TOKEN`), `chat_bot` (`webhook_url` / `secret`), `email_account` (`password`), `ziniao_account` (`password`), `vision` (`kie_api_key`; `id` unused), `dida365` (`client_secret`; `id` unused). Unknown resource/field, a missing id, or a field with nothing stored → 404. Every successful reveal writes ONE log line — `secret revealed: user=… role=… resource=… field=… via=…` — and NEVER the value. The response is `Cache-Control: no-store`. This powers the admin "Show / Copy full key" buttons next to masked fields in the UI. |
+| POST | `/api/secrets/reveal` | **Admin only**, and an interactive admin at that: members get 403 for every credential class, and ANY `vst_` API-token caller gets 403 (an admin's token included — tokens never read secrets). Body `{resource, id, field}` → `{resource, id, field, value}`. Resources: `profile` (`field` = one secret-classified env KEY, e.g. `ANTHROPIC_AUTH_TOKEN`), `chat_bot` (`webhook_url` / `secret`), `email_account` (`password`), `ziniao_account` (`password`), `vision` (`kie_api_key` / `magpie_api_key`; `id` unused), `dida365` (`client_secret`; `id` unused). Unknown resource/field, a missing id, or a field with nothing stored → 404. Every successful reveal writes ONE log line — `secret revealed: user=… role=… resource=… field=… via=…` — and NEVER the value. The response is `Cache-Control: no-store`. This powers the admin "Show / Copy full key" buttons next to masked fields in the UI. |
 
 
 ## `app_settings.py` — App Settings
@@ -84,7 +84,7 @@ and the reveal endpoint below.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/settings` | Return app settings (public). Also carries server capabilities that are not stored settings: `max_agent_concurrency`, `default_schedule_timezone`, `install_id`, and `max_upload_size` (bytes, from `MAX_UPLOAD_SIZE` in `app/uploads.py` — the browser reads this instead of hardcoding a cap; see [Upload limits](#upload-limits)) |
-| PUT | `/api/settings` | Update settings (admin only). Keys: `auth_required`, `max_agent_concurrency` (int, 1-10; resizes the agent limiter in place — raising it starts already-queued tasks at once, lowering it never stops running agents and only caps new starts; see `app/ai/concurrency.py`), `default_schedule_phase_mode` (`fanout` \| `single` — default mode pre-selected when creating new all-stores schedules), `default_schedule_timezone` (IANA name, validated via `ZoneInfo`; GET seeds with `get_server_timezone()` when unset), `task_retention_days` (int, 0-3650, default 30; controls the daily auto-cleanup job — 0 disables it. See [docs/tasks.md § Task deletion + auto-cleanup](tasks.md#task-deletion--auto-cleanup)) |
+| PUT | `/api/settings` | Update settings (admin only). Keys: `auth_required`, `captcha_auto_solve` (boolean, default `false`; takes effect without a restart), `max_agent_concurrency` (int, 1-10; resizes the agent limiter in place — raising it starts already-queued tasks at once, lowering it never stops running agents and only caps new starts; see `app/ai/concurrency.py`), `default_schedule_phase_mode` (`fanout` \| `single` — default mode pre-selected when creating new all-stores schedules), `default_schedule_timezone` (IANA name, validated via `ZoneInfo`; GET seeds with `get_server_timezone()` when unset), `task_retention_days` (int, 0-3650, default 30; controls the daily auto-cleanup job — 0 disables it. See [docs/tasks.md § Task deletion + auto-cleanup](tasks.md#task-deletion--auto-cleanup)) |
 
 ## `cli_integrations.py` — Workplace CLIs (WeCom / Feishu / DingTalk / Google Workspace)
 
@@ -119,6 +119,8 @@ and the reveal endpoint below.
 | GET | `/api/stores` | List all stores |
 | POST | `/api/stores` | Create a store |
 | GET | `/api/stores/{store_id}` | Get store by ID |
+| GET | `/api/stores/{store_id}/category-props/{category_id}` | Default values for the publish page's required category attributes of one store + category (`app/store_category_props_repo.py`). Applied only where a collected item carries no value; a per-publish `cat_prop_by_store` entry wins over the stored default. |
+| PUT | `/api/stores/{store_id}/category-props/{category_id}` | Save defaults for the destination category. `props` maps a field ID or label to a text value or list of texts. Select fields use the option labels on the destination form. The correction panel sends `merge: true` to update only the edited fields. With `merge: true`, a `null` value removes just that field. With `merge` omitted, `props` replaces the full set and `{}` clears it. |
 | DELETE | `/api/stores/{store_id}` | Delete a store |
 | POST | `/api/stores/{store_id}/browser/start` | Start (or reuse) the store's browser; the store wrapper calls it lazily. A Ziniao store's client is brought up first — killed and relaunched in WebDriver mode when it is not answering, no flag (old wrappers' `?force=1` is ignored). `503` while Ziniao is still starting or the launch lock is busy (retry), `409` when another Ziniao account is in use. |
 
@@ -852,12 +854,172 @@ gets is stored encrypted and never returned. Amazon stores only.
   `tasks/<id>/ads-data/`; the agent gets the path, the row count and the
   metadata from the `X-Meta` header.
 
+## `main_3_4*.py` — Taobao/Tmall 3:4 Main Image Workbench
+
+The workbench is store-scoped. `GET …/items` reports support via `supported`;
+actions that operate on Qianniu require a Taobao/Tmall store. Candidate
+creation and review are separate from writeback. A human review approval is
+not evidence that anything was saved in Qianniu.
+
+### Inventory, candidates, and writeback (`main_3_4.py`)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/stores/{store_id}/main-3-4/items` | List workbench inventory. Query: `status`, `shelf_status` (`on_sale`, `in_stock`, `delisted`), `q`, `limit` (default 100, max 500), `offset`. Returns `items`, `total`, `counts`, `shelf_counts`, `supported`, `platforms`, `batch_jobs_supported`, `last_scanned_at`. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/candidates` | Attach a file already on the server as a candidate for AI review. Body: `image_path`, optional `task_id`, `prompt_version`, `model`, `reference_images`, `automatic`. Returns the updated workbench item. |
+| GET | `/api/stores/{store_id}/main-3-4/items/{item_id}/candidates/archive` | Download a ZIP of human-approved candidates in slot order. Portraits use `1_<itemId>_<n>.<ext>` and squares use `1_<itemId>_<n>_1x1.<ext>`. The filename reflects the stored image format. Returns `application/zip`. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/writeback` | Request writeback of approved candidates. Optional body: `candidate_id` or `candidate_ids`, `automatic`. Returns `gate_resolution`, `readback_status`, `auto_reupload_allowed`, `gate`, `per_slot`, `archive_url`, `manual_upload_url`, `manual_slots`, `writeback`, `item`. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/readback` | Re-read Qianniu slots without re-uploading. Optional body: `candidate_id` or `candidate_ids`. Same response fields as writeback; an HTTP-writeback lock may instead require inspection in Qianniu (409). |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/readback-unlock` | Record a human acknowledgment of a readback mismatch for manual recovery; does not re-enable automatic upload. Optional body: `note`. Returns `unlocked`, `unlocked_by`, `unlocked_at`, `note`, `readback_locked`, `manual_unlock_confirmed`, `item`. |
+| GET | `/api/stores/{store_id}/main-3-4/candidates/{candidate_id}/download` | Serve a candidate image. Query: `attachment` (default `true`; use `false` for an inline PNG/JPEG preview). Returns file bytes. |
+
+A workbench item includes `id`, `store_id`, `item_id`, `status`,
+`source_images`, `current_3_4_images`, `slot_occupancy_known`, `slot_states`,
+`candidates`, `latest_candidate`, `latest_writeback` and `last_error`.
+Candidate responses include `candidate_id`, `item_id`, `slot_index`,
+`image_path`, `generation_method`, `ai_review`, `human_review`, and `download_url`.
+The existing-file attach endpoint stores `slot_index` when supplied. The
+multipart slot upload below records the slot from its path.
+
+### Scan, generation, and review (`main_3_4_actions.py`)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/stores/{store_id}/main-3-4/scan` | Persist supplied `items` (each with `item_id`, optionally `source_images`, `current_3_4_images`, `slot_occupancy`, `shelf_status`), or scan live with `mode` (`auto`, `mtop`, `cdp`), `start_page`, `resume`. Returns `ok`, `scanned_count`, `persisted_count`, `gate_resolution`, `detail`, `last_completed_page`, `next_page`, `total_items`, `counts`, `shelf_counts`, `items`. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/generate` | Generate or fill remaining candidate slots. Optional body: generation options below. Returns the updated workbench item. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/ai-review` | Run AI review on active candidates (or the supplied `candidate_id` or `slot_indices`). Optional `review_model`, `auto_retry` (default `true`). Returns `item`, `candidate`, `review`, `reviews`, `auto_retry_eligible`, `auto_retried`, `parked`. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/retry` | Regenerate rejected or selected slots. Optional body: `automatic`, `candidate_ids`, and the generation options below except `prompt_model`. Returns the updated workbench item. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/skip` | Mark an eligible item as skipped. No body; returns the updated workbench item. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/human-review` | Record human review without writing to Qianniu. Body: `decision` (`approve` or `reject`), optional `candidate_id` or `candidate_ids`, `note`, `checklist`. Returns the updated workbench item. |
+| GET | `/api/stores/{store_id}/main-3-4/items/{item_id}/writeback-plan` | Read the ordered approved-candidate plan without submitting it. Returns `store_id`, `item_id`, `status`, `ready`, `missing_slots`, `slots` (including `slot_index`, `candidate_id`, `filename`, `download_url`). |
+
+A single 1:1 or 3:4 candidate can proceed through approval independently of empty slots without candidates. Approval checks the AI verdict on each generated image. Candidates that have been replaced or whose slot is occupied are excluded. Writeback verifies the current slot and reads back the saved result.
+
+The in-task `vibe_seller_taobao_workbench` MCP tool uses the task’s store for `list`, `models`, `generate`, `retry`, `review`, and `writeback_plan`. Pass route inputs under `options` and the selected product as `item_id` for item actions. Candidates and review results are stored with the same workbench records that appear in the app. The operator confirms and submits approved candidates in the workbench.
+
+Generation options include `slot_indices`, `target_aspect` (`1:1` or `3:4`), `reference_slots`, `borrow_source_slot`,
+`generation_method` (`extend` or `ai`), `generation_methods` (per slot),
+`ai_mode` (`outpaint`, `full_image`, `crop_recomposite`), `ai_modes` (per slot),
+`ai_model`, `prompt_style` (`extend`, `white`, `scene`, `auto`), and
+`prompt_model` (for automatic briefs).
+
+### Background generation and review (`main_3_4_batch.py`)
+
+Batch snapshots include `job_id`, `status`, item counts (`total`, `completed`,
+`succeeded`, `failed`, `skipped`, `running`, `queued`), `slots_total`,
+`slots_completed`, and `items` with per-item and per-slot progress counts.
+Batch jobs do not perform human review or writeback.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/stores/{store_id}/main-3-4/batch-jobs` | Queue candidate generation and AI review for 1–500 `item_ids`; accepts the generation options and `review_model`. Returns the batch snapshot (202). |
+| GET | `/api/stores/{store_id}/main-3-4/batch-jobs/latest` | Return the latest batch snapshot for the caller and store, or `null`. |
+| GET | `/api/stores/{store_id}/main-3-4/batch-jobs/{job_id}` | Return a specific batch snapshot for the caller and store, or 404. |
+| POST | `/api/stores/{store_id}/main-3-4/batch-jobs/{job_id}/cancel` | Cancel a batch for the caller and store. No body; returns its snapshot. |
+| POST | `/api/stores/{store_id}/main-3-4/batch-jobs/{job_id}/resume` | Start a new batch for the interrupted items of the caller's latest interrupted batch, reusing its options. No body; returns the new batch snapshot (202). |
+
+### Qianniu material reads and model options (`main_3_4_materials.py`)
+
+Material page responses include `current_page`, `page_size`, `total`, and
+`items`; stored pages also include `fetched_at`. The paged routes accept a
+1-based `page` and `page_size` (1–100); the stored `center` entry uses a
+fixed page size of 10. `{entry}` is `center`, `feeds`, or `tests`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/stores/{store_id}/main-3-4/materials` | Read a live material-center page (default `page_size=10`); rows include `item_id`, `title`, `cover_url`, `materials`, `summaries`. |
+| GET | `/api/stores/{store_id}/main-3-4/materials/feeds` | Read a live feed-material page (default `page_size=20`); returns the same page shape with material rows. |
+| GET | `/api/stores/{store_id}/main-3-4/materials/{item_id}/slots` | Read material slots for a numeric item ID; returns `item_id`, `square`, `portrait`. |
+| GET | `/api/stores/{store_id}/main-3-4/material-tests` | Read a live image-test page (default `page_size=20`); rows include `task_id`, `item_id`, `status`, `materials`, `experiments`. |
+| GET | `/api/stores/{store_id}/main-3-4/material-entries/{entry}` | Read a locally stored page without contacting Qianniu. Query: `page`, `page_size`; `fetched_at` is `null` if that page has not been fetched. |
+| POST | `/api/stores/{store_id}/main-3-4/material-entries/{entry}/refresh` | Fetch a live page and persist it. Query: `page`, `page_size`; returns the refreshed page and its `fetched_at` timestamp. |
+| GET | `/api/stores/{store_id}/main-3-4/ai-models` | Read workbench model options without opening a browser: `generation_models`, `default_generation_model`, `review_models`, `default_review_model`. |
+
+### Stuck items and local slot images (`main_3_4_stuck.py`, `main_3_4_upload.py`)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/reset` | Request recovery of a stale `generating` or `ai_reviewing` item. No body; returns that workbench item, or 409 if it cannot be recovered. The recovery sweep can also update other eligible stale items in the same store. |
+| POST | `/api/stores/{store_id}/main-3-4/items/{item_id}/slots/{slot_index}/upload` | Add a local candidate to slot 1–5. Send multipart `file` and query `target_aspect` (`3:4` by default or `1:1`). Optional `reference_slots` lists comma-separated original slot numbers in order. `auto_review` is optional in query or form and defaults to `false`. Returns the candidate's aspect, references, dimensions, byte size, and review. |
+| DELETE | `/api/stores/{store_id}/main-3-4/items/{item_id}/slots/{slot_index}/candidate` | Withdraw local candidates for slot 1–5 and `target_aspect` (`3:4` by default or `1:1`). Returns the updated workbench item. |
+
+## `collect.py` — Product Collection
+
+Collection returns the stored, merged detail. A fully decoded source gallery can replace the previous image set, including order changes. A partial DOM read contributes newly seen images and retains previously collected ones. Taobao detail parsing reads grouped attributes from `groupProps` or `props.groupProps`. The `getdesc` response's `itemProperties` survive in `detail.desc.item_properties` and fill gaps when preparing editable publishing fields. Explicit merchant codes take precedence over `货号` found in the product or grouped attributes. The source property remains in the collected detail.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/collect/item` | Collect and persist one Taobao/Tmall, 1688, or Douyin product. Body: `url` or `item_id` (`url` wins when both are set), optional `store_id`, `use_mtop` (Taobao/Tmall only, default `false`), `fetch_desc` (default `true`). Returns `record_id`, `platform`, `item_id`, `source_url`, `canonical_url`, `store_id`, `collected_at`, `detail`, `published_stores`. |
+| GET | `/api/collect/records` | List saved collections. Query: `q`, `platform`, `store_id`, `published_store_id`, `limit` (default 50, max 200), `offset`. Returns `total`, `limit`, `offset`, `items` (including `id`, `platform`, `item_id`, `title`, `sku_count`, `published_stores`). |
+| GET | `/api/collect/records/{record_id}` | Read the collection summary plus full `detail` and `publish_records`; 404 if absent. |
+| GET | `/api/collect/by-url` | Find a saved record by the required `url` query parameter (source link or bare item ID); returns the summary, `detail`, and `publish_records`, or 404. Does not collect anew. |
+| GET | `/api/collect/recipes` | List bundled or configured collection recipes. Query: `platform`, `domain`, `verified_only`, `recipes_dir`. Returns `total`, `items`, `stats`. |
+| POST | `/api/collect/recipes/run` | Compile or run a collection recipe. Body includes `recipe_id` and optional `store_id`, `start`, `end`, `params`, `run_id`, `timeout_ms`, `dry_run`, `recipes_dir`, `auto_params`, and `product_id_limit`. When an execution needs only missing product IDs, `auto_params` defaults to reading IDs from the bound store's product list. Explicit IDs take precedence. The default limit is 10, subject to the recipe's own limit. Dry runs compile offline and require explicit values for missing parameters. |
+
+The in-task `vibe_seller_taobao_collection` MCP tool uses the task’s store for `list_records`, `collect_item`, `list_recipes`, `preview_recipe`, `run_recipe`, and `preview_publish`. Supply the corresponding route parameters under `options`. The task can read captured records and prepare a publish preview. Final submission uses the Collect and Publish view.
+
+The bundled `tb_inventory_product` recipe is marked unverified. It declares `inventory_context` and `inventory_capture`, which the current runner does not implement. With valid parameters, compilation returns `UNSUPPORTED_CAPABILITY` before opening the browser.
+
+## `publish.py` — Product Publishing
+
+These routes publish to Taobao/Tmall, regardless of the collection source.
+They do not expose the standalone adapters in `app/open_platform/`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/publish/listing-options` | Read the target store's live listing form options. Body: `collected_item_id`, `store_id`, optional `target_platform`, `category_parent_id`, `filter_config`, `fix_config`, `overrides`. Returns `category_id`, `category_options`, `grant_status`, `listing`, `sku`, `sku_validation`. |
+| POST | `/api/publish/preview` | Compute the proposed payload without submitting it. Body: `collected_item_id`, `store_id`, optional `target_platform` (default `taobao`), `endpoint_mode` (default `v2`), `filter_config`, `fix_config`, `overrides`, `shelf_status`. Returns `passed_filters`, `filter_reasons`, `dropped_sku_paths`, `applied_fixes`, `fix_warnings`, `goods_state`, `payload`, `validation`. |
+| POST | `/api/publish/xwb/status` | Check Xiaoweibao publish count and optionally its session health. Body: `store_id`, optional `target_platform`, `xwb_base`, `xwb_store_name`, `check_cookie`. Returns `ok`, `base_url`, `vendor_store_name`, `is_tmall`, `publish_count`, `count_result`, `cookie_check`. |
+| POST | `/api/publish/cloud/refresh-hosts` | Refresh cloud relay host candidates and report a reachable host. Optional body: `server_info_url`. Returns `server_info_url`, `reachable_host`, `candidates`. |
+| POST | `/api/publish/execute` | Submit a collected item to the target stores (or run a dry run without submitting). Body: `collected_item_id`, nonempty `store_ids`, plus options below. Returns `collected_item_id`, `results` (one publish record per processed store), `published_stores`. |
+| GET | `/api/publish/records` | List publish history as an array of records. Query: `collected_item_id`, `store_id`, `source_url`, `source_item_id`, `status`, `limit` (default 100, max 200), `offset`. |
+| POST | `/api/publish/records/{record_id}/confirm-not-created` | Record the operator's finding that the destination has no new listing. Echo `target_item_id` if the receipt contains an ID. A separate publish can then be started. |
+| POST | `/api/publish/records/{record_id}/confirm-created` | After finding the exact receipt ID in the destination shop, send `target_item_id`. If the original submission scheduled detail backfill, the listing becomes `needs_desc_backfill` and the operator can resume against the verified ID. Otherwise it becomes `published`. Both confirmation routes return 409 on a stale or mismatched result. |
+| POST | `/api/publish/warehouse/prepare` | Read the collecting store's live listing and freight templates to prepare a same-store warehouse copy. Body: `collected_item_id`, `store_id` (must be the collecting store; Taobao only). Returns the live `freight_options`, `freight_template`, a snapshot summary and `record_id`, or `already_warehoused` / `awaiting_verification`. Does not modify the shared collected record. |
+| POST | `/api/publish/warehouse/execute` | Submit the prepared same-store warehouse copy exactly once. Body: `collected_item_id`, `store_id`, `freight_template` (must be in the prepared options). The current browser session rechecks access to the original listing before opening the copy form. Saved defaults for the same store and category apply to required fields blank in both forms when the copy form can match the configured value. Visible category validation errors are returned before image uploads. Returns `status`, `record_id`, `target_item_id`, `message`. A durable ledger prevents duplicate submission, and success requires warehouse-list readback. |
+| POST | `/api/publish/warehouse/confirm` | Record the operator’s warehouse check after the sender has stopped. Send `collected_item_id`, `store_id`, `outcome` (`warehoused` or `not_created`), and the returned `updated_at` as `expected_updated_at` when available. `warehoused` requires the new listing’s ID. `not_created` enables a fresh prepare. An active sender or stale confirmation returns 409. |
+
+Execution options include `target_platform`, `endpoint_mode`, `channel`
+(`local` by default; also `duotao`, `cloud`, `xwb`, `legacy`), `filter_config`,
+`fix_config`, `overrides`, and `dry_run` (default `false`; results are still
+recorded). `filter_config` accepts the complete collected-item filter model:
+`noSku`, `notBaoYou`, `type`, `jiJie`, `cat`, `brand`, `seller`, `title`,
+`desc`, `sku`, `skuOption` (`sku` or `goods`), `price`, `kuCun`, `skuPrice`,
+`skuKuCun`, `sale`, `detailImg`, `titleEng`, `black`, and the optional
+`titleMaxLen`. Price fields are `{min,max}`; inventory, sales and image-count
+fields are `{min}`; `titleEng` is `{max}`. `local` and `duotao` accept
+`listing_by_store`,
+`sku_mapping_by_store`, `cat_prop_by_store`, and `resume_description` to
+finish a recorded creation without creating the item again. A bound native
+`quantity` uses the total recorded by the source. SKU quantities stay on
+individual rows. The publish route reports a missing total when that field
+needs a value. When the target form has one custom specification group and
+native per-SKU attribute fields, listing options and submission match the
+source groups against those fields. Submission stops if the match would
+collapse multiple source rows into one SKU. The local publish form uses
+its brand search when the exact collected brand is outside the initial
+option list. When a supported selection declares dependent attributes, the
+local publisher waits for the page to update the child fields and matches the
+collected values at each level before uploading pictures. `legacy` accepts
+`form_fields`; `cloud` accepts `relay_provider`, `relay_base`, `relay_session`
+and restricts a real submission to one target store. `xwb` accepts `xwb_base`
+and `xwb_store_name`. `auto_solve_slider` can turn off automatic attempts for
+the request but cannot enable them when the global setting is off.
+
+Publish records include `id`, `collected_item_id`, `store_id`, `source_item_id`,
+`target_platform`, `endpoint_mode`, `target_item_id`, `status`, `payload`,
+`filter_result`, `fix_log`, `gate_code`, `error`, and `published_at`.
+For local transfers, `payload.image_receipts` records image purpose, position,
+source path and URL, and the available upload metadata. A detail resume uses
+the recorded description and can reuse uploads from those receipts. Earlier
+records may predate image receipts.
+
 ## `vision.py` — Vision (AI image generation)
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/vision/config` | kie.ai key status (masked), available models |
-| PUT | `/api/vision/config` | Set the kie.ai key (admin only) |
+| GET | `/api/vision/config` | Read masked key status and model catalogs for kie.ai and Magpie, plus `magpie_base_url` and `default_provider`. |
+| PUT | `/api/vision/config` | Admin-only update of `kie_api_key`, `magpie_api_key`, `magpie_base_url` (HTTPS), and `default_provider` (`kie` or `magpie`). Omitted fields stay unchanged; returns the configuration summary without raw keys. |
 | POST | `/api/tasks/{id}/image/generate` | MCP-tool entry; confirm-gated generation |
 | POST | `/api/tasks/{id}/image/confirm` | Resolve a pending image request (confirm/edit/cancel) |
 | GET | `/api/tasks/{id}/image/pending` | Recover a still-pending confirm card (for clients that connect after `image_request` fired) |

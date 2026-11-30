@@ -1,15 +1,15 @@
 ---
 name: qianniu-main-image
-description: "淘宝/天猫千牛卖家 3:4 主图补齐技能：在「素材中心」页为每件商品补齐至多 5 张 3:4 主图（推荐 1440x1920）。覆盖已实测的完整闭环：列表行结构、td[3] 空位点开跨域「选择图片」iframe（market.m.taobao.com/app/crs-qn/sucai-selector-ng/）、本地上传、必须点卡片本体、确定(N)、行内「发布」与「提交主图修改」确认、刷新回读验收。含核心规则「落位≠生效」（确定只进表单态，发布才持久化，未发布即刷新全部丢失）、两种零改动扩边法（纯色渐变 / 模糊底）、带营销文字主图禁止 AI 重绘的失败模式、第 i 张 3:4 对应第 i 张 1:1 的映射。构建在 qianniu-shared 之上。English triggers: fill Taobao 3:4 main images, Qianniu sucai main image, publish 3:4 ratio 1440x1920 main images."
+description: "Use when 淘宝或天猫商品在千牛素材中心有 1:1 方图或 3:4 主图空位，需要按格选择原图生成、上传本地图、审核候选，或核对补图是否写回。Qianniu material center, main image slots, 1440x1440, 1440x1920."
 allowed-tools: Bash(browser-use:*)
 requires: [qianniu-shared]
 ---
 
-# 千牛 3:4 主图补齐（素材中心 · Taobao / Tmall）
+# 千牛素材中心主图补齐（Taobao / Tmall）
 
-先加载 `qianniu-shared`（扫码/滑块人工登录、确认当前登录 `店铺名:子账号名` 与绑定店铺一致、关推广弹窗、SSO）以及 `browser-harness`（`browser-use` 0.13 heredoc 浏览器驱动接口）。
+使用店铺记录绑定的受管浏览器，显示名称可由店主修改。手动操作千牛页面时先加载 `qianniu-shared` 与 `browser-harness`，按其流程确认账号、登录和页面状态。
 
-本技能解决：商品在移动端需要 **3:4 主图**，而多数老商品只有 1:1 主图，素材中心列表的 3:4 列是空的。本页闭环已在真实店铺完整跑通并回读验证（2026-11-24）。
+素材中心支持在店铺已有商品上补指定格位的 1:1 方图或 3:4 竖图。可上传本地图，或选择同件商品的主图作参考后生成。人工确认候选后，显式点击「补到千牛」并回读保存结果。
 
 > 上游参考（`refs/taobao-shop-growth`）只有 1:1 主图替换 SOP 与视频绑定，没有 3:4 补齐实现；本技能是自研沉淀。
 
@@ -23,8 +23,8 @@ requires: [qianniu-shared]
 ## 三条硬规则（先于一切流程）
 
 1. **落位≠生效**：「确定」只是表单态，**「发布」才持久化**。实测传 3 张只发布 1 张，刷新后只剩 1 张，另 2 张静默消失。**发布前刷新/重开页面 = 全部未发布内容丢失，且无任何提示**。所以每件商品必须「落位 → 发布 → 刷新回读」一气呵成，绝不中途刷新。
-2. **每件至多 5 张，第 i 张 3:4 对应第 i 张 1:1**：从该商品第 i 张 1:1 主图派生第 i 张 3:4 主图，保持顺序与多样性；**禁止**用 1 张原图生成 5 个变体。1:1 主图不足 5 张时按实际数量补齐（上限 5）。
-3. **带营销文字的主图禁止 AI 重绘**：图生图模型会把中文重绘成乱码（实测「3条装」→「了条装」、「AAA级」字形歪掉）且商品缩小。带文字主图第一版必须走零改动扩边；任何 AI 路径必须先裁掉文字带（见 § AI 失败模式）。
+2. **两种比例各最多 5 格。** 批量补 3:4 时，默认用第 i 张 1:1 原图补第 i 个 3:4 空位，按原图实际张数处理。单格缺少对应原图时，可在工作台为这次候选图选择同件商品的其他参考图。
+3. **原图有营销文字时优先扩边。** 选择整图 AI 重绘时逐字对照原图，并核对商品款式、数量和外观。实测有中文被画错和主体缩小的情况，见下方 AI 失败模式。
 
 ## 官方要求（页面原文，逐字抄录）
 
@@ -62,23 +62,21 @@ requires: [qianniu-shared]
 5. **必须点图片卡片本体**（点文件名文本无效——只有卡片本体才出勾选态）。选中后按钮从「确定」变为「确定（N）」。
 6. **点「确定（N）」** → 弹层关闭，图落入 `td[3]`，回读为 `img.image-item`，`naturalWidth/naturalHeight` 应为 3:4（如 240×320）。
 7. **行内 `td[4]` 点「发布」** → 弹「提交主图修改 / 提交后，前台商详页及商品发布页主图信息将同步修改」→ 点「确定」。⚠️ 弹窗文案声称前台同步，**前台实际展示未验证**，勿据此向用户承诺。
-8. **整页重新加载后回读（验收，不可省）**：断言该行 `td[3]` 内 `img.image-item` 数量与已发布张数一致、空位 `.image-empty` 数量为 0，且每张 `naturalWidth/naturalHeight` 比值为 3:4（240×320 / 1440×1920 等）。回读不过 = 未生效，重新走发布。
+8. **提交后整页重新加载并回读。** 核对该行 `td[3] img.image-item` 的 URL、格号和 3:4 比例，确认每个本次目标格都保留。回读异常时先核对千牛当前显示和提交回执，再判断是否需要人工处理。
 
 批量推进：每批 5~10 件，完成一件（回读通过）写回台账一件，中断后从台账续跑（跳过 `td[3]` 已满的行）。
 
 ## HTTP 直连通道（实测协议）
 
-工作台的「补到千牛」默认仍走 CDP。部署时显式设置 `VIBE_MAIN_3_4_WRITEBACK_CHANNEL=http` 才会改走 HTTP 上传、发布与发布后只读校验；仍须先人工审核，再点「补到千牛」。该通道复用系统管理的店铺会话备份，不读取 M38 外部浏览器的 Cookie，也不会自动回退到 CDP 写入。没有有效会话时，登录绑定的受管浏览器并打开素材中心，待系统保存会话后再重试。验证码或风控必须人工处理，系统不会自动重试请求。
+工作台的「补到千牛」默认走 HTTP：上传图片、提交主图修改、只读回查是独立步骤，仍须先人工审核。上传可借用受管卖家页面发同一 HTTP 请求；发布与回读不操作页面。该通道复用系统管理的店铺会话，不导出外部浏览器会话，也不会自动回退到 CDP 写入。没有有效会话时，先登录绑定的受管浏览器。
 
 - **上传**：向 `https://stream-upload.taobao.com/api/upload.api` 发 `POST`，查询参数为 `_input_charset=utf-8`、`appkey=tu`、`folderId=0`、`picCompress=false`、`watermark=false`。multipart 的 `file` 携带候选图；JSON/JSONP 中的 `object.url`、`object.pix`、`object.fileName` 分别成为该格的 `url`、`pix`、`name`。
 - **发布**：向 `https://h5api.m.taobao.com/h5/mtop.taobao.sell.pc.manage.async/1.0/` 发 `POST`。唯一表单字段 `data` 是一个 JSON 字符串，包含 `url: '/taobao/manager/fastEdit.htm?optType=sucaiEditItem&action=submit'` 和字符串 `jsonBody`。后者解码为 `{itemId, columnsData: [{itemId, images: {value: 原有1:1数组}, threeToFourImages: {value: 5格数组, isAsyncCrop: false}}]}`，空格用 `{"url":""}` 占位。
-- **1:1 保护**：发布前用只读 `table.htm` 按商品 ID 读取当前 `images.value`，按原顺序保留全部记录，不补造缺图；读取失败、数据不完整或上传期间发生变化都不发布。收到业务成功响应后再用同一接口核对原有 1:1 与全部 3:4 格的 URL、`pix`，不一致就锁定并停止，绝不自动重传。
+- **保留原图。** 写回前用只读 `table.htm` 读取两种比例的现有记录并保持原序。方图只能从当前最后一张后连续追加，竖图写入已核对的空位。上传前后读取的记录必须一致才提交。收到业务成功响应后，用同一接口核对保留的图片和目标格的 URL、`pix`。回读不符时锁定自动重传。
 
-**已验证**：页面上传、发布报文结构；HTTP 只读 `queryTabNum`、`table.htm` 可返回 `SUCCESS::调用成功`。实测签名与 `lib-mtop` 2.6.1 的 H5 源码一致，签名凭据有效期和风控触发条件仍未知。
+HTTP 默认通道已在一件授权仓库商品上写回单张 3:4，回读命中目标格，5 张原有方图及仓库状态均保留。新增 1:1、同格两种比例分别核对和回读异常路径由本地 HTTP 回归覆盖。新增 1:1 的真实店铺写回及前台同步仍待验证。
 
-**未验证：无授权测试商品 + 最终 HTTP 头未联机复验。** 早期独立只读成功探针与最终默认 HTTP 头不完全相同；最终代码未联机验证，不能推广为 HTTP 写入已可用。前台实际同步情况也未验证。
-
-人工验收：在隔离服务中启用 HTTP，并使用用户授权的测试商品。记下 1:1 主图顺序和现有 3:4 URL，上传合规候选并人工审批，点一次「补到千牛」。检查工作台显示 `done` 且回读匹配，再到千牛素材中心确认目标格是新图、1:1 主图未变。若显示 `human_required` 或 `readback_failed`，停止写入，先确认千牛上的实际状态。要恢复默认 CDP 通道，移除 `VIBE_MAIN_3_4_WRITEBACK_CHANNEL` 后重启服务；有回读锁时须先人工检查、显式解锁并重新审批，不能切换通道后直接重传。
+人工验收时先记下两种比例的顺序和目标空位。审核合规候选后点一次「补到千牛」，以 `readback_status=matched` 和 `per_slot` 中相应比例及格位的结果为准。若显示 `human_required` 或 `readback_failed`，先确认千牛上的实际状态。部署时显式设置 `VIBE_MAIN_3_4_WRITEBACK_CHANNEL=cdp` 可选 CDP 通道。回读锁仍须人工检查、显式解锁并重新审批。
 
 ## 生成 3:4 图：两种已验证的零改动扩边法（原图像素一个不改）
 
@@ -98,7 +96,7 @@ requires: [qianniu-shared]
 
 ### 法三：AI 生成（工作台）
 
-工作台默认仍走零改动扩边（`generation_method='extend'`），支持在请求体中按整件（`generation_method='ai'`）或按格（`generation_methods={'1': 'ai', ...}`）显式启用 AI 生成，底层复用 `app.vision.generate_image`（Magpie 通道、`aspect_ratio='3:4'`，工作台默认模型 `gptfree-pool/gpt-image-2.6`，实测 `auto/MiniMax-Image` 当前返回 HTTP 502），输出规范为 `1440×1920` 3:4 JPEG，文件名加 `_ai` 后缀（`1_<itemId>_<n>_ai.jpg`），与扩边候选 `1_<itemId>_<n>.jpg` 并存供人工对照、互不覆盖。
+工作台默认以 `generation_method='extend'` 生成 3:4 扩边候选。可按整件用 `generation_method='ai'`，或用 `generation_methods` 给指定格选 AI。单格指定 `target_aspect='1:1'` 时使用 AI 生成方图。`reference_slots` 按选定顺序提交多张原图给 Magpie，模型请求携带目标比例。方图成品为 `1440×1440`，竖图成品为 `1440×1920`。工作台默认模型为 `gptfree-pool/gpt-image-2.6`。AI 文件名带 `_ai`，方图还带 `_1x1`。重做候选时保留早期文件供对照。
 
 - **两种送图模式（`ai_mode` 可按格配置）**：
   - `outpaint`（默认，**原图不动、AI 只向外画背景**）：原图等比缩放至宽 `1440`（1:1 缩成 `1440×1440`，非正方形缩至宽 `1440` 且高 ≤ `1440`；任一边小于 `750px` 按 `source_too_small` 拒绝），居中放入 `1440×1920` 画布；上下空带用原图上下边缘均色填充，仅在给模型看的参考图上用 `GaussianBlur(28)` 在中间外围 `60px` 环带柔化，提示词要求中间原样保留、仅向外延展连续背景且禁文字/Logo/额外商品/边框线；模型返回 3:4 图缩放至 `1440×1920` 作为底层后，把原图**原像素盖回中间**（不羽化成品接缝，编码前中间区与原图逐字节相同），并在 `generation_note` 记录 `placed_box`、`seam_y` 与实测接缝色差（超过 `12/255` 自动在 `risk` 追加 `visible_seam`）。
@@ -110,16 +108,11 @@ requires: [qianniu-shared]
 - **审核重点、重试原则与诚实失败**：
   - 候选 `generation_method='ai'` 时自动开启严格文字核对（`strict_text_check=True`），对照原图重点查三项 QC（**货对版** `same_product` / **无乱码** `text_matches_original` / **无变形** `subject_intact` + `no_artifacts`）、**无新增元素**（`no_extra_items` / `no_prohibited_overlay`）以及上下延展背景接缝色差/伪影。
   - **绝不静默改回扩边**：AI 候选审核驳回后的自动重试沿用该格原生成方式（仍受 2 次自动重试上限约束，第 3 次不通过停在 `ai_rejected` 等人）；`POST /retry` 未显式传生成参数时沿用该格上一次的 `generation_method` / `ai_mode` / `ai_model`，仅当用户显式切回 `'extend'` 才走扩边。
-  - Magpie 未配置、超时、HTTP 报错（如网关返回 502）、返回图非 3:4、分辨率低于 `750×1000` 或文件损坏时，该格如实报告类型化 `SlotFailure` 且不产候选，**绝不拿扩边图冒充 AI 图**，其余格不受影响。
+  - Magpie 未配置、超时、HTTP 报错、图像损坏、比例与目标不符或低于最低分辨率时，该格返回 `SlotFailure`。方图最低 `750×750`，竖图最低 `750×1000`。
 
-## AI 失败模式（为什么第一版不许 AI 重绘）
+## AI 失败模式
 
-实测把带营销中文的主图整图喂给图生图模型：
-
-- 中文被重绘成乱码：「3条装」→「了条装」，「AAA级」字形歪掉。
-- 商品在画面里**缩小**（模型重绘整体构图，主体占比下降）。
-
-因此：**带文字的主图第一版必须走零改动扩边，不能重绘**。若后续确需 AI 增强画面，必须先裁掉文字带再送模型，且裁剪比例与送图策略未验证，输出必须过视觉 QC，不合格直接退零改动扩边，不反复返工。
+实测整图重绘曾将「3条装」画成「了条装」，也曾缩小商品主体。有文字的候选要核对文字、数量和主体是否与参考图一致。驳回后可沿用原生成方式重做，或显式切到扩边。
 
 ## 验收清单（单件）
 
@@ -144,16 +137,18 @@ requires: [qianniu-shared]
 |---|---|---|
 | `GET /items` | 分页与筛选列表（参数 `status`、`q`、`limit`、`offset`） | 返回 `WorkbenchListResponse`（门店支持性、平台、`counts` 统计、`items`）。每个 `WorkbenchItemOut` 含 `slot_occupancy_known`（是否已按格盘点）、`candidates`（按 `slot_index` 1..5 升序的每格当前活跃候选，含 `slot_index` / `generation_method` / `generation_note` / `risk` / `retry_count`）、`slot_states`（固定 5 格：`filled_on_qianniu` / `candidate` / `empty` / `no_source`）、`latest_candidate`（按 `slot_index` 升序的第 1 张未确认候选，无则取第 1 张，不再随机按时间取）及最新回写 |
 | `POST /scan` | 盘点千牛 `all_sucai` 列表并入库 | 注入 CDP 驱动时调用 `QianniuScanTransport` 抓取并入库；`ALL_SUCAI_SCAN_JS` 按 `td[3]` DOM 顺序输出 5 格 `td3_slots` 写入 `slot_occupancy`（格位唯一事实来源，`None` 表示未知而非全空），同步写入 `current_3_4_images[].slot_index`，并保留 `td3_images` 与 `td3_empty_count` 兼容；状态仍按「已填满 5 格才 `done`」；重新盘点不覆盖处理中商品的状态和格级台账。未注入驱动且无 `items` 时返回 HTTP 200 `ScanResponse(ok=False, gate_resolution='human_required', detail='SCANNER_UNAVAILABLE: ...')`。遇到登录墙或页面结构不符时同样返回 HTTP 200、`ok=False`、`gate_resolution='human_required'`，且 `detail` 以 `LOGIN_REQUIRED:` 或 `PAGE_SHAPE_UNEXPECTED:` 开头，绝不伪装为空成功盘点 |
-| `POST /items/{item_id}/generate` | 触发按格出图（允许 `unscanned` / `missing_3_4`，或在中断后存在未生成空位时续跑） | 依据 `slot_occupancy` 仅对「千牛为空位且有对应第 i 张 1:1 原图」的格生成，不覆盖千牛已填格（`slot_occupancy` 未知时退回按原图 1..N）；逐格生成并逐格落库（中断续跑跳过已完成格，保留前序候选与审核结论），每格记录 `slot_index`、`generation_method='extend'`、`generation_note`、`risk='none'`、`retry_count`，成功后进入 `ai_reviewing`；类型化失败（如 `no_source_images` / `no_usable_images`）时退回并记录 `last_error`，返回 HTTP 200 `WorkbenchItemOut`；已在 `generating` 或无可补空位时返回 `409` |
-| `POST /items/{item_id}/ai-review` | 逐格两层 AI 审核（带原图对照，可选 `auto_retry`） | 对该商品每个未审活跃候选逐格审核并逐格落库：先做确定性检验（存在性、格式、≥750×1000、3:4 比例、非空白、≤20MB），通过后再调用视觉审核器（配置 Magpie 时为 `MagpieVisionReviewer`，未配置则为 `None` 并输出 `NEEDS_HUMAN`），`messages` 固定按「图 1 为第 i 张 1:1 原图、图 2 为 3:4 候选」顺序发送，原图原有文字不算违规，仅候选新增文字/元素或改坏原有文字才算问题（沿用原有 7 个 `VISION_CHECK_KEYS`）。响应新增 `reviews` 数组（每格一条）。商品级汇总：全格 `pass`/`needs_human` 转 `pending_human_review`，任意格 `reject` 且重试耗尽停在 `ai_rejected`（绝不因部分通过而标完成）。`auto_retry=True` 时仅重做被驳回格并在 `flat_gradient <-> blurred_cover` 间切换扩边方式；**默认最多自动重试 2 次，第 3 次仍不通过停在 `ai_rejected` 并返回 `parked=True` 等人处理** |
-| `POST /items/{item_id}/retry` | 手动或带上限按格重试出图 | 请求体支持 `slot_indices`（数组）或 `candidate_ids` 仅重做指定格（不动已通过/已确认格），未指定时默认只重做被驳回/退回的格，重试自动切换扩边方式。支持从 `ai_rejected`、`human_rejected`、`pending_human_review`（指定格或存在退回格）、`skipped` 进入 `generating`（`automatic=True` 受 2 次上限约束，超限返回 `409`） |
-| `POST /items/{item_id}/human-review` | 逐格人工审核确认或退回 | 仅 Web UI 真人用户可调用（`ai_bot` 返回 `403`）。请求体支持 `candidate_ids`（多张）与 `candidate_id`（单张兼容）：`approve` 仅确认所选格，其余格保持原状，只有全部需补空位均已有确认候选时才转 `pending_writeback`，否则停在 `pending_human_review` 并在 `last_error` 写明还差哪几格；`reject` 仅退回所选格（部分退回留在 `pending_human_review` 便于继续审核或单格 `/retry`，全部活跃格退回则转 `human_rejected`）。**只记录确认，绝不自动写入千牛** |
-| `GET /items/{item_id}/writeback-plan` | 获取本次待补图清单（按格号升序） | 返回 `WritebackPlanResponse`（`store_id`、`item_id`、`status`、`ready`、`missing_slots`、`slots`），其中 `slots` 列出全部已人工确认候选的 `slot_index`、`candidate_id`、`image_path`、`filename`、`download_url`、`source_index`、`source_image_url`，供多图写入与人工兜底复用 |
-| `POST /items/{item_id}/writeback` | 人工确认后显式点击「补到千牛」 | **类型化闸门**：人工确认后必须再点一次才触发写入；未传 `candidate_id` 时配合仓储 `approved_candidates_for_item` 取全部已确认候选；未注入已验证路由 + 已登录店铺会话 + 传输层时，默认返回 `gate_resolution='human_required'`、`gate.code='unverified_writeback_route'`，并给出 `download_url` 与 `manual_upload_url` 供人工上传（不得向用户承诺未验证的自动写回一定可用）。若仅落位未点击行内「发布」确认，则停在 `pending_publish` |
-| `POST /items/{item_id}/readback` | 刷新后只读回读验收 | 重新读取千牛 `td[3] img.image-item` 且绝不自动重传。核对一致转 `done`；**回读不一致默认停止在 `readback_failed`（`auto_reupload_allowed=False`），绝不自动重传** |
-| `POST /items/{item_id}/slots/{slot_index}/upload` | 按格上传本地 3:4 主图（multipart `file`，上限 20MB，可选 `auto_review=true`） | 仅 Web UI 真人用户可调用（`ai_bot` 返回 `403`，非淘宝/天猫店铺返回 `400`）。先做确定性校验（能解码、JPG/PNG、3:4 比例容差内、宽高 ≥ 750×1000、≤ 20MB、非空白/纯色图，不静默压缩/裁切/改比例），任一项不达标返回 `400` 并给出具体实测值。通过后原子落盘至 `~/.vibe-seller/main_3_4/<store_slug>/1_<itemId>_<slot_index>.<ext>`（同名自动加时间戳后缀防覆盖，路径经 `contain_candidate_path` 白名单校验，拒绝路径穿越）。返回该格新的 `CandidateOut`（`generation_method='upload'`、`model=''`、`generation_note` 含「用户上传」、`risk='none'`、`width`/`height`/`size_bytes`），商品推进至 `pending_human_review`（不绕过人工确认与补到千牛）。默认不做 AI 审核；显式传 `auto_review=true` 时走逐格双图对照审核（原图 + 新上传图），驳回则转 `ai_rejected` |
-| `DELETE /items/{item_id}/slots/{slot_index}/candidate` | 撤掉指定格位的工作台候选图 | 仅 Web UI 真人用户可调用（`ai_bot` 返回 `403`）。只撤掉该格未发布的工作台候选图，不修改千牛线上图片；返回更新后的 `WorkbenchItemOut` |
+| `POST /items/{item_id}/generate` | 生成空位候选或续跑 | 默认用同格原图补 3:4 空位。指定 `slot_indices` 后可传 `target_aspect` 和有序的 `reference_slots`，支持为 1:1 与 3:4 分别生成。同格两种比例各自保存候选，已填位置拒绝覆盖。结果逐格落库，失败理由见 `last_error`，并行生成请求返回 `409`。 |
+| `POST /items/{item_id}/ai-review` | 对候选做尺寸校验和视觉审核 | 可用 `candidate_id` 指定一张，或用 `slot_indices` 指定格位。按候选比例检查格式、最低分辨率、非空白和 20MB 上限。视觉审核按记录顺序使用参考图和候选图，材料不足时返回 `NEEDS_HUMAN`。结果记录在 `reviews`。`auto_retry` 默认开启，最多重做两次。AI 图沿用生成方式，扩边图切换扩边策略。 |
+| `POST /items/{item_id}/retry` | 手动或自动重做候选 | 通过 `slot_indices` 或 `candidate_ids` 选择候选，可另传比例、参考图和生成选项。省略选项时沿用候选的生成设置。`automatic=True` 受自动重试次数限制。 |
+| `POST /items/{item_id}/human-review` | 人工确认或退回候选 | 仅 Web UI 真实用户可调用。`candidate_ids` 或 `candidate_id` 指定当前活跃候选。人工可确认 AI 审核 `pass` 或 `needs_human` 的生成图，驳回图需重做。当前需审核的候选均确认后进入 `pending_writeback`，无需补齐无候选的空位。此调用只记录审核。 |
+| `GET /items/{item_id}/writeback-plan` | 读取人工确认后的写回清单 | 返回 `store_id`、`item_id`、`status`、`ready`、`missing_slots`、`slots`。每张含格号、目标比例、候选 ID、文件名、下载地址和参考原图信息。 |
+| `POST /items/{item_id}/writeback` | 提交人工确认后的候选 | 可用 `candidate_id` 或 `candidate_ids` 指定当前已确认候选。默认 HTTP 通道先核对实时空位，写入后立即回读。需要人工时返回 `gate_resolution='human_required'` 和人工上传所需的数据。CDP 只完成落位时显示 `pending_publish`。 |
+| `POST /items/{item_id}/readback` | 只读核验已提交的图片 | 按当前写回通道重新读取，`per_slot` 含 `slot_index` 和 `target_aspect`。匹配后记录 `readback_status=matched`。不匹配返回 `readback_failed`，保留锁和现有写入记录。 |
+| `POST /items/{item_id}/slots/{slot_index}/upload` | 按格上传本地图片。请求用 multipart `file`，查询参数 `target_aspect` 选 `1:1` 或 `3:4`，默认 `3:4`。可用 `reference_slots=1,2,3` 按顺序选原图。 | Web UI 用户操作。校验 JPG/PNG、容差内的目标比例、非空白和 20MB 上限。方图最低 750×750，竖图最低 750×1000。校验通过后按原始字节保存，重名时另存。返回候选的 `target_aspect`、`reference_images`、宽高和大小，等待人工确认。`auto_review=true` 会对照所选原图进行 AI 审核。 |
+| `DELETE /items/{item_id}/slots/{slot_index}/candidate` | 撤掉工作台中指定格位、指定比例的候选图。`target_aspect` 默认 `3:4`。 | Web UI 用户操作。返回更新后的 `WorkbenchItemOut`。 |
 | `GET /candidates/{candidate_id}/download` | 下载或预览候选图（`?attachment=false` 预览） | 受 `contain_candidate_path` 约束，仅放行 `tasks/`、`stores/`、`main_3_4/` 目录内文件 |
+
+工作台 `generate` 可指定 `slot_indices`、`target_aspect` 和有序的 `reference_slots`。方图补图使用 AI 生成。AI 审核核对候选与记录的参考图，材料不足时交给人工看图。只补单格时可以确认该格候选。写回和回读按比例与格位核对，`per_slot` 返回 `target_aspect`。
 
 ### 工作台 14 个状态与业务硬规则
 

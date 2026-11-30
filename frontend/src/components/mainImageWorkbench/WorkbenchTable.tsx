@@ -1,6 +1,8 @@
 import { useTranslation } from 'react-i18next'
-import type { Main34Item, WritebackPlanSlot } from '../../types'
+import type { BatchJobOut, Main34Item, WritebackPlanSlot } from '../../types'
+import { findBatchItemProgress } from './batchJobHelpers'
 import { HintTooltip } from './HintTooltip'
+import { WorkbenchPagination, type WorkbenchPaginationProps } from './WorkbenchPagination'
 import { WorkbenchRow } from './WorkbenchRow'
 
 export interface WorkbenchTableProps {
@@ -10,10 +12,13 @@ export interface WorkbenchTableProps {
   selectedIds: Set<string>
   writebackPlans: Record<string, WritebackPlanSlot[]>
   actionLoading: Record<string, boolean>
+  activeBatchJob?: BatchJobOut | null
+  pagination?: WorkbenchPaginationProps
   onToggleSelectAll: () => void
   onToggleSelectItem: (id: string) => void
   onGenerateOrRetry: (item: Main34Item) => void
   onRetrySlot: (item: Main34Item, slotIndex: number) => void
+  onResetItem: (item: Main34Item) => void
   onOpenTask?: (taskId: string) => void
   onViewReason: (item: Main34Item) => void
   onOpenReview: (item: Main34Item, slotIndex?: number) => void
@@ -21,6 +26,7 @@ export interface WorkbenchTableProps {
   onOpenLightbox: (item: Main34Item, slotIndex: number) => void
   onWriteback: (item: Main34Item) => void
   onReadback: (item: Main34Item) => void
+  onUnlockReadback: (item: Main34Item) => void
   onViewEvidence: (item: Main34Item) => void
 }
 
@@ -31,10 +37,13 @@ export function WorkbenchTable({
   selectedIds,
   writebackPlans,
   actionLoading,
+  activeBatchJob,
+  pagination,
   onToggleSelectAll,
   onToggleSelectItem,
   onGenerateOrRetry,
   onRetrySlot,
+  onResetItem,
   onOpenTask,
   onViewReason,
   onOpenReview,
@@ -42,9 +51,11 @@ export function WorkbenchTable({
   onOpenLightbox,
   onWriteback,
   onReadback,
+  onUnlockReadback,
   onViewEvidence,
 }: WorkbenchTableProps) {
   const { t } = useTranslation()
+  const allCurrentSelected = items.length > 0 && items.every(item => selectedIds.has(item.id))
 
   return (
     <div className="flex-1 min-h-[300px] p-3 flex flex-col">
@@ -55,21 +66,27 @@ export function WorkbenchTable({
           aria-label={t('mainImageWorkbench.table.regionLabel', '商品主图补齐列表')}
           className="flex-1 min-h-0 overflow-auto focus:outline-none"
         >
-          <table className="w-full min-w-[1360px] table-fixed border-separate border-spacing-0 text-left text-xs">
+          <table className="w-full table-fixed border-separate border-spacing-0 text-left text-xs">
             <colgroup>
-              <col className="w-[36px]" />
-              <col className="w-[250px]" />
-              <col className="w-[322px]" />
-              <col className="w-[324px]" />
-              <col className="w-[196px]" />
-              <col className="w-[232px]" />
+              {/* Percent widths so the workbench fits a ~646px side panel
+                  without pushing the 3:4 column outside the viewport. The
+                  image strips scroll inside their own cell (SlotStrip), so
+                  the numeric columns keep enough room for their labels:
+                  状态 holds 待人工看图 / 已补 1/5 格 / 人工解锁回读, 操作
+                  holds 补到千牛（落位）. Keep the sum at 100%. */}
+              <col className="w-[4%]" />
+              <col className="w-[20%]" />
+              <col className="w-[16%]" />
+              <col className="w-[20%]" />
+              <col className="w-[18%]" />
+              <col className="w-[22%]" />
             </colgroup>
             <thead className="sticky top-0 z-10 bg-gray-50 text-gray-600 font-medium">
               <tr>
                 <th className="py-2.5 px-2 border-b border-gray-200 whitespace-nowrap">
                   <input
                     type="checkbox"
-                    checked={selectedIds.size === items.length && items.length > 0}
+                    checked={allCurrentSelected}
                     onChange={onToggleSelectAll}
                     className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
                   />
@@ -131,8 +148,10 @@ export function WorkbenchTable({
                     isChecked={selectedIds.has(item.id)}
                     onToggleSelect={onToggleSelectItem}
                     actionLoading={actionLoading[item.id] || false}
+                    batchItemProgress={findBatchItemProgress(activeBatchJob, item)}
                     onGenerateOrRetry={onGenerateOrRetry}
                     onRetrySlot={onRetrySlot}
+                    onResetItem={onResetItem}
                     onOpenTask={onOpenTask}
                     onViewReason={onViewReason}
                     onOpenReview={onOpenReview}
@@ -140,6 +159,7 @@ export function WorkbenchTable({
                     onOpenLightbox={onOpenLightbox}
                     onWriteback={onWriteback}
                     onReadback={onReadback}
+                    onUnlockReadback={onUnlockReadback}
                     onViewEvidence={onViewEvidence}
                   />
                 ))
@@ -147,15 +167,19 @@ export function WorkbenchTable({
             </tbody>
           </table>
         </div>
-        {items.length > 0 && (
-          <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/70 text-[11px] text-gray-500 shrink-0 flex items-center justify-between">
-            <span>
-              {t('mainImageWorkbench.table.totalItems', {
-                count: items.length,
-                defaultValue: `共 ${items.length} 件商品`,
-              })}
-            </span>
-          </div>
+        {pagination ? (
+          <WorkbenchPagination {...pagination} />
+        ) : (
+          items.length > 0 && (
+            <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/70 text-[11px] text-gray-500 shrink-0 flex items-center justify-between">
+              <span>
+                {t('mainImageWorkbench.table.totalItems', {
+                  count: items.length,
+                  defaultValue: `共 ${items.length} 件商品`,
+                })}
+              </span>
+            </div>
+          )
         )}
       </div>
     </div>

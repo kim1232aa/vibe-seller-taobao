@@ -50,3 +50,19 @@ class TestStoreModel:
         assert json.loads(store.browser_config) == config
         assert json.loads(store.platforms) == platforms
         assert json.loads(store.countries) == countries
+
+    @pytest.mark.asyncio
+    async def test_new_store_defaults_to_taobao_platform(
+        self, async_db_session: AsyncSession
+    ):
+        """New Store rows default platforms to taobao."""
+        store = Store(
+            name='Default Platform Store',
+            browser_backend='chrome',
+            browser_config=json.dumps({}),
+        )
+        async_db_session.add(store)
+        await async_db_session.commit()
+        await async_db_session.refresh(store)
+
+        assert json.loads(store.platforms) == ['taobao']

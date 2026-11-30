@@ -71,8 +71,10 @@ def browsers(monkeypatch):
     return _register, stopped
 
 
-async def _create_store(client, name):
-    r = await client.post('/api/stores', json={'name': name})
+async def _create_store(client, name, platform='amazon'):
+    r = await client.post(
+        '/api/stores', json={'name': name, 'platforms': [platform]}
+    )
     return r.json()['id']
 
 
@@ -86,6 +88,17 @@ async def _wait_running(client, task_id):
 
 
 class TestSweepWithRealTasks:
+    async def test_idle_taobao_session_is_not_closed(
+        self, admin_client, browsers
+    ):
+        register, stopped = browsers
+        store_id = await _create_store(admin_client, 'Seller Store', 'taobao')
+        register(store_id)
+
+        assert await sweep_idle_browsers() == 0
+        assert stopped == []
+        assert store_id in browser_manager._active_sessions
+
     async def test_case_matrix_in_one_pass(
         self, admin_client, install_fake_agent, browsers
     ):

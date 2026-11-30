@@ -259,6 +259,32 @@ class TestBrowserManagerExternalSessions:
 
 
 class TestWorkbenchExternalSessionWiring:
+    async def test_default_http_contract_does_not_export_external_session(
+        self, async_db_session, monkeypatch
+    ) -> None:
+        from app.main_3_4 import wiring  # noqa: PLC0415
+
+        monkeypatch.delenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', raising=False)
+        store = _make_store_obj(
+            's-http-ext', 'http-ext', external_cdp_port=9222
+        )
+        async_db_session.add(store)
+        await async_db_session.commit()
+        manager = BrowserManager()
+        connect = mock.Mock(
+            side_effect=AssertionError('unexpected CDP connect')
+        )
+        contract = await wiring.get_writeback_contract(
+            store_id=store.id,
+            db=async_db_session,
+            manager=manager,
+            connector=connect,
+        )
+        assert contract.channel == 'http'
+        assert contract.http_transport is not None
+        assert await contract.http_transport.cookies_provider() == {}
+        connect.assert_not_called()
+
     async def test_open_verified_session_marks_external_true_and_closes_only_own_tab(
         self,
     ) -> None:
@@ -361,7 +387,7 @@ class TestWorkbenchExternalSessionWiring:
         assert opened.session.external is False
 
     async def test_wiring_invokes_assert_external_action_allowed_on_external_transport(
-        self, async_db_session
+        self, async_db_session, monkeypatch
     ) -> None:
         from app.browser.external_writeback import (  # noqa: PLC0415
             ExternalWriteRefusedTransport,
@@ -380,6 +406,7 @@ class TestWorkbenchExternalSessionWiring:
         )
 
         assert_writeback_transport_protocol(ExternalWriteRefusedTransport)
+        monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
 
         store = _make_store_obj('s-wire-ext', 'wire-tb', external_cdp_port=9222)
         async_db_session.add(store)
@@ -474,7 +501,7 @@ class TestWorkbenchExternalSessionWiring:
         ]
 
     async def test_external_writeback_refuses_multi_slot_without_false_lock_even_with_minimal_manager(
-        self, async_db_session
+        self, async_db_session, monkeypatch
     ) -> None:
         from app.browser.external_writeback import (  # noqa: PLC0415
             EXTERNAL_WRITE_IDENTITY_UNVERIFIED,
@@ -505,6 +532,7 @@ class TestWorkbenchExternalSessionWiring:
             make_writeback_cdp_driver,
         )
 
+        monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
         store = _make_store_obj(
             's-ext-min', 'ext-min-tb', external_cdp_port=9222
         )
@@ -617,7 +645,7 @@ class TestWorkbenchExternalSessionWiring:
         assert page.closed is True
 
     async def test_managed_session_writeback_still_executes_normally(
-        self, async_db_session
+        self, async_db_session, monkeypatch
     ) -> None:
         from app.main_3_4 import wiring  # noqa: PLC0415
         from app.main_3_4.state import (  # noqa: PLC0415
@@ -641,6 +669,7 @@ class TestWorkbenchExternalSessionWiring:
             make_writeback_cdp_driver,
         )
 
+        monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
         store = _make_store_obj('s-mgd-wb', 'mgd-wb-tb')
         async_db_session.add(store)
         await async_db_session.commit()
@@ -699,6 +728,7 @@ class TestWorkbenchExternalSessionWiring:
             make_writeback_cdp_driver,
         )
 
+        monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
         ws_root = tmp_path / 'ws'
         (ws_root / 'main_3_4' / 'router-ext-tb').mkdir(
             parents=True, exist_ok=True

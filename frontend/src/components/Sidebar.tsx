@@ -36,6 +36,8 @@ interface SidebarProps {
   setNewStoreName: (v: string) => void
   newStoreBackend: string
   setNewStoreBackend: (v: string) => void
+  newStorePlatforms: string[]
+  setNewStorePlatforms: React.Dispatch<React.SetStateAction<string[]>>
   showProxy: boolean
   setShowProxy: (v: boolean) => void
   newStoreProxyServer: string
@@ -104,6 +106,7 @@ export function Sidebar(props: SidebarProps) {
     stores, selectedStore, showAllTasks, selectStore, selectAllTasks,
     showCreateStore, setShowCreateStore, createStore,
     newStoreName, setNewStoreName, newStoreBackend, setNewStoreBackend,
+    newStorePlatforms, setNewStorePlatforms,
     showProxy, setShowProxy,
     newStoreProxyServer, setNewStoreProxyServer, newStoreProxyBypass, setNewStoreProxyBypass,
     ziniaoAccounts, selectedZiniaoAccountId, setSelectedZiniaoAccountId,
@@ -235,6 +238,7 @@ export function Sidebar(props: SidebarProps) {
             <StoreCreationForm
               newStoreName={newStoreName} setNewStoreName={setNewStoreName}
               newStoreBackend={newStoreBackend} setNewStoreBackend={setNewStoreBackend}
+              newStorePlatforms={newStorePlatforms} setNewStorePlatforms={setNewStorePlatforms}
               showProxy={showProxy} setShowProxy={setShowProxy}
               newStoreProxyServer={newStoreProxyServer} setNewStoreProxyServer={setNewStoreProxyServer}
               newStoreProxyBypass={newStoreProxyBypass} setNewStoreProxyBypass={setNewStoreProxyBypass}
@@ -267,7 +271,12 @@ export function Sidebar(props: SidebarProps) {
                 className={`w-full text-left px-4 py-3 hover:bg-gray-50 border-b border-gray-100 ${selectedStore?.id === store.id && !showAllTasks ? 'bg-indigo-50 border-l-4 border-l-indigo-600' : ''}`}
               >
                 <div className="ph-sensitive font-medium text-sm">{store.name}</div>
-                <div className="text-xs text-gray-500">{store.browser_backend}</div>
+                <div className="text-xs text-gray-500">
+                  {store.browser_backend}
+                  {store.platforms?.length > 0 && (
+                    <span> · {store.platforms.map(pl => t(`settings.platform_${pl}`, { defaultValue: pl })).join(' / ')}</span>
+                  )}
+                </div>
               </button>
             ))}
             {stores.length === 0 && (
@@ -314,6 +323,7 @@ export function Sidebar(props: SidebarProps) {
 function StoreCreationForm(props: {
   newStoreName: string; setNewStoreName: (v: string) => void
   newStoreBackend: string; setNewStoreBackend: (v: string) => void
+  newStorePlatforms: string[]; setNewStorePlatforms: React.Dispatch<React.SetStateAction<string[]>>
   showProxy: boolean; setShowProxy: (v: boolean) => void
   newStoreProxyServer: string; setNewStoreProxyServer: (v: string) => void
   newStoreProxyBypass: string; setNewStoreProxyBypass: (v: string) => void
@@ -353,6 +363,29 @@ function StoreCreationForm(props: {
       {!p.newStoreName.trim() && (
         <p className="text-xs text-amber-600 mb-1">{t('settings.enterStoreNameFirst')}</p>
       )}
+      <div className="mb-2">
+        <div className="text-xs font-medium text-gray-600 mb-1">{t('settings.storePlatforms')}</div>
+        <div className="flex flex-wrap gap-1.5">
+          {(['taobao', 'tmall', 'amazon', 'noon'] as const).map(pl => (
+            <button
+              key={pl}
+              type="button"
+              onClick={() =>
+                p.setNewStorePlatforms(prev =>
+                  prev.includes(pl) ? prev.filter(x => x !== pl) : [...prev, pl]
+                )
+              }
+              className={`px-2 py-1 rounded text-xs font-medium border ${
+                p.newStorePlatforms.includes(pl)
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-white text-gray-600 border-gray-300 hover:border-indigo-400'
+              }`}
+            >
+              {t(`settings.platform_${pl}`)}
+            </button>
+          ))}
+        </div>
+      </div>
       <select
         value={p.newStoreBackend}
         onChange={e => p.setNewStoreBackend(e.target.value)}
@@ -402,9 +435,10 @@ function StoreCreationForm(props: {
       <div className="flex gap-2">
         {(() => {
           const nameEmpty = !p.newStoreName.trim()
+          const platformEmpty = p.newStorePlatforms.length === 0
           const ziniaoIncomplete = p.newStoreBackend === 'ziniao' && (!p.selectedZiniaoAccountId || !p.selectedBrowserOauth || p.fetchingBrowsers || !!p.browserFetchError)
           const yuehulianIncomplete = p.newStoreBackend === 'yuehulian' && (!p.selectedBrowserOauth || p.fetchingYuehulian || !!p.yuehulianError)
-          const disabled = nameEmpty || ziniaoIncomplete || yuehulianIncomplete
+          const disabled = nameEmpty || platformEmpty || ziniaoIncomplete || yuehulianIncomplete
           return <button
             onClick={p.createStore}
             disabled={disabled}

@@ -105,6 +105,7 @@ def _ensure_added_columns(conn) -> None:
         # apart from the ASCII key tool names are built from.
         ('custom_mcp_servers', 'label', 'TEXT'),
         ('tasks', 'source', 'TEXT'),
+        ('tasks', 'ai_model', 'TEXT'),
         ('tasks', 'cost_usd', 'REAL'),
         ('tasks', 'input_tokens', 'INTEGER'),
         ('tasks', 'output_tokens', 'INTEGER'),
@@ -131,10 +132,19 @@ def _ensure_added_columns(conn) -> None:
         ('main_3_4_candidates', 'generation_note', 'TEXT'),
         ('main_3_4_candidates', 'risk', 'TEXT'),
         ('main_3_4_candidates', 'retry_count', 'INTEGER NOT NULL DEFAULT 0'),
+        (
+            'main_3_4_candidates',
+            'target_aspect',
+            "TEXT NOT NULL DEFAULT '3:4'",
+        ),
+        # on_sale / in_stock / delisted, written by the all_sucai scan.
+        ('main_3_4_items', 'shelf_status', 'TEXT'),
         # The last sync's outcome, read by app/email/access.py: no error
         # (and no time yet) until the next sync records one.
         ('email_accounts', 'sync_error', 'TEXT'),
         ('email_accounts', 'synced_at', 'TEXT'),
+        ('publish_records', 'response_status', 'INTEGER'),
+        ('publish_records', 'response_body', 'TEXT'),
     ]
     for table, column, sqltype in added:
         cols = {
@@ -143,7 +153,8 @@ def _ensure_added_columns(conn) -> None:
                 f'PRAGMA table_info({table})'
             ).fetchall()
         }
-        if column not in cols:
+        # No table yet: create_all builds it with every column.
+        if cols and column not in cols:
             conn.exec_driver_sql(
                 f'ALTER TABLE {table} ADD COLUMN {column} {sqltype}'
             )
@@ -199,6 +210,14 @@ def backfill_schedule_day(conn) -> None:
     the honest one to keep. Runs on every boot, and only ever touches
     rows a client too old to send the day wrote.
     """
+    cols = {
+        row[1]
+        for row in conn.exec_driver_sql(
+            'PRAGMA table_info(schedules)'
+        ).fetchall()
+    }
+    if 'schedule_day' not in cols:
+        return
     conn.exec_driver_sql(
         'UPDATE schedules SET schedule_day = 1 '
         "WHERE schedule_type IN ('weekly', 'monthly') "

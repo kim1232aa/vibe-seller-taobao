@@ -139,6 +139,8 @@ export function StoresPanel({ stores, loadStores, emailAccounts, loadEmailAccoun
                     <span>
                       {Object.entries(store.platform_countries).map(([p, cs]) => `${p}: ${cs.join(', ')}`).join(' | ')}
                     </span>
+                  ) : store.platforms && store.platforms.length > 0 ? (
+                    <span>{store.platforms.join(', ')}</span>
                   ) : (
                     <span className="text-gray-400 italic">{t('stores.noPlatformsLearned')}</span>
                   )}

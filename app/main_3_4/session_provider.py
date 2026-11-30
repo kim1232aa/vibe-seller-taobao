@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import inspect
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from app.main_3_4.cdp_driver import DEFAULT_CDP_TIMEOUT_MS, CdpSucaiDriver
 from app.main_3_4.qianniu_spec import (
@@ -20,6 +20,21 @@ from app.models.store import Store
 logger = logging.getLogger(__name__)
 
 CdpConnector = Callable[[int], Any]
+SessionFailure = Literal[
+    'no_port',
+    'connect_failed',
+    'navigation_failed',
+    'login_redirect',
+    'login_unverified',
+]
+
+
+def is_login_redirect(url: str, platform_id: str) -> bool:
+    from app.browser import taobao_auth  # noqa: PLC0415
+
+    spec = taobao_auth.platform_of(platform_id, 'seller')
+    return spec is not None and taobao_auth.looks_like_login_page(url, spec)
+
 
 _LOGIN_WALL_PROBE_JS = (
     '(() => {'
@@ -180,6 +195,7 @@ async def open_verified_session(
     route_url: str = ALL_SUCAI_ROUTE_SPEC.page_url,
     verified_route: str = VERIFIED_ALL_SUCAI_ROUTE,
     timeout_ms: int = DEFAULT_CDP_TIMEOUT_MS,
+    failure_reason: Callable[[SessionFailure], None] | None = None,
 ) -> OpenedSucaiSession | None:
     """Connect to *store*'s CDP port, open Qianniu, and verify login state.
 
@@ -189,8 +205,14 @@ async def open_verified_session(
     - CDP connection or navigation fails, or
     - ``taobao_auth`` / page redirect / DOM login check finds no login.
     """
+
+    def fail(reason: SessionFailure) -> None:
+        if failure_reason is not None:
+            failure_reason(reason)
+
     platform_id = _resolve_taobao_platform(store)
     if store is None or platform_id is None:
+        fail('no_port')
         return None
 
     if manager is None:
@@ -207,6 +229,10 @@ async def open_verified_session(
     get_port = getattr(manager, 'get_cdp_port', None)
     port = _valid_port(get_port(store.id)) if callable(get_port) else None
     if port is None:
+        logger.info(
+            'Verified session unavailable for store %s: no_port', store.id
+        )
+        fail('no_port')
         return None
     is_ext_fn = getattr(manager, 'is_external_session', None)
     is_external = bool(is_ext_fn(store.id)) if callable(is_ext_fn) else False
@@ -221,31 +247,47 @@ async def open_verified_session(
                 cdp_port=port, timeout_ms=timeout_ms
             )
     except Exception as exc:
-        logger.warning(
-            'CDP connect failed for store %s on port %s: %s',
+        logger.info(
+            'Verified session unavailable for store %s: connect_failed (%s)',
             store.id,
-            port,
-            exc,
+            type(exc).__name__,
         )
+        fail('connect_failed')
         return None
 
     if driver is None:
+        fail('connect_failed')
         return None
 
     try:
         open_res = driver.open_page(route_url)
         if inspect.isawaitable(open_res):
             await open_res
-        if not await is_driver_logged_in(driver, platform_id=platform_id):
+        current_url = await _read_current_url(driver)
+        if is_login_redirect(current_url, platform_id):
+            logger.info(
+                'Verified session unavailable for store %s: login_redirect',
+                store.id,
+            )
             await _safe_close_driver(driver)
+            fail('login_redirect')
+            return None
+        if not await is_driver_logged_in(driver, platform_id=platform_id):
+            logger.info(
+                'Verified session unavailable for store %s: login_unverified',
+                store.id,
+            )
+            await _safe_close_driver(driver)
+            fail('login_unverified')
             return None
     except Exception as exc:
-        logger.warning(
-            'Qianniu session verification failed for store %s: %s',
+        logger.info(
+            'Verified session unavailable for store %s: navigation_failed (%s)',
             store.id,
-            exc,
+            type(exc).__name__,
         )
         await _safe_close_driver(driver)
+        fail('navigation_failed')
         return None
 
     return OpenedSucaiSession(
@@ -301,6 +343,7 @@ async def resolve_session_for_store(
     route_url: str = ALL_SUCAI_ROUTE_SPEC.page_url,
     verified_route: str = VERIFIED_ALL_SUCAI_ROUTE,
     timeout_ms: int = DEFAULT_CDP_TIMEOUT_MS,
+    failure_reason: Callable[[SessionFailure], None] | None = None,
 ) -> tuple[OpenedSucaiSession | None, Callable[[], Awaitable[None]] | None]:
     """Resolve an ``OpenedSucaiSession`` alongside an async cleanup hook."""
     opened = await open_verified_session(
@@ -310,6 +353,7 @@ async def resolve_session_for_store(
         route_url=route_url,
         verified_route=verified_route,
         timeout_ms=timeout_ms,
+        failure_reason=failure_reason,
     )
     if opened is None:
         return None, None

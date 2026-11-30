@@ -26,6 +26,7 @@ from app.ai.claude_backend_utils import (
 )
 from app.ai.compaction import build_history_prompt, dump_history_file
 from app.ai.model_pricing import provider_for_preset
+from app.ai.private_mcp_config import write_private_mcp_config
 from app.ai.profiles import (
     DEFAULT_PROFILE_ID,
     ProfileManager,
@@ -36,9 +37,9 @@ from app.ai.skill_gate_utils import find_skill_md
 from app.ai.stop_gates import record_skill_load
 from app.ai.task_status_reconcile import reconcile_streaming_run_status
 from app.auth import create_token
-from app.browser.manager import atomic_write_json
 from app.browser.process_utils import taskkill_tree
 from app.config import AI_BOT_USER_ID, BACKEND_PORT, BASE_DIR
+from app.custom_mcp import load_launch_servers
 from app.database import async_session
 from app.errors import categorize_error_text
 from app.events.bus import event_bus
@@ -203,6 +204,7 @@ class KimiSession(claude_backend_persist._PersistMixin):
         auto_approve_plan: bool = False,
         task_dir: Path | None = None,
         persist_prompt: bool = True,
+        model_override: str | None = None,
     ):
         self.task_id = task_id
         self.prompt = prompt
@@ -210,6 +212,7 @@ class KimiSession(claude_backend_persist._PersistMixin):
         self.system_prompt_extra = system_prompt_extra
         self.mode = mode
         self.profile_id = profile_id
+        self.model_override = model_override
         self.message_history = message_history or []
         self.no_store = no_store
         self.auto_approve_plan = auto_approve_plan
@@ -246,34 +249,61 @@ class KimiSession(claude_backend_persist._PersistMixin):
         self._assistant_parts: list[str] = []
         self._exec_phase_text_parts: list[str] = []
         self._unstructured_auth = False
+        self._mcp_restore: tuple[Path, os.stat_result, dict] | None = None
 
-    def _register_vibe_seller_mcp(self, ws_dir: Path) -> None:
-        token = create_token(AI_BOT_USER_ID, 'ai_bot')
-        atomic_write_json(
-            ws_dir / '.kimi-code' / 'mcp.json',
-            {
-                'mcpServers': {
-                    'vibe-seller': {
-                        'command': sys.executable,
-                        'args': [
-                            '-m',
-                            'app.mcp_server',
-                            '--token',
-                            token,
-                            '--port',
-                            str(BACKEND_PORT),
-                            '--task-id',
-                            self.task_id,
-                        ],
-                        'cwd': str(BASE_DIR),
-                    }
-                }
-            },
-        )
+    def _register_vibe_seller_mcp(
+        self, ws_dir: Path, custom_mcp: Mapping[str, dict],
+    ) -> None:
+        builtin = {
+            'vibe-seller': {
+                'command': sys.executable,
+                'args': [
+                    '-m', 'app.mcp_server',
+                    '--token', create_token(AI_BOT_USER_ID, 'ai_bot'),
+                    '--port', str(BACKEND_PORT),
+                    '--task-id', self.task_id,
+                ],
+                'cwd': str(BASE_DIR),
+            }
+        }
+        servers = dict(builtin)
+        for name, config in custom_mcp.items():
+            entry = dict(config)
+            if entry.pop('type') == 'sse':
+                entry['transport'] = 'sse'
+            servers[name] = entry
+        path = ws_dir / '.kimi-code' / 'mcp.json'
+        write_private_mcp_config(path, {'mcpServers': servers})
+        if custom_mcp:
+            self._mcp_restore = (path, path.stat(), {'mcpServers': builtin})
 
-    def _prepare_launch(self, ws_dir: Path) -> tuple[list[str], dict[str, str]]:
+    async def _restore_builtin_mcp(self) -> None:
+        pending, self._mcp_restore = self._mcp_restore, None
+        if pending is None:
+            return
+        path, original, config = pending
+
+        def restore() -> None:
+            try:
+                current = path.stat()
+                if (current.st_ino, current.st_mtime_ns) == (
+                    original.st_ino, original.st_mtime_ns,
+                ):
+                    write_private_mcp_config(path, config)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning('Could not clear custom MCP for %s', self.task_id)
+
+        await asyncio.to_thread(restore)
+
+    def _prepare_launch(
+        self, ws_dir: Path, custom_mcp: Mapping[str, dict] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         ws_dir.mkdir(parents=True, exist_ok=True)
         env = ProfileManager.get_env_for_profile(self.profile_id).copy()
+        if self.model_override is not None:
+            env['KIMI_MODEL'] = self.model_override
         self._model_id = _model(env)
         preset = preset_id_for_env(env)
         self._usage_provider = provider_for_preset(
@@ -285,7 +315,7 @@ class KimiSession(claude_backend_persist._PersistMixin):
             VIBE_TASK_ID=self.task_id,
         )
         apply_agent_venv_path(env, self.store_slug)
-        self._register_vibe_seller_mcp(ws_dir)
+        self._register_vibe_seller_mcp(ws_dir, custom_mcp or {})
 
         prompt = self.prompt
         if self.message_history and not self.resume_session_id:
@@ -319,12 +349,14 @@ class KimiSession(claude_backend_persist._PersistMixin):
             else:
                 await workspace_manager.ensure_init()
             ws_dir = self.task_dir.absolute()
-            cmd, env = await asyncio.to_thread(self._prepare_launch, ws_dir)
-            if self._stopping:
-                return
-            if self.persist_prompt and not self.message_history:
+            custom_mcp = await load_launch_servers()
+            cmd, env = await asyncio.to_thread(
+                self._prepare_launch, ws_dir, custom_mcp
+            )
+            if not self._stopping and self.persist_prompt and not self.message_history:
                 await self._persist_opening_prompt()
             if self._stopping:
+                await self._restore_builtin_mcp()
                 return
             process_group = (
                 {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -345,7 +377,10 @@ class KimiSession(claude_backend_persist._PersistMixin):
             if self._stopping:
                 await self.stop()
         except BaseException:
-            self.done.set()
+            try:
+                await self._restore_builtin_mcp()
+            finally:
+                self.done.set()
             raise
 
     def is_process_alive(self) -> bool:
@@ -458,6 +493,7 @@ class KimiSession(claude_backend_persist._PersistMixin):
         finally:
             self._last_pending_questions = dict(self._pending_questions)
             try:
+                await self._restore_builtin_mcp()
                 await event_bus.emit(
                     'agent_done',
                     {
@@ -664,7 +700,12 @@ class KimiSession(claude_backend_persist._PersistMixin):
                 task.plan = plan_text
                 task.status = TaskStatus.PLANNED
                 task.updated_at = now
-                if self.session_id:
+                if (
+                    self.session_id
+                    and claude_backend_persist.session_matches_task(
+                        task, self.profile_id, self.model_override
+                    )
+                ):
                     task.session_id = self.session_id
                 if task.is_plan_only and task.schedule_id:
                     proposed = await end_planner_with_proposal(

@@ -132,8 +132,8 @@ export function EvidenceModal({
                   </thead>
                   <tbody>
                     {perSlotRows.map(row => (
-                      <tr key={row.slot_index} className="border-b border-red-100 last:border-b-0">
-                        <td className="px-2 py-1 font-mono">#{row.slot_index}</td>
+                      <tr key={`${row.target_aspect ?? '3:4'}-${row.slot_index}`} className="border-b border-red-100 last:border-b-0">
+                        <td className="px-2 py-1 font-mono">{row.target_aspect && `${row.target_aspect} `}#{row.slot_index}</td>
                         <td className="px-2 py-1">
                           <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                             row.matched ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'

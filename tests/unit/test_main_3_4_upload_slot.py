@@ -236,8 +236,7 @@ class TestSlotUploadSuccessAndStorage:
         assert slot2['candidate']['width'] == 900
         assert slot2['candidate']['height'] == 1200
 
-        # Human confirmation of slot #2 alone respects M34 completeness
-        # (slots #1 and #3 still unconfirmed -> stays pending_human_review).
+        # Only slot 2 was requested; the other empty slots have no candidates.
         hr_partial = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/human-review',
             json={
@@ -247,11 +246,14 @@ class TestSlotUploadSuccessAndStorage:
         )
         assert hr_partial.status_code == 200
         partial_body = hr_partial.json()
-        assert (
-            partial_body['status']
-            == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
+        assert partial_body['status'] == WorkbenchItemStatus.PENDING_WRITEBACK.value
+        plan = await authenticated_client.get(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/writeback-plan'
         )
-        assert '#1' in (partial_body['last_error'] or '')
+        assert plan.json()['ready']
+        assert [(s['slot_index'], s['candidate_id']) for s in plan.json()['slots']] == [
+            (2, body['candidate_id'])
+        ]
 
         # Uploading and approving remaining slots #1 & #3 reaches pending_writeback.
         r_s1 = await authenticated_client.post(
@@ -707,6 +709,100 @@ class TestOptionalAutoReviewAndWithdraw:
             headers=bot_headers,
         )
         assert bot_del.status_code == 403
+
+    async def test_square_upload_preserves_aspect_and_uses_original_references(
+        self,
+        authenticated_client,
+        async_db_session,
+        ws_dir,
+    ):
+        store = await _seed_store(async_db_session)
+        sources = [f'{IMG_BASE}/src_{n}.jpg' for n in range(1, 5)]
+        item = await _seed_item(
+            async_db_session,
+            store.id,
+            item_id='widget-square-upload',
+            sources=sources,
+        )
+        raw = _make_rich_image_bytes(1440, 1440)
+        reviewer = _FakeDualImageReviewer()
+
+        with _reviewer_override(reviewer):
+            response = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/5/upload',
+                params={
+                    'target_aspect': '1:1',
+                    'auto_review': 'true',
+                    'reference_slots': '1,2,3,4',
+                },
+                files={'file': ('square.jpg', raw, 'image/jpeg')},
+            )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body['target_aspect'] == '1:1'
+        assert body['reference_images'] == sources
+        assert '_1x1' in Path(body['image_path']).name
+        assert (body['width'], body['height']) == (1440, 1440)
+        assert reviewer.calls[0].target_aspect == '1:1'
+        assert reviewer.calls[0].reference_images == tuple(sources)
+
+    async def test_invalid_references_do_not_leave_an_orphaned_upload(
+        self, authenticated_client, async_db_session, ws_dir
+    ):
+        store = await _seed_store(async_db_session)
+        item = await _seed_item(async_db_session, store.id)
+        raw = _make_rich_image_bytes(900, 1200)
+
+        response = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/2/upload',
+            params={'reference_slots': '1,4'},
+            files={'file': ('ok.jpg', raw, 'image/jpeg')},
+        )
+
+        assert response.status_code == 400
+        assert 'invalid_reference_slots' in response.json()['detail']
+        assert not list(ws_dir.glob('main_3_4/**/*.jpg'))
+
+    @pytest.mark.parametrize('aspect', ['1:1', '3:4'])
+    async def test_withdraw_leaves_candidate_in_other_aspect(
+        self, authenticated_client, async_db_session, ws_dir, aspect
+    ):
+        store = await _seed_store(async_db_session)
+        item = await _seed_item(
+            async_db_session,
+            store.id,
+            item_id='widget-both',
+            status=WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value,
+        )
+        for ratio in ('1:1', '3:4'):
+            async_db_session.add(
+                Main34Candidate(
+                    store_id=store.id,
+                    workbench_item_id=item.id,
+                    item_id=item.item_id,
+                    slot_index=5,
+                    target_aspect=ratio,
+                    image_path=f'candidate-{ratio.replace(":", "x")}.jpg',
+                    human_review=None
+                    if aspect == ratio
+                    else '{"decision":"approve"}',
+                )
+            )
+        await async_db_session.commit()
+
+        response = await authenticated_client.delete(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/5/candidate',
+            params={'target_aspect': aspect},
+        )
+
+        assert response.status_code == 200, response.text
+        rows = await repo.list_candidates(async_db_session, item.id)
+        assert [
+            (row.target_aspect, json.loads(row.human_review)) for row in rows
+        ] == [
+            ('3:4' if aspect == '1:1' else '1:1', {'decision': 'approve'}),
+        ]
 
     async def test_upload_and_withdraw_enforce_state_machine_guards(
         self,

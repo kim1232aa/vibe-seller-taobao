@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+import inspect
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -50,9 +52,29 @@ UNPARSED_SLOT_NOTE = (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SKIP_TASK_NAMES = frozenset({'.claude', '.mcp.json', 'CLAUDE.md'})
 _GENERIC_SLOT_RE = re.compile(
-    r'^1_.+_([1-5])(?:_[A-Za-z0-9]+)?\.(?:jpg|jpeg|png|webp)$',
+    r'^1_.+_([1-5])(?:_[A-Za-z0-9_]+)?\.(?:jpg|jpeg|png|webp)$',
     re.IGNORECASE,
 )
+
+
+async def invoke_source_fetcher(fetcher: Any, url: str) -> bytes:
+    """Call an injected sync/async fetcher object or callable."""
+    fetch_attr = getattr(fetcher, 'fetch', None)
+    if callable(fetch_attr):
+        result = fetch_attr(url)
+    elif callable(fetcher):
+        result = fetcher(url)
+    else:
+        raise TypeError('fetcher must be callable or define fetch(url)')
+    if inspect.isawaitable(result):
+        result = await result
+    if isinstance(result, (bytearray, memoryview)):
+        return bytes(result)
+    if not isinstance(result, bytes):
+        raise TypeError(
+            f'fetcher must return bytes, got {type(result).__name__}'
+        )
+    return result
 
 
 def resolve_now_iso(clock: Any | None) -> str:
@@ -169,26 +191,103 @@ def build_slot_retry_plan(
     return overrides, retry_counts
 
 
+def _cand_refs(cand: Any, parse_list_fn: Any = None) -> list[str]:
+    raw = getattr(cand, 'reference_images', None)
+    if parse_list_fn is not None:
+        items = parse_list_fn(raw)
+    elif isinstance(raw, str):
+        try:
+            items = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+    else:
+        items = raw
+    if not isinstance(items, list):
+        return []
+    return [u for u in (extract_source_url(r) for r in items) if u]
+
+
 def reference_images_for_candidate(
     cand: Any, sources: Sequence[Any], parse_list_fn: Any
 ) -> list[str]:
     """Return reference image URLs for *cand*, falling back to source[slot-1]."""
-    refs = [
-        u
-        for u in (
-            extract_source_url(r)
-            for r in parse_list_fn(getattr(cand, 'reference_images', None))
-        )
-        if u
-    ]
-    if refs:
+    if refs := _cand_refs(cand, parse_list_fn):
         return refs
     slot = effective_slot_index(cand)
     if slot is not None and 1 <= slot <= len(sources):
-        url = extract_source_url(sources[slot - 1])
-        if url:
+        if url := extract_source_url(sources[slot - 1]):
             return [url]
     return []
+
+
+def candidate_reference_slots(cand: Any, sources: Sequence[Any]) -> list[int]:
+    """Restore the ordered references that still belong to this product."""
+    source_slots: dict[str, int] = {}
+    for slot, entry in enumerate(sources, 1):
+        if url := extract_source_url(entry):
+            key = url.removeprefix('https:').removeprefix('http:')
+            source_slots.setdefault(key, slot)
+    refs = []
+    for url in _cand_refs(cand):
+        key = url.removeprefix('https:').removeprefix('http:')
+        if key in source_slots:
+            refs.append(source_slots[key])
+    return refs
+
+
+def _matching_source_idx(cand: Any, sources: Sequence[Any]) -> int | None:
+    if not (refs := _cand_refs(cand)):
+        return None
+    urls = [extract_source_url(e) for e in sources]
+    if refs[0] in urls:
+        return urls.index(refs[0])
+    norm = refs[0].removeprefix('https:').removeprefix('http:')
+    return next(
+        (
+            i
+            for i, u in enumerate(urls)
+            if u and u.removeprefix('https:').removeprefix('http:') == norm
+        ),
+        None,
+    )
+
+
+def candidate_ref_url(cand: Any) -> str | None:
+    """Return the first source URL recorded in ``cand.reference_images``."""
+    refs = _cand_refs(cand)
+    return refs[0] if refs else None
+
+
+def resolve_candidate_source_index(
+    cand: Any, sources: Sequence[Any]
+) -> int | None:
+    """Return 0-based ``source_images`` index used by *cand*, or None."""
+    if (matched := _matching_source_idx(cand, sources)) is not None:
+        return matched
+    slot = effective_slot_index(cand)
+    return (slot - 1) if slot is not None else None
+
+
+def extract_borrowed_sources_by_slot(
+    candidates: Sequence[Any],
+    sources: Sequence[Any],
+    *,
+    only_slots: Sequence[int] | None = None,
+) -> dict[int, int]:
+    """Map sourceless target slots with candidates to 1-based source slots."""
+    wanted = set(only_slots) if only_slots is not None else None
+    out: dict[int, int] = {}
+    for cand in candidates:
+        slot = effective_slot_index(cand)
+        if (
+            slot is None
+            or slot <= len(sources)
+            or (wanted is not None and slot not in wanted)
+        ):
+            continue
+        if (idx := _matching_source_idx(cand, sources)) is not None:
+            out[slot] = idx + 1
+    return out
 
 
 def format_ai_reject_reason(
@@ -410,7 +509,7 @@ def parse_slot_index_from_path(
         if safe_item:
             exact_re = re.compile(
                 rf'^1_{re.escape(safe_item)}_([1-5])'
-                r'(?:_[A-Za-z0-9]+)?\.(?:jpg|jpeg|png|webp)$',
+                r'(?:_[A-Za-z0-9_]+)?\.(?:jpg|jpeg|png|webp)$',
                 re.IGNORECASE,
             )
             match = exact_re.match(name)
@@ -435,6 +534,27 @@ def effective_slot_index(candidate: Any) -> int | None:
         getattr(candidate, 'image_path', None),
         getattr(candidate, 'item_id', None),
     )
+
+
+def candidate_target_aspect(candidate: Any) -> str:
+    """Return ``'1:1'`` or ``'3:4'`` (default) for a candidate row/object."""
+    raw_aspect = getattr(candidate, 'target_aspect', None)
+    if isinstance(raw_aspect, str) and raw_aspect.strip() in ('1:1', '3:4'):
+        return raw_aspect.strip()
+    note = getattr(candidate, 'generation_note', None)
+    if isinstance(note, str) and note.strip():
+        try:
+            parsed = json.loads(note)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            ar = parsed.get('aspect_ratio')
+            if isinstance(ar, str) and ar.strip() in ('1:1', '3:4'):
+                return ar.strip()
+    name = Path(str(getattr(candidate, 'image_path', '') or '')).name
+    if '_1x1' in name.lower():
+        return '1:1'
+    return '3:4'
 
 
 def extract_source_url(entry: Any) -> str | None:
@@ -527,8 +647,14 @@ def format_extend_generation_note(
     return f'extend:{method.value} (auto)'
 
 
-def probe_existing_candidate(image_path: Path) -> tuple[int, int, int] | None:
+def probe_existing_candidate(
+    image_path: Path, *, output_root: Path | None = None
+) -> tuple[int, int, int] | None:
     """Return ``(width, height, size_bytes)`` when a valid 3:4 JPEG exists."""
+    if output_root is not None and not image_path.resolve().is_relative_to(
+        output_root.resolve()
+    ):
+        return None
     if not image_path.is_file() or image_path.stat().st_size <= 0:
         return None
     size_bytes = image_path.stat().st_size
@@ -685,8 +811,7 @@ def generate_main_3_4_image_with_method(
         )
     )
     _verify_encoded_jpeg(jpeg_bytes, source_path=src, slot_index=slot_index)
-    out_path = target_dir / filename
-    _write_bytes_atomic(out_path, jpeg_bytes)
+    out_path = _write_bytes_atomic(target_dir / filename, jpeg_bytes)
     return GeneratedImageResult(
         item_id=item_id.strip(),
         slot_index=slot_index,

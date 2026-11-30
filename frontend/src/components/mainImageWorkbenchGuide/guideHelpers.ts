@@ -33,21 +33,34 @@ export function useTasksViewNavigation({
 }) {
   const isTaobaoOrTmall = useMemo(() => checkTaobaoOrTmall(selectedStore), [selectedStore])
   const [isMainImageTabSelected, setIsMainImageTabSelected] = useState(false)
+  const [isCollectTabSelected, setIsCollectTabSelected] = useState(false)
   const isMainImageTab = isMainImageTabSelected && isTaobaoOrTmall && taskSubTab !== 'scheduled'
+  const isCollectTab = isCollectTabSelected && isTaobaoOrTmall && taskSubTab !== 'scheduled'
 
   const onSelectOnetime = () => {
     setIsMainImageTabSelected(false)
+    setIsCollectTabSelected(false)
     setTaskSubTab('onetime')
     setSelectedSchedule(null)
   }
 
   const onSelectScheduled = () => {
     setIsMainImageTabSelected(false)
+    setIsCollectTabSelected(false)
     setTaskSubTab('scheduled')
   }
 
   const onSelectMainImage = () => {
     setIsMainImageTabSelected(true)
+    setIsCollectTabSelected(false)
+    setTaskSubTab('onetime')
+    setSelectedTask(null)
+    setSelectedSchedule(null)
+  }
+
+  const onSelectCollect = () => {
+    setIsMainImageTabSelected(false)
+    setIsCollectTabSelected(true)
     setTaskSubTab('onetime')
     setSelectedTask(null)
     setSelectedSchedule(null)
@@ -56,9 +69,12 @@ export function useTasksViewNavigation({
   return {
     isTaobaoOrTmall,
     isMainImageTab,
+    isCollectTab,
     setIsMainImageTabSelected,
+    setIsCollectTabSelected,
     onSelectOnetime,
     onSelectScheduled,
     onSelectMainImage,
+    onSelectCollect,
   }
 }

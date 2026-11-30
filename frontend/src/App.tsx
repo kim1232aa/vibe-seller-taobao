@@ -15,6 +15,9 @@ import { useServerInfo } from './hooks/useServerInfo'
 import { useIsMobile } from './hooks/useIsMobile'
 import { useMobileBackStack } from './hooks/useMobileBackStack'
 import { CreateTaskModal } from './components/CreateTaskModal'
+import type { TaskAISelection } from './components/TaskModelPicker'
+import { useTaskAISelection } from './hooks/useTaskAISelection'
+import { useTaskModelPresets } from './hooks/useTaskModelPresets'
 import { CreateScheduleModal } from './components/CreateScheduleModal'
 import { UpdateFlow } from './components/UpdateFlow'
 import { TasksView } from './views/TasksView'
@@ -83,6 +86,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([])
   const [newStoreName, setNewStoreName] = useState('')
   const [newStoreBackend, setNewStoreBackend] = useState('chrome')
+  const [newStorePlatforms, setNewStorePlatforms] = useState<string[]>(['taobao'])
   const [showCreateStore, setShowCreateStore] = useState(false)
 
   // Ziniao account state (hooks/useZiniaoAccounts)
@@ -396,10 +400,21 @@ export default function App() {
 
   // ─── Store helpers ─────────────────────────────────
   const createStore = async () => {
-    if (!newStoreName.trim()) return
+    if (!newStoreName.trim() || newStorePlatforms.length === 0) return
     if (newStoreBackend === 'ziniao' && (!selectedZiniaoAccountId || !selectedBrowserOauth)) { alert(t('settings.ziniaoSelectProfile')); return }
     if (newStoreBackend === 'yuehulian' && !selectedBrowserOauth) { alert(t('settings.yuehulianSelectStore')); return }
-    const body: Record<string, unknown> = { name: newStoreName, browser_backend: newStoreBackend }
+    const platformCountries: Record<string, string[]> = {}
+    for (const p of newStorePlatforms) {
+      platformCountries[p] = p === 'taobao' || p === 'tmall' ? ['CN'] : ['US']
+    }
+    const countries = Array.from(new Set(Object.values(platformCountries).flat()))
+    const body: Record<string, unknown> = {
+      name: newStoreName,
+      browser_backend: newStoreBackend,
+      platforms: newStorePlatforms,
+      countries,
+      platform_countries: platformCountries,
+    }
     if (newStoreBackend === 'ziniao') { body.ziniao_account_id = selectedZiniaoAccountId; body.browser_oauth = selectedBrowserOauth }
     if (newStoreBackend === 'yuehulian') { body.browser_oauth = selectedBrowserOauth }
     if (newStoreBackend === 'chrome' && (newStoreProxyServer.trim() || newStoreProxyBypass.trim())) {
@@ -410,7 +425,7 @@ export default function App() {
     }
     try { await api.post('/api/stores', body) }
     catch (e) { alert(storeCreateError(e, t)); return }
-    setNewStoreName(''); setNewStoreBackend('chrome'); setSelectedZiniaoAccountId(''); setZiniaoBrowsers([]); setSelectedBrowserOauth(''); resetYuehulian()
+    setNewStoreName(''); setNewStoreBackend('chrome'); setNewStorePlatforms(['taobao']); setSelectedZiniaoAccountId(''); setZiniaoBrowsers([]); setSelectedBrowserOauth(''); resetYuehulian()
     setShowProxy(false); setNewStoreProxyServer(''); setNewStoreProxyBypass(''); setShowCreateStore(false); await loadStores()
   }
 
@@ -449,12 +464,15 @@ export default function App() {
       : navigate({ to: '/tasks/$taskId', params: { taskId: task.id } })
 
 
+  const taskAI = useTaskAISelection(selectedTask, selectedProfileId)
+  const taskModelPresets = useTaskModelPresets(!!currentUser)
+
   // Header actions of the open task; each rejects when it did not go
   // through (TasksView shows why), and a late response leaves another
   // task's state alone.
   const { stopAgent, retryTask, continueTask, deleteTask, isOpen } = useTaskActions({
-    selectedTask, profileId: selectedProfileId, tasks, scheduleTasks,
-    setTasks, setSelectedTask, setScheduleTasks,
+    selectedTask, profileId: taskAI.selection.profileId, modelOverride: taskAI.modelOverride,
+    tasks, scheduleTasks, setTasks, setSelectedTask, setScheduleTasks,
     clearQuestions: () => { setPendingQuestions(null); setSelectedAnswers({}); setOtherInputs({}); setShowOtherInput({}) },
     clearDetail: () => { setSteps([]); setScreenshots({}); setAgentMessages([]); setTodoItems([]); setLogs([]); setConversationItems([]) },
   })
@@ -489,10 +507,11 @@ export default function App() {
   const sendChatMessage = () =>
     sendChatMessageHandler({
       api, selectedTask, chatInput: chatDraft.get(), attachments: chatAttachments,
-      profileId: selectedProfileId, conversationItems, sendingRef: sendingRefFor(selectedTask?.id ?? ''),
+      profileId: taskAI.selection.profileId, modelOverride: taskAI.modelOverride,
+      conversationItems, sendingRef: sendingRefFor(selectedTask?.id ?? ''),
       setChatInput, setAttachments: setChatAttachments, setAgentMessages,
       setConversationItems, setSelectedTask, setTasks, isOpen,
-    })
+    }).then(accepted => { if (accepted) taskAI.submitted() })
 
   // ─── Profile helpers ───────────────────────────────
   const createProfile = async (profile: Omit<Profile, 'id'>) => { const newProfile = await api.post('/api/profiles', profile); setProfiles(prev => [...prev, newProfile]); return newProfile }
@@ -565,9 +584,9 @@ export default function App() {
   if (!authChecked) return <div className="flex items-center justify-center h-screen bg-gray-100 text-gray-500">{t('common.loading')}</div>
   if (!currentUser) return <LoginPage loginIdentifier={loginIdentifier} setLoginIdentifier={setLoginIdentifier} loginPassword={loginPassword} setLoginPassword={setLoginPassword} loginError={loginError} onLogin={handleLogin} />
 
-  const submitCreateTask = async (title: string, description: string, files: PendingFile[], platform?: string, country?: string) => {
+  const submitCreateTask = async (title: string, description: string, files: PendingFile[], platform?: string, country?: string, ai?: TaskAISelection) => {
     await submitCreateTaskHandler(
-      { title, description, files, platform, country },
+      { title, description, files, platform, country, profileId: ai?.profileId, model: ai?.model },
       {
         api,
         storeId: selectedStore?.id || null,
@@ -613,6 +632,7 @@ export default function App() {
         showCreateStore={showCreateStore} setShowCreateStore={setShowCreateStore} createStore={createStore}
         newStoreName={newStoreName} setNewStoreName={setNewStoreName}
         newStoreBackend={newStoreBackend} setNewStoreBackend={setNewStoreBackend}
+        newStorePlatforms={newStorePlatforms} setNewStorePlatforms={setNewStorePlatforms}
         showProxy={showProxy} setShowProxy={setShowProxy}
         newStoreProxyServer={newStoreProxyServer} setNewStoreProxyServer={setNewStoreProxyServer}
         newStoreProxyBypass={newStoreProxyBypass} setNewStoreProxyBypass={setNewStoreProxyBypass}
@@ -653,10 +673,12 @@ export default function App() {
           selectedAnswers={selectedAnswers} otherInputs={otherInputs} showOtherInput={showOtherInput}
           chatDraft={chatDraft}
           chatAttachments={chatAttachments} setChatAttachments={setChatAttachments} debugMode={debugMode} setDebugMode={setDebugMode}
-          profiles={profiles} selectedProfileId={selectedProfileId} setSelectedProfileId={setSelectedProfileId}
+          profiles={profiles} taskAI={taskAI.selection} onTaskAIChange={taskAI.update} taskModelPresets={taskModelPresets}
           currentUser={currentUser} showAllTasks={showAllScope}
           openCreateModal={() => aiGate.guardOpen(() => setShowCreateTask(true))} selectTask={selectTask}
-          stopAgent={stopAgent} retryTask={retryTask} continueTask={continueTask} deleteTask={deleteTask}
+          stopAgent={stopAgent} deleteTask={deleteTask}
+          retryTask={async id => { await retryTask(id); taskAI.submitted() }}
+          continueTask={async id => { await continueTask(id); taskAI.submitted() }}
           selectAnswer={selectAnswer} setAnswer={setAnswer} toggleOtherInput={toggleOtherInput}
           setOtherAnswer={setOtherAnswer} submitAllAnswers={submitAllAnswers} submitImageDecision={submitImageDecision} sendChatMessage={sendChatMessage}
           setSelectedTask={setSelectedTask} setTasks={setTasks}
@@ -739,7 +761,11 @@ export default function App() {
       )}
 
       {/* Modals */}
-      {showCreateTask && <CreateTaskModal showAllTasks={showAllTasks} storeName={selectedStore?.name} selectedStore={selectedStore} onClose={() => setShowCreateTask(false)} onSubmit={submitCreateTask} />}
+      {showCreateTask && <CreateTaskModal
+        showAllTasks={showAllTasks} storeName={selectedStore?.name} selectedStore={selectedStore}
+        profiles={profiles} defaultProfileId={selectedProfileId} modelPresets={taskModelPresets}
+        onClose={() => setShowCreateTask(false)} onSubmit={submitCreateTask}
+      />}
       {aiGate.prompt}
       {showCreateSchedule && (
         <CreateScheduleModal

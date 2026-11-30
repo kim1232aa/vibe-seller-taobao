@@ -57,6 +57,24 @@ class TestStoresRouter:
         assert 'id' in data
 
     @pytest.mark.asyncio
+    async def test_create_store_defaults_to_taobao_platform(
+        self, authenticated_client: AsyncClient
+    ):
+        """POST /api/stores defaults new stores to ['taobao']."""
+        with mock.patch('app.routers.stores.workspace_manager') as mock_ws:
+            mock_ws.root = mock.MagicMock()
+            mock_ws.root.__truediv__ = mock.MagicMock(
+                return_value=mock.MagicMock()
+            )
+            response = await authenticated_client.post(
+                '/api/stores',
+                json={'name': 'New Taobao Default Store'},
+            )
+
+        assert response.status_code == 200
+        assert response.json()['platforms'] == ['taobao']
+
+    @pytest.mark.asyncio
     async def test_list_stores(
         self, authenticated_client: AsyncClient, test_store: Store
     ):
@@ -88,6 +106,31 @@ class TestStoresRouter:
         assert data['browser_backend'] == test_store.browser_backend
 
     @pytest.mark.asyncio
+    async def test_remove_one_category_default_without_replacing_others(
+        self,
+        authenticated_client: AsyncClient,
+        test_store: Store,
+    ):
+        url = f'/api/stores/{test_store.id}/category-props/500001'
+        saved = await authenticated_client.put(
+            url,
+            json={
+                'props': {'p-1': '棉', 'p-2': ['家用', '出行']},
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        removed = await authenticated_client.put(
+            url,
+            json={
+                'props': {'p-1': None},
+                'merge': True,
+            },
+        )
+        assert removed.status_code == 200, removed.text
+        assert (await authenticated_client.get(url)).json()['props'] == {
+            'p-2': ['家用', '出行'],
+        }
+
     async def test_get_store_not_found(self, authenticated_client: AsyncClient):
         """Test GET /api/stores/{id} returns 404 for non-existent store."""
         response = await authenticated_client.get('/api/stores/non-existent-id')

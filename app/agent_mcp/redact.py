@@ -100,6 +100,13 @@ PLAINTEXT_FIELDS = frozenset({
     'platforms',
     'countries',
     'platform_countries',
+    # ``external_cdp_port`` is a local 127.0.0.1 DevTools port number;
+    # ``external_cdp_meta`` is filtered by
+    # ``sanitize_external_cdp_meta`` (``app/browser/external_cdp.py``)
+    # to keep only ``pid``, ``user_data_dir``, ``bound_at`` and
+    # ``ownership`` (never cookies, tokens or cmdline).
+    'external_cdp_port',
+    'external_cdp_meta',
     'created_at',
     'updated_at',
     # ZiniaoBrowserProfile

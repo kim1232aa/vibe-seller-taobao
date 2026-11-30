@@ -667,7 +667,7 @@ async def test_slider_appears_and_clears_then_resubmits_once():
     page.slider = 'clears'
     page.cookies = list(page.logged_in_cookies)
     page.redirect_on_cookies = True
-    result = await autofill(page)
+    result = await autofill(page, solve_slider=True)
     assert result.logged_in
     assert result.status == 'submitted'
     assert page.mouse_events > 0
@@ -679,7 +679,7 @@ async def test_slider_never_clears_is_not_reported_as_a_pass():
     """Three variants, knob stays: logged_in False, dragged, no fake success."""
     page = LoginFixture()
     page.slider = 'stuck'
-    result = await autofill(page)
+    result = await autofill(page, solve_slider=True)
     assert not result.logged_in
     assert result.status == 'submitted'
     assert page.mouse_events > 0
@@ -791,8 +791,52 @@ def test_flow_module_never_imports_the_auth_module():
     assert not {m for m in imported if 'taobao_auth' in m}
 
 
-async def test_solve_slider_switch_defaults_to_on_for_existing_callers():
-    """Default matches autologin.mjs: an unchanged caller still drags."""
+async def test_solve_slider_defaults_off_when_setting_disabled(monkeypatch):
+    """Default follows CAPTCHA_AUTO_SOLVE (false): never drag, hand off."""
+    monkeypatch.delenv('CAPTCHA_AUTO_SOLVE', raising=False)
+    page = LoginFixture()
+    page.slider = 'clears'
+    result = await auth.autofill_login(
+        page,
+        auth.platform_of('taobao'),
+        'sample-account',
+        'sample-password',
+        timeout=0.1,
+        observe_for=0.02,
+        poll_interval=0.001,
+        sleep=_noop_sleep,
+    )
+    assert page.mouse_events == 0
+    assert page.resubmits == 0
+    assert result.status == 'needs_human_verification'
+    assert result.hint == auth.login_flow.HINT_SLIDER_OFF
+
+    monkeypatch.setenv('CAPTCHA_AUTO_SOLVE', 'false')
+    page2 = LoginFixture()
+    page2.slider = 'clears'
+    session = await page2.new_cdp_session(page2)
+    targets = [
+        taobao_login_flow._FrameTarget(
+            page2.main_frame, 'root', page2.main_frame.url, session.send, 'main'
+        )
+    ]
+    outcome = await taobao_login_flow.complete_login(
+        send=session.send,
+        url=page2.main_frame.url,
+        judge=auth._judge(auth.platform_of('taobao')),
+        classify=auth._failure_of,
+        targets=targets,
+        hints=taobao_login_flow.LOGIN_FRAME_HINTS,
+        sleep=_noop_sleep,
+    )
+    assert page2.mouse_events == 0
+    assert outcome.failure == 'needs_human_verification'
+    assert outcome.hint == taobao_login_flow.HINT_SLIDER_OFF
+
+
+async def test_solve_slider_follows_captcha_auto_solve_setting(monkeypatch):
+    """When CAPTCHA_AUTO_SOLVE=true, default call runs the slider solver."""
+    monkeypatch.setenv('CAPTCHA_AUTO_SOLVE', 'true')
     page = LoginFixture()
     page.slider = 'clears'
     page.cookies = list(page.logged_in_cookies)

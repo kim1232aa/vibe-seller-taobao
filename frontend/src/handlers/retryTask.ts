@@ -32,6 +32,7 @@ export interface RetryTaskApi {
 export interface RetryTaskDeps {
   api: RetryTaskApi
   profileId: string
+  modelOverride?: string | null
   setTasks: React.Dispatch<React.SetStateAction<Task[]>>
   setSelectedTask: React.Dispatch<React.SetStateAction<Task | null>>
   setScheduleTasks: React.Dispatch<React.SetStateAction<Task[]>>
@@ -74,6 +75,7 @@ export async function retryTask(
   try {
     await deps.api.post(`/api/tasks/${taskId}/retry`, {
       profile_id: deps.profileId,
+      ...(deps.modelOverride !== undefined ? { model: deps.modelOverride } : {}),
     })
   } catch (err) {
     deps.onError?.(err)

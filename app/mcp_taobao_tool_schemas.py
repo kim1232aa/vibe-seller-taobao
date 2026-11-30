@@ -1,9 +1,62 @@
-"""In-task MCP schemas for local Taobao validation and backfill planning."""
+"""In-task MCP schemas for the Taobao workbench and publish preflight."""
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.taobao_publish.descriptions import DescBackfillRequest
 from app.taobao_publish.models import PublishDraft
 
+
+class TaobaoWorkbenchInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    action: Literal['list', 'models', 'generate', 'retry', 'review', 'writeback_plan']
+    item_id: str | None = Field(default=None, pattern=r'^[0-9]{5,24}$')
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaobaoCollectionInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    action: Literal[
+        'list_records', 'collect_item', 'list_recipes',
+        'preview_recipe', 'run_recipe', 'preview_publish',
+    ]
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 TAOBAO_TOOLS = [
+    {
+        'name': 'vibe_seller_taobao_workbench',
+        'description': (
+            'Use the material workbench of the store bound to this task. '
+            'List scanned items with status, shelf_status, q, limit or offset '
+            'in options. Models returns the selectable image and review models. '
+            'Generate, retry and review take item_id. Generation options '
+            'include slot_indices, target_aspect (1:1 or 3:4), ordered '
+            'reference_slots, generation_method, ai_model, ai_mode and '
+            'prompt_style. Review accepts candidate_id, slot_indices, '
+            'review_model and auto_retry. The UI sees the same candidates '
+            'and review results. writeback_plan reads the current plan. '
+            'Human approval and submission take place in the workbench UI.'
+        ),
+        'inputSchema': TaobaoWorkbenchInput.model_json_schema(),
+    },
+    {
+        'name': 'vibe_seller_taobao_collection',
+        'description': (
+            'Work with the collection and publish preview of this task’s '
+            'bound store. list_records reads saved items. collect_item uses '
+            'options.url (or item_id), use_mtop and fetch_desc. list_recipes '
+            'accepts platform, domain and verified_only. preview_recipe and '
+            'run_recipe take recipe_id, start, end, params and other normal '
+            'recipe options. preview_publish takes collected_item_id plus '
+            'publish preview options. It returns the preview without '
+            'submitting it. Use the Collect and Publish view to submit.'
+        ),
+        'inputSchema': TaobaoCollectionInput.model_json_schema(),
+    },
     {
         'name': 'vibe_seller_taobao_validate_publish',
         'description': (

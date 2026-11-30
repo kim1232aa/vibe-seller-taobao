@@ -110,6 +110,8 @@ qianniu-growth/scripts/title_validator.py
 qianniu-growth/scripts/quality_score_parser.py
 qianniu-growth/scripts/video_carousel.py
 qianniu-main-image/SKILL.md
+qianniu-main-image-ops/SKILL.md
+qianniu-main-image-ops/scripts/main34.py
 qianniu-sycm/SKILL.md
 qianniu-sycm/recipes/tb_shop_overview.json
 qianniu-sycm/recipes/tmall_shop_overview.json
@@ -118,6 +120,7 @@ qianniu-sycm/scripts/recipe_loader.py
 qianniu-sycm/scripts/coverage_ledger.py
 qianniu-sycm/scripts/ledger_records.py
 qianniu-collect/SKILL.md
+qianniu-collect/scripts/collect_recipes.py
 qianniu-collect/recipes/taobao/tb_ads_product_promotion.json
 qianniu-collect/recipes/taobao/tb_inventory_product.json
 qianniu-collect/recipes/taobao/tb_product_image_detail.json

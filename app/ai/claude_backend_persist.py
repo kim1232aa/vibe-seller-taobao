@@ -24,6 +24,17 @@ from app.task_outcome import apply_outcome, resolve_outcome
 logger = logging.getLogger(__name__)
 
 
+def session_matches_task(
+    task: Task,
+    profile_id: str,
+    model_override: str | None,
+) -> bool:
+    """True when the task still points at this session's profile and model."""
+    return (task.ai_profile_id or 'default') == profile_id and getattr(
+        task, 'ai_model', None
+    ) == model_override
+
+
 class _PersistMixin:
     """Opening-prompt, session-id and deliverable persistence."""
 
@@ -71,14 +82,19 @@ class _PersistMixin:
             async with async_session() as db:
                 task = await db.get(Task, self.task_id)
                 if task:
-                    task.session_id = session_id
-                    task.updated_at = datetime.now(UTC).isoformat()
-                    await db.commit()
-                    logger.info(
-                        'Persisted session_id=%s for task %s (early, on init)',
-                        session_id,
-                        self.task_id[:8],
-                    )
+                    if session_matches_task(
+                        task,
+                        getattr(self, 'profile_id', 'default'),
+                        getattr(self, 'model_override', None),
+                    ):
+                        task.session_id = session_id
+                        task.updated_at = datetime.now(UTC).isoformat()
+                        await db.commit()
+                        logger.info(
+                            'Persisted session_id=%s for task %s (early, on init)',
+                            session_id,
+                            self.task_id[:8],
+                        )
                 else:
                     # The task was deleted as this agent started (the
                     # launcher's check and the spawn are not atomic). No
@@ -194,7 +210,11 @@ class _PersistMixin:
                     # --resume runs this is a no-op; for fresh runs
                     # it's a belt-and-suspenders write alongside
                     # `_persist_session_id` on init.
-                    if self.session_id:
+                    if self.session_id and session_matches_task(
+                        task,
+                        getattr(self, 'profile_id', 'default'),
+                        getattr(self, 'model_override', None),
+                    ):
                         task.session_id = self.session_id
                     task.updated_at = datetime.now(UTC).isoformat()
                     await db.commit()

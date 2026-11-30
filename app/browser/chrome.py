@@ -472,6 +472,8 @@ class ChromeBackend(BrowserBackend):
         return BrowserSessionInfo(
             cdp_port=debug_port,
             pid=pid,
+            browser=browser,
+            context=self._context,
         )
 
     def is_busy(self) -> bool:

@@ -8,6 +8,7 @@ import shutil
 from app import ads_routing, task_owners
 from app.ai.base import AIAgentBackend
 from app.ai.claude_backend import AgentSession
+from app.ai.claude_backend_persist import session_matches_task
 from app.ai.claude_backend_utils import claude_binary_available
 from app.ai.concurrency import ResizableLimiter
 from app.ai.direct_backend import DirectApiSession
@@ -145,6 +146,7 @@ class ClaudeCodeBackend(AIAgentBackend):
         store_slug: str | None = None,
         on_start=None,
         persist_prompt: bool = True,
+        model_override: str | None = None,
     ) -> bool:
         if task_id in self._sessions and self._sessions[task_id].running:
             return False
@@ -240,6 +242,7 @@ class ClaudeCodeBackend(AIAgentBackend):
                 system_prompt_extra=system_extra,
                 mode=mode,
                 profile_id=profile_id,
+                model_override=model_override,
                 message_history=message_history or [],
                 no_store=no_store,
                 auto_approve_plan=auto_approve_plan,
@@ -306,7 +309,9 @@ class ClaudeCodeBackend(AIAgentBackend):
                 try:
                     async with async_session() as db:
                         task = await db.get(Task, task_id)
-                        if task:
+                        if task and session_matches_task(
+                            task, cur_session.profile_id, model_override
+                        ):
                             task.session_id = cur_session.session_id
                             await db.commit()
                 except Exception:
@@ -351,6 +356,7 @@ class ClaudeCodeBackend(AIAgentBackend):
                 system_prompt_extra=prior.system_prompt_extra,
                 mode=prior.mode,
                 profile_id=prior.profile_id,
+                model_override=getattr(prior, 'model_override', None),
                 message_history=list(prior.message_history or []),
                 no_store=prior.no_store,
                 auto_approve_plan=prior.auto_approve_plan,
@@ -400,7 +406,11 @@ class ClaudeCodeBackend(AIAgentBackend):
                 try:
                     async with async_session() as db:
                         task_obj = await db.get(Task, task_id)
-                        if task_obj:
+                        if task_obj and session_matches_task(
+                            task_obj,
+                            cur.profile_id,
+                            getattr(cur, 'model_override', None),
+                        ):
                             task_obj.session_id = cur.session_id
                             await db.commit()
                 except Exception:

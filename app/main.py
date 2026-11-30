@@ -50,6 +50,7 @@ from app.routers.browser import router as browser_router
 from app.routers.channels import router as channels_router
 from app.routers.chat_bots import router as chat_bots_router
 from app.routers.cli_integrations import router as cli_integrations_router
+from app.routers.collect import collect_router
 from app.routers.cron import router as cron_router
 from app.routers.custom_mcp import router as custom_mcp_router
 from app.routers.dida365_oauth import (
@@ -61,6 +62,7 @@ from app.routers.email_polling import router as email_polling_router
 from app.routers.events import router as events_router
 from app.routers.main_3_4 import router as main_3_4_router
 from app.routers.profiles import router as profiles_router
+from app.routers.publish import publish_router
 from app.routers.schedule_review import router as schedule_review_router
 from app.routers.schedules import router as schedules_router
 from app.routers.screenshots import router as screenshots_router
@@ -87,6 +89,7 @@ from app.routers.tasks_schedule_state import (
 from app.routers.telemetry import router as telemetry_router
 from app.routers.users import router as users_router
 from app.routers.vision import router as vision_router
+from app.routers.warehouse import router as warehouse_router
 from app.routers.workspace import router as workspace_router
 from app.routers.workspace_assistant import router as ws_assistant_router
 from app.routers.yuehulian import router as yuehulian_router
@@ -104,6 +107,8 @@ from app.sync.state import clear_restart_flags
 from app.telemetry_events import TelemetryEvent
 from app.uploads import UploadBodyLimitMiddleware
 from app.url_redact import install_log_redaction
+from app.utils.captcha import set_captcha_auto_solve_env
+from app.utils.timezone import get_server_timezone
 from app.version import get_version
 from app.workspace.claude_memory_cleanup import purge_on_boot
 from app.workspace.knowledge_sync import knowledge_sync
@@ -175,6 +180,68 @@ async def _apply_persisted_browser_headless() -> None:
         logger.debug('No persisted browser_headless setting', exc_info=True)
 
 
+async def _apply_persisted_captcha_auto_solve() -> None:
+    """Project ``captcha_auto_solve`` onto CAPTCHA_AUTO_SOLVE env.
+
+    Runtime callers read the setting via :mod:`app.utils.captcha` without
+    needing a database handle, while still letting the UI toggle it live.
+    """
+    try:
+        async with async_session() as db:
+            row = await db.get(AppSettings, 'captcha_auto_solve')
+            auto = bool(row and row.value == 'true')
+        set_captcha_auto_solve_env(auto)
+    except Exception:
+        logger.debug('No persisted captcha_auto_solve setting', exc_info=True)
+
+
+async def _resolve_keepalive_timezone() -> str:
+    """Read ``default_schedule_timezone`` at boot for the scheduler log."""
+    try:
+        async with async_session() as db:
+            row = await db.get(AppSettings, 'default_schedule_timezone')
+            if row and row.value:
+                return row.value
+    except Exception:
+        logger.debug('No persisted default_schedule_timezone', exc_info=True)
+    return get_server_timezone()
+
+
+async def _recover_stuck_main_3_4_items() -> None:
+    """At boot, move 3:4 items out of GENERATING / AI_REVIEWING.
+
+    Those states mean a server-side job in THIS process is working on the
+    item. After a restart or crash no such job exists, so nothing would
+    ever move the item on and it could never be generated again. Each item
+    goes where its own candidates put it (see ``recover_stuck_items``).
+    A failure here must not stop the server from starting.
+    """
+    try:
+        from app.main_3_4.recovery import (  # noqa: PLC0415
+            recover_stuck_items,
+        )
+
+        async with async_session() as db:
+            moved = await recover_stuck_items(
+                db,
+                detail=(
+                    'Server restarted while this item was being processed; '
+                    'it was reset so it can be processed again.'
+                ),
+            )
+        if moved:
+            logger.info(
+                'main_3_4 boot recovery: %d item(s) moved out of '
+                'generating/ai_reviewing',
+                len(moved),
+            )
+    except Exception:
+        logger.warning(
+            'main_3_4 boot recovery failed; stuck items keep their status',
+            exc_info=True,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -187,11 +254,13 @@ async def lifespan(app: FastAPI):
     await _apply_persisted_concurrency()
     await _apply_persisted_telemetry_flag()
     await _apply_persisted_browser_headless()
+    await _apply_persisted_captcha_auto_solve()
     telemetry.init()
     # Mark any DB sessions left as 'running' from a prior
     # server instance as idle — in-memory state is fresh.
     await browser_manager.cleanup_stale_sessions()
-    start_scheduler()
+    await _recover_stuck_main_3_4_items()
+    start_scheduler(keepalive_timezone=await _resolve_keepalive_timezone())
     await rebuild_schedule_jobs()
     await _refresh_dida365_token()
     await task_queue_scheduler.start()
@@ -455,6 +524,9 @@ app.include_router(custom_mcp_router)
 app.include_router(system_router)
 app.include_router(vision_router)
 app.include_router(main_3_4_router)
+app.include_router(collect_router)
+app.include_router(publish_router)
+app.include_router(warehouse_router)
 # Hosted MCP endpoint for external agents (see app/agent_mcp/). Mounted
 # AFTER the REST routers so /api/mcp is matched by its own route and
 # never by the SPA fallback.

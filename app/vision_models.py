@@ -490,4 +490,5 @@ MAGPIE_MODEL_IDS = [
     'gptfree-pool/gpt-image-2.6',
     'gptfree-pool/gpt-image-2.6-flare',
     'gptfree-pool/gpt-image-2.6-sunburst',
+    'codex/gpt-image-2',
 ]

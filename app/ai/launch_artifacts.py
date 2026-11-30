@@ -13,13 +13,13 @@ one place that may import both.
 
 from app.ai.agent_proxy import launch_settings_file
 from app.ai.claude_backend_utils import (
-    CUSTOM_MCP_SUFFIX,
     apply_agent_venv_path,
+    custom_mcp_config_file,
     write_mcp_config_file,
     write_system_prompt_file,
 )
 from app.ai.claude_isolation import read_user_mcp_servers
-from app.platform import safe_chmod
+from app.ai.private_mcp_config import write_private_mcp_config
 
 
 def build_launch_artifacts(
@@ -79,14 +79,8 @@ def build_launch_artifacts(
             )
     custom_mcp_path = None
     if custom_mcp:
-        custom_mcp_path = write_mcp_config_file(
-            {'mcpServers': custom_mcp},
-            task_id,
-            task_dir,
-            suffix=CUSTOM_MCP_SUFFIX,
-        )
-        # It carries the servers' credentials.
-        safe_chmod(custom_mcp_path, 0o600)
+        custom_mcp_path = custom_mcp_config_file(task_id, task_dir)
+        write_private_mcp_config(custom_mcp_path, {'mcpServers': custom_mcp})
     return {
         'system_prompt': prompt_path,
         'settings': settings_path,

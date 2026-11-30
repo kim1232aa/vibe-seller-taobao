@@ -19,9 +19,20 @@ import type {
   WritebackActionResponse,
   WritebackPlanResponse,
   AttachCandidateRequest,
+  BatchJobOut,
   HumanReviewRequest,
   WritebackRequestBody,
   ReadbackRequestBody,
+  CollectItemResponse,
+  CollectRecordsListResponse,
+  CollectedItemDetail,
+  PublishPreviewResponse,
+  PublishExecuteResponse,
+  PublishRecordOut,
+  WarehousePrepareRequest,
+  WarehousePrepareResponse,
+  WarehouseExecuteRequest,
+  WarehouseExecuteResponse,
 } from './types'
 import {
   DEFAULT_TIMEOUT_MS,
@@ -191,25 +202,83 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
 }
 
 // ─── 3:4 Main Image Workbench API (Strictly aligned with M14 Router) ───
+export type Main34AiGenerationMode = NonNullable<GenerateRequestBody['ai_mode']> | 'outpaint'
+type Main34GenerationBody<T> = Omit<T, 'ai_mode' | 'ai_modes'> & {
+  ai_mode?: Main34AiGenerationMode
+  ai_modes?: Record<string, Main34AiGenerationMode>
+}
+
 export const main34Api = {
+  /** The model ids the server actually accepts, from its own catalogue. */
+  getAiModels: (storeId: string): Promise<Main34AiModels> =>
+    api.get(`/api/stores/${storeId}/main-3-4/ai-models`),
+  openChallenge: (
+    storeId: string,
+  ): Promise<{ opened: boolean; url?: string | null; reason?: string | null }> =>
+    api.post(`/api/stores/${storeId}/captcha/solve?mode=manual`, {}),
+  challengeStatus: (
+    storeId: string,
+  ): Promise<{ challenged: boolean; cleared: boolean; reason?: string | null }> =>
+    api.get(`/api/stores/${storeId}/captcha/status`),
+  solveCaptcha: (
+    storeId: string,
+  ): Promise<{ cleared: boolean; reason?: string | null; x5sec_changed?: boolean }> =>
+    api.post(`/api/stores/${storeId}/captcha/solve`, {}),
+
   getItems: (
     storeId: string,
-    params?: { status?: string; q?: string; limit?: number; offset?: number; signal?: AbortSignal },
+    params?: {
+      status?: string
+      shelf_status?: string
+      q?: string
+      limit?: number
+      offset?: number
+      signal?: AbortSignal
+    },
   ): Promise<WorkbenchListResponse> => {
     const qs = new URLSearchParams()
     if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.shelf_status && params.shelf_status !== 'all') qs.set('shelf_status', params.shelf_status)
     if (params?.q) qs.set('q', params.q)
     if (params?.limit !== undefined) qs.set('limit', String(params.limit))
     if (params?.offset !== undefined) qs.set('offset', String(params.offset))
     const query = qs.toString() ? `?${qs.toString()}` : ''
     return api.get(`/api/stores/${storeId}/main-3-4/items${query}`, { signal: params?.signal })
   },
-  scan: (storeId: string, items: unknown[] = []): Promise<ScanResponse> =>
-    api.post(`/api/stores/${storeId}/main-3-4/scan`, { items }),
+  scan: (
+    storeId: string,
+    items: unknown[] = [],
+    options?: { mode?: 'auto' | 'mtop' | 'cdp'; start_page?: number; resume?: boolean },
+  ): Promise<ScanResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan`, {
+      items,
+      mode: options?.mode ?? 'auto',
+      ...(options?.start_page !== undefined ? { start_page: options.start_page } : {}),
+      ...(options?.resume !== undefined ? { resume: options.resume } : {}),
+    }),
+  createBatchJob: (
+    storeId: string,
+    // Snake_case only. Pass the toolbar state through buildMain34MethodBody
+    // first; a camelCase key here is a type error, not a silent no-op.
+    body: {
+      item_ids: string[]
+    } & Main34MethodBody & {
+      review_model?: string
+    },
+  ): Promise<BatchJobOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/batch-jobs`, body),
+  getBatchJob: (storeId: string, jobId: string): Promise<BatchJobOut> =>
+    api.get(`/api/stores/${storeId}/main-3-4/batch-jobs/${jobId}`),
+  getLatestBatchJob: (storeId: string): Promise<BatchJobOut | null> =>
+    api.get(`/api/stores/${storeId}/main-3-4/batch-jobs/latest`),
+  cancelBatchJob: (storeId: string, jobId: string): Promise<BatchJobOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/batch-jobs/${jobId}/cancel`, {}),
+  resumeBatchJob: (storeId: string, jobId: string): Promise<BatchJobOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/batch-jobs/${jobId}/resume`, {}),
   generate: (
     storeId: string,
     itemId: string,
-    body?: GenerateRequestBody,
+    body?: Main34GenerationBody<GenerateRequestBody>,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`, body, {
       timeoutMs: LONG_TIMEOUT_MS,
@@ -231,11 +300,15 @@ export const main34Api = {
   retry: (
     storeId: string,
     itemId: string,
-    body?: RetryRequest,
+    body?: Main34GenerationBody<RetryRequest>,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
+  // Un-parks an item stuck in generating / ai_reviewing. 409 while it is
+  // still younger than the server's minimum age.
+  resetStuck: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/reset`, {}),
   uploadSlotImage: async (
     storeId: string,
     itemId: string,
@@ -243,12 +316,20 @@ export const main34Api = {
     file: File,
     options?: {
       autoReview?: boolean
+      targetAspect?: '1:1' | '3:4'
+      referenceSlots?: number[]
       onProgress?: (percent: number) => void
       signal?: AbortSignal
     },
   ): Promise<CandidateOut> => {
-    const qs = options?.autoReview ? '?auto_review=true' : ''
-    const url = `/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/upload${qs}`
+    const params = new URLSearchParams()
+    if (options?.autoReview) params.set('auto_review', 'true')
+    if (options?.targetAspect) params.set('target_aspect', options.targetAspect)
+    if (options?.referenceSlots?.length) {
+      params.set('reference_slots', options.referenceSlots.join(','))
+    }
+    const qs = params.toString()
+    const url = `/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/upload${qs ? `?${qs}` : ''}`
     const form = new FormData()
     form.append('file', file)
 
@@ -324,8 +405,11 @@ export const main34Api = {
     storeId: string,
     itemId: string,
     slotIndex: number,
+    targetAspect?: '1:1' | '3:4',
   ): Promise<WorkbenchItemOut> =>
-    api.del(`/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/candidate`),
+    api.del(`/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/candidate${
+      targetAspect ? `?${new URLSearchParams({ target_aspect: targetAspect })}` : ''
+    }`),
   skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
   submitHumanReview: (
@@ -353,6 +437,176 @@ export const main34Api = {
     body?: ReadbackRequestBody,
   ): Promise<WritebackActionResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback`, body || {}),
+  unlockReadback: (storeId: string, itemId: string): Promise<{ item: WorkbenchItemOut }> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/readback-unlock`, {}),
+}
+
+export const collectApi = {
+  collectItem: (body: {
+    url?: string
+    item_id?: string
+    store_id?: string
+    use_mtop?: boolean
+    fetch_desc?: boolean
+  }): Promise<CollectItemResponse> =>
+    api.post('/api/collect/item', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  listRecords: (params?: {
+    q?: string
+    platform?: string
+    store_id?: string
+    limit?: number
+    offset?: number
+  }): Promise<CollectRecordsListResponse> => {
+    const qs = new URLSearchParams()
+    if (params?.q) qs.set('q', params.q)
+    if (params?.platform && params.platform !== 'all') qs.set('platform', params.platform)
+    if (params?.store_id) qs.set('store_id', params.store_id)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.offset) qs.set('offset', String(params.offset))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return api.get(`/api/collect/records${suffix}`)
+  },
+  getRecord: (recordId: string): Promise<CollectedItemDetail> =>
+    api.get(`/api/collect/records/${encodeURIComponent(recordId)}`),
+  lookupByUrl: (url: string): Promise<CollectedItemDetail> =>
+    api.get(`/api/collect/by-url?url=${encodeURIComponent(url)}`),
+}
+
+export interface PublishPreviewBody {
+  collected_item_id: string
+  store_id: string
+  target_platform?: string
+  endpoint_mode?: string
+  filter_config?: Record<string, unknown>
+  fix_config?: Record<string, unknown>
+  overrides?: Record<string, unknown>
+  shelf_status?: PublishShelfStatusChoice
+  category_parent_id?: string
+}
+
+export type PublishShelfStatusChoice = 'instock' | 'onsale'
+export type PublishListingField = 'freight_template' | 'delivery' | 'ship_from'
+  | 'shelf_time' | 'shelf_status' | 'shop_category' | 'dispatch_time' | 'stock_rule'
+export type PublishListingSelection = Partial<Record<PublishListingField, string | string[]>>
+export type PublishSkuMapping = Record<string, Record<string, string>>
+export interface PublishListingOptions {
+  category_id: string
+  category_options: { id: string; name: string; leaf: boolean | null }[]
+  listing: Partial<Record<PublishListingField, {
+    required?: boolean
+    current: string | string[] | null
+    options: { value: string; label: string }[]
+  }>>
+  sku: {
+    groups: {
+      pid: string
+      name: string | null
+      dst_pid: string | null
+      values: { vid: string; name: string | null; dst_vid: string | null }[]
+    }[]
+    prop_options: { id: string; name: string }[]
+    values_by_pid: Record<string, { id: string; name: string }[]>
+  }
+}
+
+export interface XwbStatusResponse {
+  base_url: string
+  vendor_store_name: string
+  is_tmall: boolean
+  ok: boolean
+  publish_count: number | null
+  count_result: { ok: boolean; code: number | null; status: number; message: string }
+  cookie_check: { ok: boolean; code: number | null; status: number; message: string } | null
+}
+
+export interface CloudRefreshHostsResponse {
+  server_info_url: string
+  reachable_host: string | null
+  candidates: string[]
+}
+
+export const publishApi = {
+  getCategoryProps: (
+    storeId: string,
+    categoryId: string,
+  ): Promise<{ store_id: string; category_id: string; props: Record<string, string | string[]> }> =>
+    api.get(`/api/stores/${storeId}/category-props/${encodeURIComponent(categoryId)}`),
+  saveCategoryProps: (
+    storeId: string,
+    categoryId: string,
+    props: Record<string, string | string[] | null>,
+    options?: { merge: boolean },
+  ): Promise<{ store_id: string; category_id: string; props: Record<string, string | string[]> }> =>
+    api.put(`/api/stores/${storeId}/category-props/${encodeURIComponent(categoryId)}`, { props, ...options }),
+  preview: (body: PublishPreviewBody): Promise<PublishPreviewResponse> =>
+    api.post('/api/publish/preview', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  listingOptions: (body: PublishPreviewBody): Promise<PublishListingOptions> =>
+    api.post('/api/publish/listing-options', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  xwbStatus: (body: {
+    store_id: string
+    target_platform?: string
+    xwb_base?: string
+    xwb_store_name?: string
+    check_cookie?: boolean
+  }): Promise<XwbStatusResponse> =>
+    api.post('/api/publish/xwb/status', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  refreshCloudHosts: (body?: { server_info_url?: string }): Promise<CloudRefreshHostsResponse> =>
+    api.post('/api/publish/cloud/refresh-hosts', body || {}, { timeoutMs: LONG_TIMEOUT_MS }),
+  execute: (body: {
+    collected_item_id: string
+    store_ids: string[]
+    target_platform?: string
+    endpoint_mode?: string
+    channel?: 'local' | 'duotao' | 'cloud' | 'xwb' | 'legacy'
+    relay_provider?: string
+    relay_base?: string
+    relay_session?: string
+    xwb_base?: string
+    xwb_store_name?: string
+    filter_config?: Record<string, unknown>
+    fix_config?: Record<string, unknown>
+    overrides?: Record<string, unknown>
+    listing_by_store?: Record<string, PublishListingSelection>
+    sku_mapping_by_store?: Record<string, PublishSkuMapping>
+    cat_prop_by_store?: Record<string, Record<string, string | string[]>>
+    auto_solve_slider?: boolean
+    dry_run?: boolean
+    resume_description?: boolean
+  }): Promise<PublishExecuteResponse> =>
+    api.post('/api/publish/execute', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  confirmNotCreated: (recordId: string, itemId?: string): Promise<PublishRecordOut> =>
+    api.post(`/api/publish/records/${encodeURIComponent(recordId)}/confirm-not-created`, itemId ? { target_item_id: itemId } : {}),
+  confirmCreated: (recordId: string, itemId: string): Promise<PublishRecordOut> =>
+    api.post(`/api/publish/records/${encodeURIComponent(recordId)}/confirm-created`, { target_item_id: itemId }),
+  listRecords: (params?: {
+    collected_item_id?: string
+    store_id?: string
+    source_url?: string
+    source_item_id?: string
+    status?: string
+    limit?: number
+  }): Promise<PublishRecordOut[]> => {
+    const qs = new URLSearchParams()
+    if (params?.collected_item_id) qs.set('collected_item_id', params.collected_item_id)
+    if (params?.store_id) qs.set('store_id', params.store_id)
+    if (params?.source_url) qs.set('source_url', params.source_url)
+    if (params?.source_item_id) qs.set('source_item_id', params.source_item_id)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return api.get(`/api/publish/records${suffix}`)
+  },
+  prepareWarehouse: (
+    body: WarehousePrepareRequest,
+  ): Promise<WarehousePrepareResponse | WarehouseExecuteResponse> =>
+    api.post('/api/publish/warehouse/prepare', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  confirmWarehouse: (body: WarehousePrepareRequest & {
+    outcome: 'warehoused' | 'not_created'; target_item_id?: string; expected_updated_at?: string
+  }): Promise<WarehouseExecuteResponse> => api.post('/api/publish/warehouse/confirm', body),
+  executeWarehouse: (
+    body: WarehouseExecuteRequest,
+  ): Promise<WarehouseExecuteResponse> =>
+    api.post('/api/publish/warehouse/execute', body, { timeoutMs: LONG_TIMEOUT_MS }),
 }
 
 export interface Main34ReviewLoopEntry {
@@ -425,11 +679,15 @@ function mergeReviewResponseIntoItem(res: AIReviewResponse): WorkbenchItemOut {
     )
   }
   if (Array.isArray(res.item.slot_states)) {
-    nextItem.slot_states = res.item.slot_states.map(s =>
-      s.candidate
-        ? { ...s, candidate: mergeSlotReviewOnCandidate(s.candidate, bySlot, byCandId) }
-        : s,
-    )
+    nextItem.slot_states = res.item.slot_states.map(s => ({
+      ...s,
+      ...(s.candidate
+        ? { candidate: mergeSlotReviewOnCandidate(s.candidate, bySlot, byCandId) }
+        : {}),
+      ...(s.square_candidate
+        ? { square_candidate: mergeSlotReviewOnCandidate(s.square_candidate, bySlot, byCandId) }
+        : {}),
+    }))
   }
   if (res.item.latest_candidate) {
     nextItem.latest_candidate = mergeSlotReviewOnCandidate(res.item.latest_candidate, bySlot, byCandId)
@@ -461,6 +719,60 @@ function formatMain34ReviewReasons(res: AIReviewResponse): string {
   return reasons.length > 0 ? reasons.join('; ') : res.item.last_error || ''
 }
 
+/** What the server offers for the workbench pickers. */
+export interface Main34AiModels {
+  generation_models: string[]
+  default_generation_model: string
+  review_models: string[]
+  default_review_model: string
+}
+
+/** What the seller picked in the workbench toolbar (camelCase, UI-side). */
+export interface Main34MethodOptions {
+  generationMethod?: GenerateRequestBody['generation_method']
+  aiMode?: Main34AiGenerationMode
+  promptStyle?: 'extend' | 'white' | 'scene' | 'auto'
+  aiModel?: string
+}
+
+/** The same choices in the snake_case keys the server's models declare. */
+export interface Main34MethodBody {
+  generation_method?: GenerateRequestBody['generation_method']
+  ai_mode?: Main34AiGenerationMode
+  prompt_style?: 'extend' | 'white' | 'scene' | 'auto'
+  ai_model?: string
+}
+
+// One translation from toolbar state to request body. Every workbench call
+// that carries these choices goes through here: the server reads
+// snake_case only and drops an unknown key without a word, so a caller that
+// spreads the camelCase object would run with every choice lost.
+//
+// `generation_method` is ALWAYS sent, including for extend. The server
+// treats an omitted method as "keep each slot's previous method", so
+// leaving it out would make the visible 智能扩边 choice a no-op after a
+// slot had ever run as AI.
+export function buildMain34MethodBody(
+  options?: Main34MethodOptions,
+): Main34MethodBody | undefined {
+  const method = options?.generationMethod
+  if (!method) return undefined
+  const body: Main34MethodBody = { generation_method: method }
+  if (method !== 'ai') return body
+  return {
+    ...body,
+    ...(options?.aiMode ? { ai_mode: options.aiMode } : {}),
+    ...(options?.promptStyle ? { prompt_style: options.promptStyle } : {}),
+    ...(options?.aiModel ? { ai_model: options.aiModel } : {}),
+  }
+}
+
+export interface Main34SlotGenerateOptions {
+  borrowSourceSlot?: number
+  referenceSlots?: number[]
+  targetAspect?: '3:4' | '1:1'
+}
+
 export async function runMain34GenerateAndReview(
   storeId: string,
   item: WorkbenchItemOut,
@@ -470,34 +782,58 @@ export async function runMain34GenerateAndReview(
     onDispatched?: (slotCount?: number) => void
     onReviewLoopChange: (itemId: string, entry: Main34ReviewLoopEntry | null) => void
   },
-  options?: {
+  options?: Main34MethodOptions & Main34SlotGenerateOptions & {
     slotIndices?: number[]
-    generationMethod?: GenerateRequestBody['generation_method']
-    aiMode?: GenerateRequestBody['ai_mode']
+    // Reviewer id from REVIEW_MODEL_OPTIONS; the server validates it.
+    reviewModel?: string
   },
 ): Promise<{ item: WorkbenchItemOut; notice: Main34BannerNotice | null } | null> {
   const slotIndices = options?.slotIndices
   const isSlotRetry = Boolean(slotIndices && slotIndices.length > 0)
+  const effectiveMethodOpts: Main34MethodOptions | undefined =
+    options?.targetAspect === '1:1' && options?.generationMethod !== 'ai'
+      ? { ...options, generationMethod: 'ai' }
+      : options
+  const methodBody = buildMain34MethodBody(effectiveMethodOpts)
+  const extraRefFields = {
+    ...(options?.borrowSourceSlot ? { borrow_source_slot: options.borrowSourceSlot } : {}),
+    ...(options?.referenceSlots && options.referenceSlots.length > 0
+      ? { reference_slots: options.referenceSlots }
+      : {}),
+    ...(options?.targetAspect ? { target_aspect: options.targetAspect } : {}),
+  }
+  const canGenerateDirectly =
+    item.status === 'missing_3_4' ||
+    item.status === 'unscanned' ||
+    ((options?.targetAspect === '1:1' || Boolean(options?.referenceSlots?.length)) &&
+      (item.status === 'ai_reviewing' ||
+        item.status === 'pending_human_review' ||
+        item.status === 'pending_writeback' ||
+        item.status === 'done'))
   const isInitial = !isSlotRetry && (item.status === 'missing_3_4' || item.status === 'unscanned')
-  const methodBody = options?.generationMethod === 'ai'
-    ? {
-        generation_method: options.generationMethod,
-        ...(options.aiMode ? { ai_mode: options.aiMode } : {}),
-      }
-    : undefined
 
   let generated: WorkbenchItemOut
-  if (isInitial) {
-    generated = methodBody
-      ? await main34Api.generate(storeId, item.item_id, methodBody)
+  if (isInitial || (isSlotRetry && canGenerateDirectly)) {
+    const genBody: Main34GenerationBody<GenerateRequestBody> | undefined =
+      isSlotRetry || methodBody || Object.keys(extraRefFields).length > 0
+        ? {
+            ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
+            ...extraRefFields,
+            ...(methodBody || {}),
+          }
+        : undefined
+    generated = genBody
+      ? await main34Api.generate(storeId, item.item_id, genBody)
       : await main34Api.generate(storeId, item.item_id)
   } else {
-    const retryBody: RetryRequest | undefined = isSlotRetry || methodBody
-      ? {
-          ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
-          ...(methodBody || {}),
-        }
-      : undefined
+    const retryBody: Main34GenerationBody<RetryRequest> | undefined =
+      isSlotRetry || methodBody || Object.keys(extraRefFields).length > 0
+        ? {
+            ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
+            ...extraRefFields,
+            ...(methodBody || {}),
+          }
+        : undefined
     generated = retryBody
       ? await main34Api.retry(storeId, item.item_id, retryBody)
       : await main34Api.retry(storeId, item.item_id)
@@ -543,9 +879,20 @@ export async function runMain34GenerateAndReview(
 
     for (let step = 0; step < maxSteps; step++) {
       if (!callbacks.isActive()) break
-      const reviewPayload: AIReviewRequest = isSlotRetry
-        ? { auto_retry: true, slot_indices: slotIndices }
-        : { auto_retry: true }
+      const targetSquareCandidateId =
+        options?.targetAspect === '1:1' && slotIndices?.length === 1
+          ? current.slot_states?.find(s => s.slot_index === slotIndices[0])?.square_candidate
+              ?.candidate_id
+          : undefined
+      const reviewPayload: AIReviewRequest = {
+        auto_retry: true,
+        ...(targetSquareCandidateId
+          ? { candidate_id: targetSquareCandidateId }
+          : isSlotRetry
+            ? { slot_indices: slotIndices }
+            : {}),
+        ...(options?.reviewModel ? { review_model: options.reviewModel } : {}),
+      }
       const res = await main34Api.aiReview(storeId, current.item_id, reviewPayload)
       if (!callbacks.isActive()) break
 

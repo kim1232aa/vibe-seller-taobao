@@ -1,6 +1,11 @@
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TargetAspect } from '../../types'
 import {
+  ASPECT_3_4_TOLERANCE,
+  MIN_SLOT_HEIGHT,
+  MIN_SLOT_WIDTH,
+  TARGET_3_4_RATIO,
   formatUploadBytes,
   type LocalPrecheckIssue,
   type LocalPrecheckResult,
@@ -8,6 +13,7 @@ import {
 
 export interface SlotUploadPrecheckModalProps {
   slotIndex: number
+  targetAspect?: TargetAspect
   file: File
   result: LocalPrecheckResult
   onConfirm: () => void
@@ -16,12 +22,18 @@ export interface SlotUploadPrecheckModalProps {
 
 export function SlotUploadPrecheckModal({
   slotIndex,
+  targetAspect = '3:4',
   file,
   result,
   onConfirm,
   onCancel,
 }: SlotUploadPrecheckModalProps) {
   const { t } = useTranslation()
+  const isSquare = targetAspect === '1:1'
+  const ratio = isSquare ? 1 : TARGET_3_4_RATIO
+  const tolerance = ASPECT_3_4_TOLERANCE
+  const range = `${(ratio - tolerance).toFixed(2)}~${(ratio + tolerance).toFixed(2)}`
+  const minimum = `${MIN_SLOT_WIDTH}×${isSquare ? MIN_SLOT_WIDTH : MIN_SLOT_HEIGHT}`
 
   useEffect(() => {
     const handleEscape = (e: KeyboardEvent) => {
@@ -46,12 +58,15 @@ export function SlotUploadPrecheckModal({
       case 'aspect':
         return t('mainImageWorkbench.slotUpload.precheckAspect', {
           ...issue.params,
-          defaultValue: `图片比例不是 3:4（实测 ${issue.params.width}×${issue.params.height}，比例 ${issue.params.ratio}，要求 3:4 约 0.71~0.79）`,
+          targetAspect,
+          range,
+          defaultValue: `图片比例不是 ${targetAspect}（实测 ${issue.params.width}×${issue.params.height}，比例 ${issue.params.ratio}，要求 ${targetAspect} 约 ${range}）`,
         })
       case 'dimensions':
         return t('mainImageWorkbench.slotUpload.precheckDimensions', {
           ...issue.params,
-          defaultValue: `图片尺寸小于 750×1000（实测 ${issue.params.width}×${issue.params.height}）`,
+          minimum,
+          defaultValue: `图片尺寸小于 ${minimum}（实测 ${issue.params.width}×${issue.params.height}）`,
         })
       case 'decode':
       default:

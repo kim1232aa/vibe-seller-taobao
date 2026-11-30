@@ -47,6 +47,7 @@ TASK_KEYS = {
     'error_category',
     'plan_mode',
     'ai_profile_id',
+    'ai_model',
     'wait_condition',
     'schedule_id',
     'batch_id',
@@ -201,10 +202,13 @@ class TestTaskContracts:
             json={
                 'title': 'Create shape',
                 'description': 'desc',
+                'model': 'example/model',
             },
         )
         assert r.status_code == 200
-        assert TASK_KEYS <= set(r.json().keys())
+        body = r.json()
+        assert TASK_KEYS <= set(body.keys())
+        assert body['ai_model'] == 'example/model'
 
 
 # ── Task message contracts ───────────────────────────

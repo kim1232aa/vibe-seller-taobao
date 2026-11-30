@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 import json
 import logging
 import shutil
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select, update
@@ -31,7 +32,16 @@ from app.models.task import Task
 from app.models.user import User
 from app.routers.external_browser import router as external_browser_router
 from app.scheduler.cron import remove_schedule_job
-from app.schemas.store import StoreCreate, StoreResponse, StoreUpdate
+from app.schemas.store import (
+    CategoryPropsUpdate,
+    StoreCreate,
+    StoreResponse,
+    StoreUpdate,
+)
+from app.store_category_props_repo import (
+    load_store_category_props,
+    save_store_category_props,
+)
 from app.task_states import ACTIVE
 from app.telemetry_events import TelemetryEvent
 from app.workspace.manager import VIBE_SELLER_DIR, workspace_manager
@@ -313,6 +323,44 @@ async def get_store(
     if not store:
         raise HTTPException(status_code=404, detail='Store not found')
     return _to_response(store)
+
+
+@router.get('/{store_id}/category-props/{category_id}')
+async def get_category_props(
+    store_id: str,
+    category_id: str,
+    db: AsyncSession = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Defaults applied when a collected item lacks a required category prop."""
+    if await db.get(Store, store_id) is None:
+        raise HTTPException(status_code=404, detail='Store not found')
+    return {
+        'store_id': store_id,
+        'category_id': category_id,
+        'props': await load_store_category_props(db, store_id, category_id),
+    }
+
+
+@router.put('/{store_id}/category-props/{category_id}')
+async def put_category_props(
+    store_id: str,
+    category_id: str,
+    body: CategoryPropsUpdate,
+    db: AsyncSession = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Store the user's default values for one store + category."""
+    if await db.get(Store, store_id) is None:
+        raise HTTPException(status_code=404, detail='Store not found')
+    props = await save_store_category_props(
+        db, store_id, category_id, body.props, merge=body.merge
+    )
+    return {
+        'store_id': store_id,
+        'category_id': category_id,
+        'props': props,
+    }
 
 
 @router.delete('/{store_id}')

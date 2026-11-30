@@ -9,7 +9,7 @@ class StoreCreate(BaseModel):
     browser_config: dict = {}
     ziniao_account_id: str | None = None
     browser_oauth: str | None = None
-    platforms: list[str] = ['amazon']
+    platforms: list[str] = ['taobao']
     countries: list[str] = ['US']
     platform_countries: dict[str, list[str]] = {}
 
@@ -20,6 +20,11 @@ class StoreUpdate(BaseModel):
     platforms: list[str] | None = None
     countries: list[str] | None = None
     platform_countries: dict[str, list[str]] | None = None
+
+
+class CategoryPropsUpdate(BaseModel):
+    props: dict[str, str | list[str] | None] = {}
+    merge: bool = False
 
 
 class StoreResponse(BaseModel):

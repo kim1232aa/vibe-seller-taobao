@@ -15,11 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import yaml
 
-from app import attachment_markdown, kimi_cli_install
+from app import attachment_markdown, custom_mcp, kimi_cli_install
 from app.ai import claude_backend_persist, claude_backend_utils, kimi_backend
 from app.ai.kimi_backend import KimiSession, build_kimi_command
 from app.config import AI_BOT_USER_ID
 from app.database import Base
+from app.models.custom_mcp_server import CustomMcpServer
 from app.models.task import Task
 from app.models.task_message import TaskMessage
 from app.task_states import TaskStatus
@@ -397,6 +398,57 @@ async def test_print_session_persists_messages_result_and_session_id(
             'mode': 'execute',
         },
     )
+
+
+async def test_task_launch_loads_enabled_connectors_and_clears_them_after_exit(
+    launch, session_db, monkeypatch
+):
+    ws, proc, spawn, *_ = launch
+    monkeypatch.setattr(custom_mcp, 'async_session', session_db)
+    entries = {
+        'local-tools': {'type': 'stdio', 'command': 'widget', 'args': ['mcp']},
+        'remote-tools': {
+            'type': 'http', 'url': 'https://example.com/mcp',
+            'headers': {'X-Widget': 'fixture-only'},
+        },
+        'legacy-tools': {'type': 'sse', 'url': 'https://example.com/events'},
+    }
+    async with session_db() as db:
+        for name, config in entries.items():
+            db.add(CustomMcpServer(
+                name=name,
+                config_enc=custom_mcp.seal(config),
+                created_by='fixture-admin',
+            ))
+        db.add(CustomMcpServer(
+            name='disabled-tools',
+            config_enc=custom_mcp.seal(entries['local-tools']),
+            enabled=False,
+            created_by='fixture-admin',
+        ))
+        await db.commit()
+
+    config_path = ws / '.kimi-code' / 'mcp.json'
+    session = KimiSession('task-id', 'Prompt', task_dir=ws, persist_prompt=False)
+    await session.start()
+    try:
+        assert spawn.call_args.kwargs['cwd'] == str(ws)
+        servers = json.loads(config_path.read_text(encoding='utf-8'))['mcpServers']
+        assert set(servers) == {'vibe-seller', *entries}
+        assert servers['local-tools'] == {'command': 'widget', 'args': ['mcp']}
+        assert servers['remote-tools'] == {
+            'url': 'https://example.com/mcp',
+            'headers': {'X-Widget': 'fixture-only'},
+        }
+        assert servers['legacy-tools'] == {
+            'transport': 'sse', 'url': 'https://example.com/events',
+        }
+    finally:
+        proc.finish()
+        await asyncio.wait_for(session.done.wait(), timeout=5)
+
+    remaining = json.loads(config_path.read_text(encoding='utf-8'))['mcpServers']
+    assert set(remaining) == {'vibe-seller'}
 
 
 async def test_real_subprocess_drains_both_pipes(

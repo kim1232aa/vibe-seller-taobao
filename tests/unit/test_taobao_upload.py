@@ -116,6 +116,42 @@ def test_explicit_image_route_matches_copy_enum(name, value):
     assert upload.route_order(route, rng=Random(0)) == (route,)
 
 
+def test_default_endpoints_cover_only_evidenced_routes():
+    endpoints = upload.default_endpoints().routes
+
+    assert set(endpoints) == {
+        upload.ImageRoute.REGULAR,
+        upload.ImageRoute.WANGPU_DECORATION,
+    }
+    for endpoint in endpoints.values():
+        assert upload.http_origin(endpoint.prepare_url)
+        assert endpoint.upload_origins
+        assert upload.http_origin(endpoint.prepare_url)[1] in {
+            upload.http_origin(origin)[1] for origin in endpoint.upload_origins
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'route', [upload.ImageRoute.BATCH, upload.ImageRoute.MEDIA]
+)
+async def test_default_endpoints_leave_unrecovered_routes_unconfigured(route):
+    events = []
+    with pytest.raises(upload.ImageUploadError) as error:
+        await upload.upload_images(
+            _image_request(),
+            endpoints=upload.default_endpoints(),
+            wire=_ImageWire(events),
+            session=_ImageSession(events),
+            route=route,
+        )
+
+    assert [attempt.stage for attempt in error.value.attempts] == [
+        upload.ImageStage.CONFIGURE
+    ]
+    assert events == []
+
+
 @pytest.mark.asyncio
 async def test_image_prepare_post_parse_preserves_batch_and_item_binding():
     route = upload.ImageRoute.BATCH

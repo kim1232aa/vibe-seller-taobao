@@ -169,7 +169,10 @@ def _make_logged_in_scan_driver(
     return driver, page
 
 
-async def test_writeback_contract_four_session_cases(async_db_session) -> None:
+async def test_writeback_contract_four_session_cases(
+    async_db_session, monkeypatch
+) -> None:
+    monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
     tb = await mk_store(async_db_session, name='acme-tb')
     tm = await _mk_tmall_store(async_db_session, name='acme-tm')
     amz = await _mk_amazon_store(async_db_session, name='acme-amz')
@@ -359,8 +362,9 @@ async def test_get_scan_driver_four_session_cases_and_route(
 
 
 async def test_writeback_route_gates_preserved_with_real_wiring(
-    authenticated_client, async_db_session, ws_dir
+    authenticated_client, async_db_session, ws_dir, monkeypatch
 ) -> None:
+    monkeypatch.setenv('VIBE_MAIN_3_4_WRITEBACK_CHANNEL', 'cdp')
     store = await mk_store(async_db_session, name='acme-tb')
     src_url = f'{CDN_BASE}/src.png'
     await mk_item(

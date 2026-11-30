@@ -1,0 +1,142 @@
+import { useId } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { Profile } from '../types'
+import { localizePresets } from './presetI18n'
+
+export interface TaskAISelection {
+  profileId: string
+  model: string | null
+}
+
+interface Preset {
+  name: string
+  env: Record<string, string>
+  models?: { id: string; label: string; i18n?: Record<string, { label?: string }> }[]
+}
+
+export type TaskModelPresets = Record<string, Preset>
+
+function defaultModel(profile: Profile | undefined) {
+  const env = profile?.env ?? {}
+  if (profile?.backend === 'kimi') return env.KIMI_MODEL || env.ANTHROPIC_MODEL
+  if (profile?.api_format === 'openai') return env.OPENAI_MODEL || env.ANTHROPIC_MODEL
+  return env.ANTHROPIC_MODEL || env.OPENAI_MODEL
+}
+
+function normalizeBaseUrl(raw: string | undefined): { full: string; host: string } | null {
+  const trimmed = raw?.trim().replace(/\/+$/, '')
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`)
+    const host = parsed.host.toLowerCase()
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    return { full: `${host}${pathname}`, host }
+  } catch {
+    const stripped = trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase()
+    return { full: stripped, host: stripped.split('/')[0] || '' }
+  }
+}
+
+function matchPresetByUrl(
+  presets: TaskModelPresets,
+  rawBaseUrl: string | undefined,
+): Preset | undefined {
+  const target = normalizeBaseUrl(rawBaseUrl)
+  if (!target) return undefined
+  const entries = Object.values(presets)
+  const exact = entries.find(p => {
+    const candidate = normalizeBaseUrl(p.env.ANTHROPIC_BASE_URL || p.env.OPENAI_BASE_URL)
+    return candidate?.full === target.full
+  })
+  if (exact || !target.host) return exact
+  const hostMatches = entries.filter(p => {
+    const candidate = normalizeBaseUrl(p.env.ANTHROPIC_BASE_URL || p.env.OPENAI_BASE_URL)
+    return candidate?.host === target.host
+  })
+  return hostMatches.length === 1 ? hostMatches[0] : undefined
+}
+
+const PROFILE_MODEL_ENV_KEYS = [
+  'ANTHROPIC_MODEL',
+  'KIMI_MODEL',
+  'OPENAI_MODEL',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+] as const
+
+function configuredProfileModels(profile: Profile | undefined): string[] {
+  if (!profile) return []
+  const env = profile.env ?? {}
+  const explicitModel = (profile as Profile & { model?: string }).model
+  const candidates = [
+    defaultModel(profile),
+    explicitModel,
+    ...PROFILE_MODEL_ENV_KEYS.map(key => env[key]),
+  ]
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : ''
+    if (trimmed) seen.add(trimmed)
+  }
+  return Array.from(seen)
+}
+
+interface TaskModelPickerProps {
+  profiles: Profile[]
+  presets?: TaskModelPresets
+  selection: TaskAISelection
+  onChange: (selection: TaskAISelection) => void
+  disabled?: boolean
+}
+
+export function TaskModelPicker({ profiles, presets, selection, onChange, disabled }: TaskModelPickerProps) {
+  const { t, i18n } = useTranslation()
+  const listId = useId()
+  const profile = profiles.find(p => p.id === selection.profileId)
+  const env = profile?.env ?? {}
+  const localizedPresets = localizePresets(presets ?? {}, i18n.language)
+  const preset = matchPresetByUrl(localizedPresets, env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL)
+  const fallbackModel = defaultModel(profile)
+  const models = new Map<string, string>()
+  if (preset) for (const option of preset.models ?? []) models.set(option.id, option.label)
+  for (const id of configuredProfileModels(profile)) {
+    if (!models.has(id)) models.set(id, id)
+  }
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <label className="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600">
+        {t('chat.taskProvider')}
+        <select
+          value={selection.profileId}
+          onChange={e => onChange({ profileId: e.target.value, model: null })}
+          disabled={disabled || profiles.length === 0}
+          className="max-w-40 bg-transparent text-gray-900"
+        >
+          {!profile && <option value={selection.profileId}>{selection.profileId}</option>}
+          {profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      </label>
+      <label className="flex min-w-0 items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600">
+        {t('chat.taskModel')}
+        <input
+          list={listId}
+          value={selection.model ?? ''}
+          placeholder={fallbackModel || t('chat.providerDefaultModel')}
+          title={t('chat.providerDefaultModel')}
+          onChange={e => onChange({ ...selection, model: e.target.value })}
+          disabled={disabled || !profile}
+          maxLength={200}
+          className="min-w-0 w-40 bg-transparent text-gray-900"
+        />
+      </label>
+      <datalist id={listId}>
+        {[...models].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </datalist>
+    </div>
+  )
+}

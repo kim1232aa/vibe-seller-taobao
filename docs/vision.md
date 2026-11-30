@@ -1,6 +1,6 @@
 # Vision — AI image generation
 
-> User guide: [Integrations overview](integrations.md) — the image key is set under Settings → AI
+> User guide: [Integrations overview](integrations.md) — configure kie.ai or the Magpie gateway under Settings → AI → AI Images.
 
 General-purpose image generation for tasks: product photos, marketplace
 listing images, infographics, banners, or an image the user just wants,
@@ -49,7 +49,16 @@ edge protections do not reject requests with HTTP 403 (`error code: 1010`).
 Magpie computes `size` (`WxH`) via `magpie_size()` and exposes
 `MAGPIE_STANDARD_ASPECT_RATIOS` (`1:1`, `3:4`, `4:3`, `2:3`, `3:2`, `9:16`,
 `16:9` — `1:1` and `3:4` live-verified, remaining ratios inferred from
-the same `magpie_size()` mechanism) with `max_references = 14`.
+the same `magpie_size()` mechanism) with `max_references = 14`. The client
+encodes local reference files as data URLs. The task image card and the workbench's single-reference path use
+`/v1/images/generations`. The workbench sends multiple references to
+`/v1/images/edits` as ordered `images` entries with `image_url`. It requests
+an aspect with `size` and a `1K` output tier, states the canvas ratio in the
+prompt, and measures the returned image before creating a candidate. The
+client reads the first response image from `b64_json` or downloads its `url`.
+See the [Magpie image request implementation](https://github.com/yetone/magpie/blob/main/internal/gateway/image_mcp.go).
+
+Zero-valued Magpie price fields are catalog placeholders.
 
 ### Provider selection (`resolve_provider`)
 
@@ -100,10 +109,11 @@ difference is the **reference-image input**: field name and cardinality
 `app/vision_catalog.py` serves the catalog (validation + served state;
 the network steps live in `app/vision_catalog_sync.py`) and refreshes it on the
 central sync scheduler (`vision_catalog`, daily) — **only on an install
-with a kie.ai key** (and never in `VISION_FAKE` mode): without a key no
-image can be generated, so there is nothing to refresh. Saving a key in
-Settings triggers a run at once. Three steps, each failing soft (the
-previous or bundled data keeps being served):
+with a kie.ai key** (and never in `VISION_FAKE` mode). This sync is only for
+kie.ai; Magpie's model list is bundled and does not use it. A Vision settings
+save with a kie.ai key triggers a background run when the scheduler is
+armed for that job. Three steps, each failing soft (the previous or bundled
+data keeps being served):
 
 1. **Catalog** — fetch `app/vision_models.py` from `main`
    (`VISION_CATALOG_URL` overrides), parse it with `ast.literal_eval`
@@ -150,7 +160,7 @@ their own skills on top of the same tool.
 | Catalog sync: main + live prices + availability | `app/vision_catalog.py`, job `vision_catalog` in `app/sync/jobs.py` |
 | HTTP endpoints | `app/routers/vision.py` |
 | MCP tool `vibe_seller_generate_image` | `app/mcp_tool_schemas.py` + `app/mcp_server.py` |
-| Settings UI | `frontend/src/components/settings/VisionPanel.tsx` (Settings → AI → Vision) |
+| Settings UI | `frontend/src/components/settings/VisionPanel.tsx` (Settings → AI → AI Images) |
 | Confirm card + inline image | `frontend/src/components/conversation/ImageRequestCard.tsx`, `GeneratedImageCard.tsx` |
 | Skill | `app/skills_v2/amazon-image-studio/SKILL.md` |
 
@@ -168,10 +178,10 @@ kept out of the DB, mirroring `profiles.json`:
 * `magpie_base_url` — Magpie gateway origin (an endpoint, **not** a
   secret — returned in plaintext alongside `magpie_base_url_set`, mirroring
   profile `ANTHROPIC_BASE_URL`). `MAGPIE_BASE_URL` env var overrides the
-  file. **Must use `https://`**: non-`https` schemes (such as `http://`)
-  are rejected with HTTP 400 at save time (and before any request) because
-  `http://` redirects turn `POST` into `GET` 404. Passing an empty string
-  (`""`) clears the stored `magpie_base_url`.
+  file. **Must use `https://`**: other schemes are rejected with HTTP 400
+  at save time and before generation. Supply the base URL, without the
+  `/v1/images/generations` suffix; the client appends it. Passing an
+  empty string (`""`) clears the stored `magpie_base_url`.
 * `default_provider` — persisted fallback provider when a request omits
   `provider` and the model id has no `/`. Must be `'kie'` or `'magpie'`
   (invalid values return HTTP 400 before any file write); unset defaults
@@ -183,13 +193,12 @@ See `app/vision.py` and `app/vision_magpie.py`.
 
 ## Not configured → tool hidden, agent guides the user
 
-Image generation is **conditionally registered**: when no key is set
-(and not `VISION_FAKE`), `mcp_server._visible_tools()` drops
-`vibe_seller_generate_image` from `tools/list`, so the agent never sees
-(or dead-end-calls) a tool it can't use and the tool list stays clean —
-industry practice over advertise-then-error. The MCP process is
+Image generation is **conditionally registered**: when neither provider
+has its required settings (a kie.ai key, or a Magpie key and base URL)
+and `VISION_FAKE` is off, `mcp_server._visible_tools()` drops
+`vibe_seller_generate_image` from `tools/list`. The MCP process is
 per-task, so the set is read once at task start (no `list_changed`;
-a key added mid-task appears on the next task).
+a provider configured mid-task appears on the next task).
 
 Discoverability is one line, in ONE place — **not** per-skill:
 `VISION_SETUP_BREADCRUMB` in `app/task_runner.py`, appended by
@@ -258,16 +267,18 @@ it works regardless of the agent's permission mode (auto/bypass or plan):
 
 1. The agent calls `vibe_seller_generate_image`. The MCP proxy forwards
    it to `POST /api/tasks/{id}/image/generate` with a long httpx timeout.
-2. The endpoint **fails immediately with 400 if no key is configured**.
+2. Outside `VISION_FAKE`, the endpoint **fails immediately with 400 if
+   the selected provider lacks its required settings**.
 3. Otherwise it registers a per-request `asyncio.Future`, emits an
-   `image_request` SSE event `{task_id, request_id, prompt, model,
+   `image_request` SSE event `{task_id, request_id, prompt, model, provider,
    models, reference_images, ...}`, and awaits the future.
-4. The frontend renders `ImageRequestCard` — an editable prompt textarea
-   + model dropdown + Confirm/Cancel — and on submit calls
-   `POST /api/tasks/{id}/image/confirm {request_id, action, prompt, model}`,
-   which resolves the future.
-5. On confirm the endpoint calls kie.ai (create → poll → download), saves
-   the PNG to `~/.vibe-seller/tasks/{id}/generated_images/<name>.png`,
+4. The frontend renders `ImageRequestCard` — editable prompt, model and
+   supported aspect ratios, with Confirm/Cancel — and calls
+   `POST /api/tasks/{id}/image/confirm` with `request_id`, `action`, and
+   the edited fields to resolve the future.
+5. On confirm the endpoint calls the selected provider: kie.ai creates,
+   polls and downloads a job, while Magpie requests the image directly.
+   It saves the image to `~/.vibe-seller/tasks/{id}/generated_images/<name>.png`,
    emits `image_generated {task_id, request_id, path, url}`, and returns
    the workspace path to the agent. On cancel it returns a `cancelled`
    status and writes nothing.

@@ -17,9 +17,20 @@ Python FastAPI backend serving the REST API, managing browser sessions, and exec
 | `task_runner.py` | Task prompt assembly + execution pipelines (extracted from `routers/tasks.py`) |
 | `schemas/` | Pydantic request/response schemas |
 | `routers/` | FastAPI route handlers (API endpoints) |
-| `browser/` | Pluggable browser backends + session management |
-| `ai/` | AI agent abstraction (Claude Code CLI backend); provider-preset catalog (`provider_presets.py`) and its auto-sync from `main` (`provider_presets_sync.py`, cache `~/.vibe-seller/cache/provider_presets.json`, env `PROVIDER_PRESETS_URL`; see [Auto-synced preset catalog](#auto-synced-preset-catalog-aiprovider_presets_syncpy)); per-model token prices + context windows for the usage meter (`model_pricing.py`, generated `model_pricing_snapshot.py`, `model_pricing_sync.py`) and the per-call meter itself (`usage_meter.py`; see [Model pricing & usage meter](#model-pricing--usage-meter-aimodel_pricingpy)); the "is any AI set up?" check behind the set-up-AI prompt (`ai_readiness.py`; see [AI setup check](#ai-setup-check-aiai_readinesspy)) |
-| `vision.py` / `vision_catalog.py` / `vision_catalog_sync.py` / `vision_models.py` | Image generation via kie.ai: config + client + confirm registry (`vision.py`); the curated model catalog as literal data (`vision_models.py`); the served catalog — validation + served state (`vision_catalog.py`) and the network steps of its `vision_catalog` sync job (`vision_catalog_sync.py`) — catalog from `main` (literal parse + schema validation), live per-tier prices from kie.ai's public pricing table, availability via `GET /api/v1/models` (deny-list), cache `~/.vibe-seller/cache/vision_catalog.json`, env `VISION_CATALOG_URL`; runs only with a kie.ai key. See [vision.md § Kept current](vision.md#kept-current-by-the-vision_catalog-sync-job) |
+| `browser/` | Pluggable browser backends + session management. |
+| `browser/taobao_auth.py` / `browser/taobao_login_flow.py` / `browser/taobao_slider.py` | Taobao-family login evidence and form inspection, an unwired credential autofill helper, and its opt-in post-submit slider attempt with human fallback. |
+| `browser/cookie_vault.py` / `browser/idle_sweep.py` / `scheduler/taobao_keepalive.py` | Encrypted cookie backups for managed profiles, idle cleanup with Taobao/Tmall main-browser exemption, and scheduled login-state checks on running managed browsers. See [Taobao-family browser sessions](browser.md#taobao-family-browser-sessions). |
+| `main_3_4/` | Taobao/Tmall 3:4 main-image workbench: inventory scan and checkpointing, slot planning, deterministic extension or Magpie image generation, per-slot review, persisted batch jobs, Qianniu material snapshots, and gated writeback/readback. |
+| `taobao_collect/` | Parse product links and collect item details from Taobao/Tmall, 1688, or Douyin; compile and run declarative collection recipes. |
+| `taobao_publish/` | Convert collected details into listing payloads, run filters and fixes, and dispatch publishing through the local Qianniu, Duotao, cloud relay, Xiaoweibao, or legacy adapter. Also implements the warehouse prepare/send flow. |
+| `open_platform/` | Standalone clients for official Taobao TOP, Pinduoduo and Douyin Shop gateways: request signing, credential resolution and platform-specific payload mapping. Not wired to the collect/publish REST routes or UI. See [Open platform adapters](open-platforms.md). |
+| `collect_publish_repo.py` | Persist collection records keyed by source platform and item ID, publish history, and the per-store creation checkpoint used when a local publish still needs its description. |
+| `store_category_props_repo.py` | Per store + category defaults for the publish page's required category attributes (the reference app's `默认属性` idea): a collected item that never carried a value gets the stored one, and a per-publish entry still wins. Table `store_category_props`; routes under `/api/stores/{id}/category-props/{category_id}`. |
+| `ai/` | AI agent abstraction (Claude Code CLI, Kimi Code CLI, and direct model API sessions); provider-preset catalog (`provider_presets.py`) and its auto-sync from `main` (`provider_presets_sync.py`, cache `~/.vibe-seller/cache/provider_presets.json`, env `PROVIDER_PRESETS_URL`; see [Auto-synced preset catalog](#auto-synced-preset-catalog-aiprovider_presets_syncpy)); per-model token prices + context windows for the usage meter (`model_pricing.py`, generated `model_pricing_snapshot.py`, `model_pricing_sync.py`) and the per-call meter itself (`usage_meter.py`; see [Model pricing & usage meter](#model-pricing--usage-meter-aimodel_pricingpy)); the "is any AI set up?" check behind the set-up-AI prompt (`ai_readiness.py`; see [AI setup check](#ai-setup-check-aiai_readinesspy)) |
+| `ai/kimi_backend.py` | `KimiSession`: runs Kimi Code CLI in print mode, consumes its streamed JSON, and persists session events for the task. |
+| `ai/direct_backend.py` / `ai/direct_tools.py` | `DirectApiSession`: runs tasks against an Anthropic Messages- or OpenAI Chat Completions-compatible endpoint without an agent CLI. The session handles tool calls, user replies and plan review; `direct_tools.py` supplies the local tools and the in-task MCP bridge. |
+| `vision_magpie.py` | Magpie image gateway client (`/v1/images/generations`), HTTPS base-URL validation, reference-image encoding, aspect-ratio sizing, and Magpie model capability metadata. See [Vision configuration](vision.md#config--secret). |
+| `vision.py` / `vision_catalog.py` / `vision_catalog_sync.py` / `vision_models.py` | Image-provider configuration and the task confirm registry, plus kie.ai generation: config + client + confirm registry (`vision.py`); the curated model catalog as literal data (`vision_models.py`); the served catalog — validation + served state (`vision_catalog.py`) and the network steps of its `vision_catalog` sync job (`vision_catalog_sync.py`) — catalog from `main` (literal parse + schema validation), live per-tier prices from kie.ai's public pricing table, availability via `GET /api/v1/models` (deny-list), cache `~/.vibe-seller/cache/vision_catalog.json`, env `VISION_CATALOG_URL`; runs only with a kie.ai key. See [vision.md § Kept current](vision.md#kept-current-by-the-vision_catalog-sync-job) |
 | `executor/` | Legacy browser task runner (deprecated — browser automation now via browser-use CLI) |
 | `events/` | SSE event bus for real-time streaming |
 | `events_system/` | Business event extraction + sync backends |
@@ -51,6 +62,26 @@ Python FastAPI backend serving the REST API, managing browser sessions, and exec
 | `custom_mcp.py` / `custom_mcp_view.py` / `custom_mcp_probe.py` | Custom MCP servers an admin adds for every task (Settings → Integrations; routes `routers/custom_mcp.py`, guide [mcp-custom.md](mcp-custom.md)). `custom_mcp`: the ONE gate `normalize_server` (Claude Code exits on a single invalid `--mcp-config` entry — run at save AND on every launch), `parse_pasted` for vendor shapes (`derive_name` names a paste that carries none), `seal`/`unseal` (Fernet), `load_launch_servers` (enabled + still-valid rows; a failed read costs the servers, never the launch) and the system-prompt line. Each task launch writes them to its own owner-only `<task>/.system-prompt.custom-mcp.json`, passed as an extra `--mcp-config` in strict and global mode alike (`claude_backend_utils.task_mcp_flags`) — never into the shared workspace `.mcp.json` — and deletes it on the agent's `system/init` (the CLI reads `--mcp-config` once, before init). The workspace assistant does not get them. `custom_mcp_view`: masked display (header/env values, URL query/userinfo/key-like path segments, secret-looking args). `custom_mcp_probe`: the minimal client behind Save (a server is stored only once it connects) and the Test button (Streamable HTTP, legacy SSE, stdio). |
 | `url_redact.py` | URLs with their credentials masked: `mask_url` for display, and `RedactUrlFilter` on the `httpx` logger (installed in `main.py`) so a request URL's query values / userinfo never reach the log — webhook `?key=`, an MCP server's `?mcp_token=`. Paths are kept in logs (ids live there). |
 | `ticktick_mcp_install.py` | Settings → Dida365 → install the TickTick MCP (`POST /api/dida365/setup-mcp`): a shallow `git clone` + `uv venv` + `uv pip install`. Installed means `INSTALL_MARKER` exists (written last), so a half-done directory is redone, not reported. One 240 s budget for the whole click (under the frontend's 5-minute wait), per-step caps, git's own low-speed abort, the process tree killed on timeout (`taskkill /T` on Windows), downloads on the `system_proxy` decision, one install at a time, and a failure wipes the directory and says which network path was tried (`TickTickInstallError`, credentials redacted). |
+
+### Taobao reference-software evidence and implementation status
+
+The Taobao collector and publisher are not based on one reference application.
+The reproducible reverse-engineering reports live under
+`参考软件/_逆向笔记/`; each implementation keeps unverified wire details out of
+the default path rather than inventing a compatible-looking field.
+
+| Reference | Evidence used by this project | Current implementation | Deliberate remaining gap |
+|-----------|-------------------------------|------------------------|--------------------------|
+| 一刻工具箱 | Live-page `Page.Eval` collection, ICE/`apiStack` and the `orign_price` spelling; editor DTO; item/SKU filters; worker and response fix chains; MTOP signing and observed image endpoints. | `taobao_collect/detail.py`, `collect_service.py`, `field_extractors.py`; `taobao_publish/payload_dto.py`, `filters.py`, `fixes.py`; `main_3_4/http_mtop.py`. The web publish pane exposes the full evidenced filter model. | The native Go submission format has only been partially recovered. The local channel builds its request from the live destination form. |
+| 群英会淘宝助手 | TOP SDK image classes, encrypted cookie persistence, 1:1/3:4 and SKU-image handling, automatic punish recovery, image-space and non-image-space upload strategies, and per-field sync switches. | `browser/cookie_vault.py`, `browser/taobao_slider.py`, `main_3_4/x5sec.py`, and `taobao_publish/local_images.py`; the standalone TOP client is `open_platform/taobao_top.py`. | TOP image upload is not in the local publish path without an authorized app key/session. The second upload strategy and the sync-switch UI are not claimed as complete. |
+| 店淘助手 / 小微宝 | Local channel 2, vendor cloud submission, four image-route names, picture-type separation, SKU/description binding, and per-category default attributes. | `taobao_publish/duotao_channel.py`, `xiaoweibao_channel.py`, `upload.py`, `local_images.py`, and `store_category_props_repo.py`. | Batch/media routes remain unavailable because their endpoint and response contracts were not recovered. Encrypted vendor endpoints require a locally supplied `str` key. |
+| 抖店店铺助手 | Douyin material-token/upload flow and platform SDK payloads; Pinduoduo and Taobao SDK presence in the shared commercial framework. | Standalone clients in `open_platform/douyin.py`, `pdd.py`, and `taobao_top.py`. | These adapters are not silently substituted for the Taobao local browser route and are not exposed in the collect/publish UI without credentials and an explicit integration contract. |
+
+#### Required category attributes in local publishing
+
+The attribute editor in `一刻工具箱-淘宝.exe` presents three update conditions, `始终` (`always`), `无值` (`empty`) and `包含` (`has`). The option list appears around byte offset 15601260 in the inspected build. Each rule carries the attribute name, replacement value, condition and optional comparison text. The local store/category defaults cover the `无值` case. The 群英会 findings identify `IsSyncGoodsProp` for syncing product properties and `UseJdCompleteAttribute` for JD. The 抖店 SDK exposes a leaf category's `required` flags and `options`. These findings establish no fixed Taobao fallback values for either program.
+
+For `local` and `duotao`, a per-publish edit takes precedence over the collected property. A blank property can use the saved default for the destination store and category. Conflicting source values and stale default options are reported for correction. The correction panel merges the fields the operator saves into that store/category and preserves multi-select option labels on retry.
 
 ### Shutdown cleanup — reaping task agents
 
@@ -99,6 +130,9 @@ SQLAlchemy 2.0 ORM models. All extend `Base` from `app/database.py`.
 | `ApiToken` | `api_tokens` | Personal API tokens (`vst_…`) for external agents: SHA-256 `token_hash` only (plaintext returned once at mint), owner FK to `users`, display `prefix`, `expires_at` (null = never), soft `revoked_at`, throttled `last_used_at`. Deleting a user deletes their tokens. |
 | `Store` | `stores` | E-commerce stores with browser config |
 | `BrowserSession` | `browser_sessions` | Active browser sessions per store |
+| `Main34Item`, `Main34Candidate`, `Main34Writeback` | `main_3_4_items`, `main_3_4_candidates`, `main_3_4_writebacks` | Workbench inventory and slot occupancy, candidate and review history, and publish/readback evidence. |
+| `CollectedItem`, `PublishRecord` | `collected_items`, `publish_records` | Source product details and per-target-store publishing history. |
+| `StoreCategoryProps` | `store_category_props` | Per store + category defaults for required publish-page attributes, unique on `(store_id, category_id)`; applied only where the collected item has no value. |
 | `Task` | `tasks` | Units of work created by users |
 | `AdTaskDeclaration` | `ad_task_declarations` | What an ad-task phase committed to before working: append-only rows (`seq`, `kind`, `scope`, `user_turn`) from the `vibe_seller_declare_ad_task` tool — see [api.md § tasks](api.md#taskspy--task-management) |
 | `ReportRunDeclaration` | `report_run_declarations` | What a task committed to delivering before downloading: append-only rows (`seq`, `month`) from the `vibe_seller_declare_report_run` tool. The only trigger the monthly deliverable check has — see [subsystems.md § Report-run declarations](subsystems.md#report-run-declarations) |
@@ -500,7 +534,7 @@ Browser lifecycle (see docs/browser.md § Browser Lifecycle):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `VIBE_BROWSER_IDLE_S` | `300` | Idle window before a browser with no live task is terminated. `0` = never |
+| `VIBE_BROWSER_IDLE_S` | `300` | Idle window before an eligible browser with no live task is terminated. Managed Taobao/Tmall main browsers are exempt. `0` = never |
 | `VIBE_TAB_CAP` | `12` | Max tabs one task may keep open; oldest closed beyond it. `0` = unbounded |
 | `VIBE_BROWSER_RELAUNCH_MAX` | `3` | Dead-mux full-env relaunches allowed per store per window before `start_session` refuses. `0` = unbounded |
 | `VIBE_BROWSER_RELAUNCH_WINDOW_S` | `600` | Sliding window for the relaunch budget above. `0` = unbounded |
@@ -532,7 +566,7 @@ Setting both `LOG_MAX_BYTES=0` and `LOG_ROTATE_DAYS=0` disables rotation
 
 ## Configuration
 
-All config in `config.py`. Key settings:
+Core settings in `config.py`:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -540,6 +574,65 @@ All config in `config.py`. Key settings:
 | `SECRET_KEY` | Auto-generated | JWT signing key (env: `SECRET_KEY`) |
 | `LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Use `./start.sh --dev` to set `DEBUG` + `AGENT_DEBUG=1` |
 | `CORS_ORIGINS` | frontend dev/prod + localhost URLs | The single source of the browser origins this server answers as CORS-allowed — used by `CORSMiddleware` in `main.py` AND by the hosted MCP endpoint's cross-site guard (`app/agent_mcp/router.py`), so the two can never disagree. |
+
+### Taobao-family browser and workbench
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CAPTCHA_AUTO_SOLVE` | `false` | Runtime mirror of the admin setting `captcha_auto_solve` (Settings → General). The server sets it from the saved setting on startup and updates it on save. Only `true` enables the automatic slider helper where it is called. |
+| `VIBE_COOKIE_VAULT_KEY` | Unset | Cookie vault master key on hosts other than Windows/macOS: 32 bytes encoded as hex or Base64. Windows uses DPAPI and macOS uses Keychain instead. There is no plaintext backup fallback. |
+| `VIBE_MAIN_3_4_WRITEBACK_CHANNEL` | HTTP path | Setting `cdp` selects the browser writeback contract. An unavailable session/transport or failed gate can still require manual upload or verification. |
+| `VIBE_MAIN_3_4_BATCH_CONCURRENCY` | `5` | Shared limit on active batch item workers. Each batch starts at most five workers. |
+| `VIBE_MAIN_3_4_GEN_CONCURRENCY` | `25` | Shared limit on concurrent Magpie workbench generation calls. |
+| `VIBE_MAIN_3_4_REVIEW_CONCURRENCY` | `8` | Shared limit on concurrent Magpie workbench review calls. |
+| `MAGPIE_REVIEW_MODEL` | `vision.json` `review_model`, then the built-in default | Workbench review model when no explicit model is selected. `review_model` in the file is not a field of `PUT /api/vision/config`. |
+
+The concurrency limits accept positive integers. The browser idle threshold
+(`VIBE_BROWSER_IDLE_S`) is documented in [Browser Management](browser.md).
+
+### Collection and publication
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TAOBAO_COLLECT_DSL_DIR` | Unset | Optional external collection recipes directory in addition to bundled recipes. An explicit `recipes_dir` request argument takes precedence. |
+| `VIBE_RELAY_BASE`, `VIBE_RELAY_SESSION`, `VIBE_RELAY_PROVIDER` | Base and session unset; provider `yike` | Cloud publish relay settings when the request does not supply both `relay_base` and `relay_session`. |
+| `VIBE_XWB_BASE` | Built-in Xiaoweibao endpoint | Xiaoweibao base URL when the request omits `xwb_base`. |
+| `VIBE_XWB_STR_KEY_FILE` | Unset | Optional path to a local (outside the repo) key file with `key=` and optional `iv=` lines; enables the encrypted `str` endpoints of the Xiaoweibao channel. Absent or malformed file keeps the channel's honest refusal. |
+| `UPLOAD_MIN_INTERVAL_S` | `5` | Minimum interval between starts in a publish `UploadGate`. |
+| `UPLOAD_CHALLENGE_COOLDOWN_S` | `900` | Upload cooldown after a verification challenge. |
+| `UPLOAD_FAILURE_COOLDOWN_S` | `60` | Upload cooldown after an ordinary failure. |
+
+The standalone official gateway clients also read `VIBE_TOP_APP_KEY`,
+`VIBE_TOP_APP_SECRET`, `VIBE_TOP_SESSION`; `VIBE_PDD_CLIENT_ID`,
+`VIBE_PDD_CLIENT_SECRET`, `VIBE_PDD_ACCESS_TOKEN`; and `VIBE_DOUYIN_APP_KEY`,
+`VIBE_DOUYIN_APP_SECRET`, `VIBE_DOUYIN_ACCESS_TOKEN`. With a session factory,
+`open_platform/credentials.py::resolve` fills missing values from the
+read-only `open_platform_<platform>_<field>` settings rows. See
+[Open platform adapters](open-platforms.md).
+
+### AI sessions and image services
+
+`ai/claude_backend_manager.py` honors a profile's explicit `backend`
+(`claude`, `kimi`, or `direct`). In `auto` mode it uses Claude if available;
+otherwise, a profile with a model endpoint and credential takes the direct
+path before the Kimi CLI fallback. `KIMI_CLI_BIN` overrides Kimi executable
+discovery when it names a runnable executable. The Kimi session reads
+`KIMI_MODEL` then `ANTHROPIC_MODEL` from its launch environment unless a
+per-run model overrides them.
+
+The direct backend uses profile settings, not the image-provider credentials.
+The profile's `api_format` (`auto`, `anthropic`, or `openai`) selects the model
+protocol; `auto` starts with Anthropic. The endpoint uses the profile
+`env` values `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` with
+`ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, or `OPENAI_BASE_URL` /
+`OPENAI_MODEL` with `OPENAI_API_KEY`. `API_TIMEOUT_MS` supplies the request
+timeout (default `3000000` ms).
+
+In contrast, `KIE_API_KEY`, `MAGPIE_API_KEY`, and `MAGPIE_BASE_URL` override
+values in `vision.json` for image generation. The Magpie key and HTTPS base
+URL are also used by the workbench's AI image generation and vision review.
+`VISION_FAKE` switches image generation to offline test output for `1`,
+`true`, or `yes`. See [Vision configuration](vision.md#config--secret).
 
 ## Database
 

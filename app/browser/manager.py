@@ -765,6 +765,18 @@ class BrowserManager(ExternalBrowserMixin):
         info = self._active_sessions.get(store_id)
         return info.browser if info else None
 
+    def get_context(self, store_id: str):
+        """Get the live Playwright BrowserContext for a store, if any.
+
+        A persistent-context launch (``ChromeBackend``) exposes its context
+        directly; callers that need a page in the store's own browser — the
+        HTTP writeback upload borrows its JavaScript context so the request
+        carries the browser fingerprint — use this instead of walking
+        ``Browser.contexts``.
+        """
+        info = self._active_sessions.get(store_id)
+        return getattr(info, 'context', None) if info else None
+
     def get_cdp_port(self, store_id: str) -> int | None:
         info = self._active_sessions.get(store_id)
         if info is not None:

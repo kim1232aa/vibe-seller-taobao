@@ -59,6 +59,8 @@ export interface SubmitCreateTaskInput {
   files: PendingFile[]
   platform?: string
   country?: string
+  profileId?: string
+  model?: string | null
 }
 
 export async function submitCreateTask(
@@ -77,6 +79,8 @@ export async function submitCreateTask(
     plan_mode: deps.planMode,
     platform: input.platform || null,
     country: input.country || null,
+    ...(input.profileId ? { profile_id: input.profileId } : {}),
+    ...(input.model ? { model: input.model } : {}),
     defer_start: hasFiles,
   })
 

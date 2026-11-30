@@ -12,9 +12,11 @@ password is submitted, and this module is that sequence unchanged:
    "account or password is wrong" apart from "a human is needed".
 
 The puzzle / click-select / SMS challenge is never answered here: it is
-detected and handed back to the human with a login hint. ``solve_drag=False``
-turns the automated drag off for one call -- detection and the hand-off still
-work, and not a single mouse event leaves this module.
+detected and handed back to the human with a login hint. ``solve_drag=None``
+(the default) reads :func:`app.utils.captcha.is_captcha_auto_solve_enabled`
+(which defaults to ``False`` / manual); ``solve_drag=False`` always turns the
+automated drag off -- detection and the hand-off still work, and not a single
+mouse event leaves this module.
 
 The drag lives in :mod:`app.browser.taobao_slider` (the faithful port of
 ``lib/slider.mjs``), the same two-layer split as the reference project.
@@ -37,6 +39,7 @@ from app.browser.taobao_slider import (
     probe_captcha,
     solve_slider,
 )
+from app.utils.captcha import is_captcha_auto_solve_enabled
 
 CdpSend = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 Sleep = Callable[[float], Awaitable[None]]
@@ -574,7 +577,7 @@ async def complete_login(
     targets: Iterable[_FrameTarget],
     hints: Iterable[str] = (),
     frame_id: str = '',
-    solve_drag: bool = True,
+    solve_drag: bool | None = None,
     settle_ms: float = SETTLE_MS,
     sleep: Sleep | None = None,
     recheck: Callable[[], Awaitable[Any]] | None = None,
@@ -592,8 +595,13 @@ async def complete_login(
     shows up as a selector with no matching page text.
     """
     pause = sleep or _sleep_ms
-    slider = await _await_slider(targets, solve_drag=solve_drag, sleep=pause)
-    if not solve_drag and slider.found:
+    effective_drag = (
+        is_captcha_auto_solve_enabled() if solve_drag is None else solve_drag
+    )
+    slider = await _await_slider(
+        targets, solve_drag=effective_drag, sleep=pause
+    )
+    if not effective_drag and slider.found:
         return LoginOutcome(
             logged_in=False,
             evidence='none',
@@ -691,7 +699,7 @@ async def complete_login_on_page(
     classify: Callable[[str | None], str | None],
     recheck: Callable[[], Awaitable[Any]] | None = None,
     frame_id: str = '',
-    solve_drag: bool = True,
+    solve_drag: bool | None = None,
     settle_ms: float = SETTLE_MS,
     sleep: Sleep | None = None,
 ) -> LoginOutcome | None:

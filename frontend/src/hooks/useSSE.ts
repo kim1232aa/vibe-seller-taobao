@@ -7,6 +7,7 @@ import { patchById } from '../lib/patchById'
 import { NOTICE_ROLE, parseNotice } from '../lib/notice'
 import { ATTENTION_EVENT } from './useScheduleAttention'
 import { addLiveResult, refreshLatestResult } from '../lib/conversation'
+import { publishBatchProgress, setBatchSseConnected } from '../components/mainImageWorkbench/batchLiveProgress'
 
 /** Finalize any streaming thinking block — set isStreaming to false. */
 function _finalizeThinking(items: ConversationItem[]): ConversationItem[] {
@@ -94,10 +95,16 @@ export function useSSE({
 
   useEffect(() => {
     const es = new EventSource('/api/sse')
+    es.addEventListener?.('open', () => setBatchSseConnected(true))
+    es.addEventListener?.('error', () => setBatchSseConnected(false))
     es.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data)
         if (data.type === 'ping') return
+        if (data.type === 'main_3_4_batch_progress') {
+          if (typeof data.job_id === 'string') publishBatchProgress(data.job_id)
+          return
+        }
         if (data.type === 'task_created' && data.task) {
           // Live update for tasks created in another tab/by another
           // user.  Only insert into the list the user is currently
@@ -678,7 +685,10 @@ export function useSSE({
         }
       } catch { /* ignore */ }
     }
-    return () => es.close()
+    return () => {
+      es.close()
+      setBatchSseConnected(false)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appView])
 }

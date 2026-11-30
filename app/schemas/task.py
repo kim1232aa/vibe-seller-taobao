@@ -1,9 +1,25 @@
-from pydantic import BaseModel, ConfigDict
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from app.text_utils import SafeStr
 
+TaskModelId = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        max_length=200,
+        pattern=r'^[A-Za-z0-9][A-Za-z0-9_./:@+\-]*(\[[A-Za-z0-9]+\])?$',
+    ),
+]
 
-class TaskCreate(BaseModel):
+
+class TaskAISelection(BaseModel):
+    profile_id: str | None = None
+    model: TaskModelId | None = None
+
+
+class TaskCreate(TaskAISelection):
     store_id: str | None = None
     parent_task_id: str | None = None
     # Optional: a blank title is derived from the description and then
@@ -14,7 +30,6 @@ class TaskCreate(BaseModel):
     platform: str | None = None
     country: str | None = None
     plan_mode: bool | None = None
-    profile_id: str | None = None
     schedule_id: str | None = None
     # When true, create the task PENDING but do NOT auto-start it — the
     # client uploads attachments into the workspace first, then POSTs
@@ -53,6 +68,7 @@ class TaskResponse(BaseModel):
     # that has a schedule_id set (normally auto-approved fires).
     is_plan_only: bool = False
     ai_profile_id: str | None
+    ai_model: str | None = None
     session_id: str | None = None
     # Live usage meter (app/task_usage.py). Pushed during a run as the
     # ``task_usage`` SSE event with the same field names.

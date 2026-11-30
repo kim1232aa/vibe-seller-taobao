@@ -17,6 +17,9 @@ Sweep rule, per browser, both conditions required:
   timestamp also captures target events from a HUMAN using the window,
   so a browser being browsed by hand is not yanked away.
 
+Managed Taobao and Tmall main browsers are exempt: an idle task queue
+must not close a seller's signed-in window. Explicit stops still work.
+
 Termination reuses the existing per-store-safe paths
 (``browser_manager.stop_session`` — which now really stops a Ziniao
 env via stopBrowser — and ``aux_browser.stop_aux``), so the shared
@@ -36,6 +39,7 @@ from sqlalchemy import select
 
 from app.browser import aux_browser
 from app.browser.base import BrowserSessionInfo
+from app.browser.external_cdp import is_taobao_store
 from app.browser.manager import WEB_BROWSER_SLUG, browser_manager
 from app.database import async_session
 from app.env_options import Options
@@ -100,8 +104,10 @@ async def _stop_web() -> None:
 
 
 async def sweep_idle_browsers() -> int:
-    """Stop every browser with no live task and an idle mux. Returns
-    the number of browsers stopped."""
+    """Stop eligible browsers with no live task and an idle mux.
+
+    Return the number of browsers stopped.
+    """
     idle_s = Options.BROWSER_IDLE_S.get_float()
     if idle_s <= 0:
         return 0
@@ -134,7 +140,7 @@ async def sweep_idle_browsers() -> int:
             continue
         async with async_session() as db:
             store = await db.get(Store, key)
-            if store is None:
+            if store is None or is_taobao_store(store):
                 continue
             try:
                 await browser_manager.stop_session(store, db)

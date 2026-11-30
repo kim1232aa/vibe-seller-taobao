@@ -53,6 +53,10 @@ class Main34Item(Base):
     )
     # JSON list of 5 per-slot occupancy records from all_sucai DOM scan.
     slot_occupancy: Mapped[str | None] = mapped_column(SafeText, nullable=True)
+    # Shelf state from Qianniu tabs ('on_sale', 'in_stock', 'delisted') or None.
+    shelf_status: Mapped[str | None] = mapped_column(
+        String, nullable=True, index=True
+    )
     status: Mapped[str] = mapped_column(
         String, nullable=False, default='unscanned', index=True
     )
@@ -103,6 +107,9 @@ class Main34Candidate(Base):
     generation_note: Mapped[str | None] = mapped_column(SafeText, nullable=True)
     risk: Mapped[str | None] = mapped_column(String, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    target_aspect: Mapped[str] = mapped_column(
+        String, nullable=False, default='3:4'
+    )
     # JSON list of reference image URLs or workspace paths.
     reference_images: Mapped[str] = mapped_column(
         SafeText, nullable=False, default='[]'

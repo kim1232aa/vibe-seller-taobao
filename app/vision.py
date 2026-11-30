@@ -551,8 +551,9 @@ async def generate_image(
     aspect_ratio: str | None = None,
     provider: str | None = None,
     client: httpx.AsyncClient | None = None,
+    magpie_edit_references: bool = False,
 ) -> bytes:
-    """Generate one image. Magpie sends size+aspect_ratio; pixels are checked."""
+    """Generate one image and verify its measured aspect ratio."""
     ratio = (aspect_ratio or '').strip() or None
     backend = resolve_provider(provider, model)
     check_pixels = bool(ratio) and ratio.lower() != 'auto'
@@ -571,6 +572,7 @@ async def generate_image(
             reference_images=reference_images,
             task_dir=task_dir,
             client=client,
+            edit_references=magpie_edit_references,
         )
     else:
         png = await _generate_kie(
@@ -594,6 +596,7 @@ async def _generate_magpie(
     reference_images: list[str] | None = None,
     task_dir: Path | None = None,
     client: httpx.AsyncClient | None = None,
+    edit_references: bool = False,
 ) -> bytes:
     api_key = get_magpie_api_key()
     return await vision_magpie.generate_magpie(
@@ -606,6 +609,7 @@ async def _generate_magpie(
         reference_images=reference_images,
         task_dir=task_dir,
         client=client,
+        edit_references=edit_references,
     )
 
 

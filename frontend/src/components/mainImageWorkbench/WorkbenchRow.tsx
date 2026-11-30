@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { main34Api } from '../../api'
-import type { CandidateOut, Main34Item, WritebackPlanSlot } from '../../types'
+import type { BatchJobItem, CandidateOut, Main34Item, WritebackPlanSlot } from '../../types'
 import { HintTooltip } from './HintTooltip'
 import { WritebackPlanFilesList } from './ManualFallbackBanner'
 import { SlotStrip } from './SlotStrip'
@@ -25,17 +25,28 @@ export interface WorkbenchRowProps {
   onToggleSelect: (id: string) => void
   actionLoading: boolean
   onGenerateOrRetry: (item: Main34Item) => void
-  onRetrySlot: (item: Main34Item, slotIndex: number) => void
+  onRetrySlot: (
+    item: Main34Item,
+    slotIndex: number,
+    options?: {
+      borrowSourceSlot?: number
+      referenceSlots?: number[]
+      targetAspect?: '3:4' | '1:1'
+    },
+  ) => void
+  onResetItem: (item: Main34Item) => void
   onOpenTask?: (taskId: string) => void
   onViewReason: (item: Main34Item) => void
   onOpenReview: (item: Main34Item, slotIndex?: number) => void
   onOpenLightbox: (item: Main34Item, slotIndex: number) => void
   onWriteback: (item: Main34Item) => void
   onReadback: (item: Main34Item) => void
+  onUnlockReadback?: (item: Main34Item) => void
   onViewEvidence: (item: Main34Item) => void
   // M39: per-slot local upload layer (optional so M36-only callers keep working).
   onItemUpdated?: (item: Main34Item) => void
-  precheckFile?: (file: File) => Promise<LocalPrecheckResult>
+  precheckFile?: (file: File, targetAspect?: '1:1' | '3:4') => Promise<LocalPrecheckResult>
+  batchItemProgress?: BatchJobItem
 }
 
 function BusySpinner() {
@@ -47,6 +58,43 @@ function BusySpinner() {
   )
 }
 
+// An item may legitimately sit in "generating" while its slots are made
+// one after another, so the reset button waits until no live job could
+// still own it. Must match RESET_MIN_AGE_S on the server, which refuses a
+// reset before this age; keeping them equal means the button appears at
+// the very moment the server starts accepting it.
+export const STUCK_RESET_AFTER_MS = 25 * 60 * 1000
+
+function ResetButton({ onClick, busy }: { onClick: () => void; busy: boolean }) {
+  const { t } = useTranslation()
+  return (
+    <button
+      type="button"
+      data-testid="item-reset-button"
+      title={t(
+        'mainImageWorkbench.actions.resetStuckHint',
+        '这件商品长时间没有进展，重置后可以重新生成',
+      )}
+      onClick={onClick}
+      disabled={busy}
+      className="px-2.5 py-1 text-xs font-medium bg-amber-50 text-amber-700 border border-amber-300 rounded hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap"
+    >
+      {t('mainImageWorkbench.actions.resetStuck', '重置')}
+    </button>
+  )
+}
+
+// Re-evaluates "how long has it been stuck" once a minute so the reset
+// button appears on its own without a reload.
+function useNowEveryMinute(): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000)
+    return () => window.clearInterval(id)
+  }, [])
+  return now
+}
+
 export function WorkbenchRow({
   item,
   storeId,
@@ -56,15 +104,18 @@ export function WorkbenchRow({
   actionLoading,
   onGenerateOrRetry,
   onRetrySlot,
+  onResetItem,
   onOpenTask,
   onViewReason,
   onOpenReview,
   onOpenLightbox,
   onWriteback,
   onReadback,
+  onUnlockReadback,
   onViewEvidence,
   onItemUpdated,
   precheckFile,
+  batchItemProgress,
 }: WorkbenchRowProps) {
   const { t } = useTranslation()
   const [localOverride, setLocalOverride] = useState<{
@@ -77,6 +128,14 @@ export function WorkbenchRow({
   const isHumanRequired = effectiveItem.latest_writeback?.gate_resolution === 'human_required'
   const taskId = candidate?.task_id
   const isBusy = actionLoading
+
+  // A reset is only meaningful for an item nothing is driving any more.
+  const nowMinute = useNowEveryMinute()
+  const stuckMs = nowMinute - Date.parse(effectiveItem.updated_at)
+  const showReset =
+    (effectiveItem.status === 'generating' || effectiveItem.status === 'ai_reviewing') &&
+    Number.isFinite(stuckMs) &&
+    stuckMs >= STUCK_RESET_AFTER_MS
 
   const summary = useMemo(() => computeSlotSummary(effectiveItem), [effectiveItem])
   const slots = summary.slots
@@ -115,23 +174,29 @@ export function WorkbenchRow({
     slotIndex: number,
     file: File,
     onProgress: (percent: number) => void,
+    options?: { targetAspect?: '1:1' | '3:4'; referenceSlots?: number[] },
   ): Promise<CandidateOut> => {
     const uploaded = await main34Api.uploadSlotImage(
-      storeId, targetItem.item_id, slotIndex, file, { onProgress },
+      storeId, targetItem.item_id, slotIndex, file, { ...options, onProgress },
     )
     commitItemUpdate(applyUploadedCandidateToItem(latestItemRef.current, slotIndex, uploaded))
     return uploaded
   }
 
-  const handleWithdrawSlot = async (targetItem: Main34Item, slotIndex: number) => {
-    const updated = await main34Api.withdrawSlotCandidate(storeId, targetItem.item_id, slotIndex)
+  const handleWithdrawSlot = async (
+    targetItem: Main34Item, slotIndex: number, aspect?: '1:1' | '3:4',
+  ) => {
+    const updated = aspect
+      ? await main34Api.withdrawSlotCandidate(storeId, targetItem.item_id, slotIndex, aspect)
+      : await main34Api.withdrawSlotCandidate(storeId, targetItem.item_id, slotIndex)
     if (updated) commitItemUpdate(updated)
   }
 
   const handleSlotHumanReview = (decision: 'approve' | 'reject') =>
-    async (_targetItem: Main34Item, candidateId: string) => {
+    async (_targetItem: Main34Item, candidateId: string, _slotIndex: number, note?: string) => {
       const updated = await main34Api.submitHumanReview(storeId, latestItemRef.current.item_id, {
         decision,
+        note: note || undefined,
         candidate_id: candidateId,
         candidate_ids: [candidateId],
       })
@@ -256,7 +321,7 @@ export function WorkbenchRow({
       (effectiveItem.status === 'readback_failed' && !!(effectiveItem.last_error || effectiveItem.latest_writeback?.error))
 
     return (
-      <div className="flex flex-col gap-1 items-start">
+      <div className="flex flex-col gap-1 items-start min-w-0">
         <div className="flex flex-col gap-0.5 items-start">
           <HintTooltip
             text={statusDesc}
@@ -280,6 +345,20 @@ export function WorkbenchRow({
             {slotSummaryParts.join(' · ')}
           </div>
         </HintTooltip>
+
+        {batchItemProgress && (
+          <div
+            data-testid={`batch-item-progress-${effectiveItem.id}`}
+            className="text-[11px] text-indigo-700 font-medium leading-snug"
+          >
+            {t('mainImageWorkbench.batchItemSlotsProgress', {
+              produced: batchItemProgress.produced_slots ?? 0,
+              target: batchItemProgress.target_slots ?? 0,
+              reviewed: batchItemProgress.reviewed_slots ?? 0,
+              defaultValue: `生成 ${batchItemProgress.produced_slots ?? 0}/${batchItemProgress.target_slots ?? 0} 格 · 审核 ${batchItemProgress.reviewed_slots ?? 0}/${batchItemProgress.target_slots ?? 0} 格`,
+            })}
+          </div>
+        )}
 
         {effectiveItem.status === 'pending_human_review' &&
           candidate?.generation_method === 'upload' &&
@@ -336,24 +415,30 @@ export function WorkbenchRow({
         )}
 
         {effectiveItem.status === 'generating' && (
-          taskId ? (
-            <button
-              type="button"
-              onClick={() => onOpenTask?.(taskId)}
-              className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200 whitespace-nowrap"
-            >
-              {t('mainImageWorkbench.actions.viewTask', '查看任务')}
-            </button>
-          ) : (
-            <span className="text-xs text-blue-600 animate-pulse whitespace-nowrap">{t('mainImageWorkbench.status.generating', '生成中')}</span>
-          )
+          <div className="flex items-center gap-2 flex-wrap">
+            {taskId ? (
+              <button
+                type="button"
+                onClick={() => onOpenTask?.(taskId)}
+                className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200 whitespace-nowrap"
+              >
+                {t('mainImageWorkbench.actions.viewTask', '查看任务')}
+              </button>
+            ) : (
+              <span className="text-xs text-blue-600 animate-pulse whitespace-nowrap">{t('mainImageWorkbench.status.generating', '生成中')}</span>
+            )}
+            {showReset && <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} />}
+          </div>
         )}
 
         {effectiveItem.status === 'ai_reviewing' && (
-          <span className="text-xs text-indigo-600 flex items-center gap-1 whitespace-nowrap">
-            <span className="animate-spin inline-block">⟳</span>
-            {t('mainImageWorkbench.status.ai_reviewing', 'AI 审核中')}
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs text-indigo-600 flex items-center gap-1 whitespace-nowrap">
+              <span className="animate-spin inline-block">⟳</span>
+              {t('mainImageWorkbench.status.ai_reviewing', 'AI 审核中')}
+            </span>
+            {showReset && <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} />}
+          </div>
         )}
 
         {effectiveItem.status === 'ai_rejected' && (
@@ -490,10 +575,37 @@ export function WorkbenchRow({
         )}
 
         {effectiveItem.status === 'readback_checking' && (
-          <span className="text-xs text-indigo-600 flex items-center gap-1 whitespace-nowrap">
-            <span className="animate-spin inline-block">⟳</span>
-            {t('mainImageWorkbench.status.readback_checking', '回读中')}
-          </span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-xs text-indigo-600 flex items-center gap-1 whitespace-nowrap">
+              <span className="animate-spin inline-block">⟳</span>
+              {t('mainImageWorkbench.status.readback_checking', '回读中')}
+            </span>
+            <button
+              type="button"
+              data-testid="action-readback-checking-btn"
+              onClick={() => onReadback(effectiveItem)}
+              disabled={isBusy}
+              aria-busy={isBusy}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              {isBusy && <BusySpinner />}
+              {isBusy ? t('mainImageWorkbench.actions.rereading', '正在回读…') : t('mainImageWorkbench.actions.rereadback', '重新回读')}
+            </button>
+          </div>
+        )}
+
+        {onUnlockReadback && (
+          effectiveItem.status === 'readback_failed' ||
+          effectiveItem.latest_writeback?.gate_code === 'readback_mismatch_locked'
+        ) && (
+          <button
+            type="button"
+            onClick={() => onUnlockReadback(effectiveItem)}
+            disabled={isBusy}
+            className="px-2.5 py-1 text-xs font-medium bg-amber-50 text-amber-900 rounded border border-amber-200 hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap"
+          >
+            {t('mainImageWorkbench.actions.unlockReadback', '人工解锁回读')}
+          </button>
         )}
 
         {effectiveItem.status === 'readback_failed' && (
@@ -569,8 +681,30 @@ export function WorkbenchRow({
             <div className="font-medium text-gray-900 line-clamp-2 break-words leading-snug" title={effectiveItem.title}>
               {effectiveItem.title}
             </div>
-            <div className="text-[11px] text-gray-400 font-mono mt-0.5 truncate" title={effectiveItem.item_id}>
-              {t('mainImageWorkbench.table.itemId', { id: effectiveItem.item_id, defaultValue: `ID: ${effectiveItem.item_id}` })}
+            <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+              <span className="text-[11px] text-gray-400 font-mono truncate" title={effectiveItem.item_id}>
+                {t('mainImageWorkbench.table.itemId', { id: effectiveItem.item_id, defaultValue: `ID: ${effectiveItem.item_id}` })}
+              </span>
+              {effectiveItem.shelf_status && (
+                <span
+                  data-testid="shelf-status-badge"
+                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${
+                    effectiveItem.shelf_status === 'on_sale'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : effectiveItem.shelf_status === 'in_stock'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : 'bg-gray-100 text-gray-600 border border-gray-200'
+                  }`}
+                >
+                  {effectiveItem.shelf_status === 'on_sale'
+                    ? t('mainImageWorkbench.shelfStatus.on_sale', '出售中')
+                    : effectiveItem.shelf_status === 'in_stock'
+                      ? t('mainImageWorkbench.shelfStatus.in_stock', '仓库中')
+                      : effectiveItem.shelf_status === 'delisted'
+                        ? t('mainImageWorkbench.shelfStatus.delisted', '已下架')
+                        : effectiveItem.shelf_status}
+                </span>
+              )}
             </div>
             <a
               href={storePageUrl}
@@ -592,6 +726,13 @@ export function WorkbenchRow({
           slots={slots}
           busy={isBusy}
           onOpenLightbox={onOpenLightbox}
+          onRetrySlot={onRetrySlot}
+          onGenerateSlot={onRetrySlot}
+          onUploadSlot={handleUploadSlot}
+          onWithdrawSlot={handleWithdrawSlot}
+          onApproveSlot={handleSlotHumanReview('approve')}
+          onRejectSlot={handleSlotHumanReview('reject')}
+          precheckFile={precheckFile}
         />
       </td>
 

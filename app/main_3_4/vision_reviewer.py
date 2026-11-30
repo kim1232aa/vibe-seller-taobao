@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from app import vision
+from app.main_3_4.concurrency import make_loop_semaphore
 from app.main_3_4.review import (
     VISION_CHECK_KEYS,
     AIReviewVerdict,
@@ -26,7 +27,6 @@ from app.main_3_4.review import (
     parse_vision_response,
 )
 
-DEFAULT_REVIEW_MODEL = 'auto/gemini-4-hydrogen'
 # 2026-11-24 magpie /v1/chat/completions on a real 3:4 main image:
 # blind auto/deepseek-v4.1-flash prompt_tokens=127; real vision
 # auto/grok-4.6=2678 and auto/gemini-4-hydrogen=9378. Below this
@@ -35,7 +35,27 @@ IMAGE_INGEST_MIN_PROMPT_TOKENS = 500
 KNOWN_NON_VISION_MODELS = frozenset({
     'auto/glm-5.3',
     'auto/deepseek-v4.1-flash',
+    # 2026-11-26 probe on a real pair: replied "我是一个仅支持文本的模型"
+    'auto/gpt-6.1-sol',
+    'auto/gpt-6.1-terra',
 })
+# Reviewer ids that passed a 3-pair probe on 2026-11-26 (kept product
+# passed, dropped selling point rejected, mismatched pair rejected). The
+# first entry is the default.
+VERIFIED_REVIEW_MODEL_IDS: tuple[str, ...] = (
+    'auto/gemini-4-hydrogen',
+    'auto/gpt-6-astra',
+    'auto/gpt-6-luna',
+    'auto/grok-4.7',
+    'auto/qwen4-max',
+    'auto/gemini-3.8-flash',
+    'auto/kimi-k3.1-pro',
+    'auto/deepseek-v4-pro',
+    'auto/minimax-m3.1-flash',
+    'auto/doubao-seed-2.1-pro',
+    'auto/step-5-preview',
+)
+DEFAULT_REVIEW_MODEL = VERIFIED_REVIEW_MODEL_IDS[0]
 KNOWN_IDENTITY_PREFIXES: tuple[str, ...] = (
     'Gemini is developed by Google.',
     "I'm Gemini, developed by Google.",
@@ -56,12 +76,29 @@ _MIME = {
     'gif': 'image/gif',
 }
 _REQUEST_TIMEOUT_S = 120.0
+# Wall-clock ceiling for one candidate's review call, for the same reason
+# as AI_SLOT_DEADLINE_S: _REQUEST_TIMEOUT_S is per phase, not a total. A
+# timed-out review yields NEEDS_HUMAN (the image was never judged), never
+# PASS. Real two-image reviews took 5-50s on 2026-11-26.
+REVIEW_DEADLINE_S = 150.0
+DEFAULT_REVIEW_CONCURRENCY = 8
+REVIEW_CONCURRENCY_ENV = 'VIBE_MAIN_3_4_REVIEW_CONCURRENCY'
+get_review_semaphore = make_loop_semaphore(
+    REVIEW_CONCURRENCY_ENV, DEFAULT_REVIEW_CONCURRENCY
+)
 
 _JSON_SCHEMA_PROMPT = (
     'Reply with one JSON object only — no markdown, no code fences, no prose. '
-    'Keys: verdict (pass|reject|needs_human), text_seen (every readable text '
-    'string in the candidate image; [] only if there is truly none), product '
-    '(short description of the product you see; empty only if blank), '
+    'Keys: verdict (pass|reject|needs_human), '
+    'original_subject (the product(s) you see in image 1: what, how many, '
+    'style, colour, pattern; empty only if there is no reference image), '
+    'candidate_subject (the product(s) you see in the last image), '
+    'subject_same (boolean: the candidate product is the same as the '
+    'original in kind, count, style, colour and pattern), '
+    'original_text (every readable text string in the original), '
+    'candidate_text (every readable text string in the candidate), '
+    'text_same (boolean: every original string is still present and intact '
+    'in the candidate), '
     'added_elements (string array of text, badges, stickers, or items ADDED '
     'in the candidate that did not exist in the original; [] if none), '
     'corrupted_original_text (string array of original text distorted, '
@@ -71,20 +108,32 @@ _JSON_SCHEMA_PROMPT = (
     + '). If you cannot see the image(s), do not invent contents.'
 )
 
+# Consistency with the original comes first. A candidate that lost or
+# changed the product, or dropped a selling point, is rejected outright;
+# layout polish, seams and watermarks are secondary.
 _PAIR_COMPARE_PROMPT = (
-    '图 1 是原图（1:1 原主图），图 2 是 3:4 候选图。请对照图 1 审核图 2：'
-    '原图上本来就有的文字、卖点、水印、角标和元素不算违规，不得因此判 reject；'
-    '只有候选图相对原图新增或改动的才算违规。'
-    '输出中必须把「新增文字/元素」（added_elements，对应 checks.no_extra_items '
-    '与 checks.no_prohibited_overlay）和「原有文字被改坏」'
-    '（corrupted_original_text，对应 checks.text_matches_original）分开记录。'
+    '图 1 是原图（1:1 原主图），图 2 是根据图 1 生成的 3:4 候选图。'
+    '审核第一要务是候选图与原图的一致性，按以下顺序判断：'
+    '1）商品主体一致：候选图里的商品必须还是原图那一件/那几件，数量、款式、颜色、'
+    '图案、形状都相同。主体缺失、被替换、数量变化、款式或颜色改变，判 reject。'
+    '2）卖点一致：原图上的文字、标签、角标是商品卖点，必须全部保留且没有被改坏、'
+    '缺笔或变成乱码。原图文字缺失或被改坏，判 reject。'
+    '3）没有新增：候选图不得出现原图没有的文字、价格、促销语、品牌或物体；'
+    '有新增判 reject。'
+    '原图本来就有的文字、水印和角标不算新增，不得因此判 reject。'
+    '画幅从 1:1 变成 3:4、背景延展、商品位置和留白变化都正常，不算差异。'
+    '先分别写出两张图各自的商品主体和全部文字，再逐项比对，最后给结论。'
+    '原图文字保留完整、商品一致、无新增的，判 pass。'
+    '确实看不清图片或无法判断的，判 needs_human，不要猜。'
 )
 
 _SINGLE_IMAGE_PROMPT = (
-    'Inspect this generated 3:4 product main image. Separate any added '
-    'text/elements (added_elements -> no_extra_items / no_prohibited_overlay) '
-    'from damaged/garbled original text (corrupted_original_text -> '
-    'text_matches_original).'
+    'You are given one generated 3:4 product main image, with no original to '
+    'compare it against. Judge what you can actually see in it: is the '
+    'product fully in frame, undistorted, not obviously a partial view, and '
+    'free of garbled or broken text? You cannot verify consistency with the '
+    'original, so say so and never claim it. Do not invent a verdict on '
+    'anything you cannot observe.'
 )
 
 _AI_STRICT_QC_ADDENDUM = (
@@ -104,9 +153,33 @@ def build_review_prompt(
     review_input: VisionReviewInput,
     *,
     has_reference_image: bool,
+    reference_count: int = 1,
 ) -> str:
     """Assemble the single authoritative review prompt for extend & AI slots."""
-    lead = _PAIR_COMPARE_PROMPT if has_reference_image else _SINGLE_IMAGE_PROMPT
+    target_aspect = (review_input.target_aspect or '3:4').strip()
+    if not has_reference_image:
+        lead = _SINGLE_IMAGE_PROMPT
+    elif reference_count > 1 or target_aspect == '1:1':
+        ref_desc = (
+            f'前 {reference_count} 张图是原商品的 1:1 参考主图，最后一张（第 {reference_count + 1} 张）'
+            if reference_count > 1
+            else '图 1 是原图（1:1 原主图），图 2 '
+        )
+        lead = (
+            f'{ref_desc}是根据参考图新生成的 {target_aspect} 候选图。'
+            '审核第一要务是候选图与原参考图商品的一致性，按以下顺序判断：'
+            '1）商品主体一致：候选图里的商品必须还是参考图那一款商品，'
+            '款式、颜色、材质、图案、核心特征一致；改用互补新角度/构图属于正常，'
+            '但主体缺失、被替换、款式或颜色改变，判 reject。'
+            '2）文字与卖点一致：保留的原有文字、标签、角标必须清晰无乱码；'
+            '出现缺笔、畸变或乱码，判 reject。'
+            '3）没有新增：候选图不得出现参考图没有的促销语、价格、品牌或无关物体；'
+            '有新增判 reject。'
+            '先分别写出参考图和候选图各自的商品主体与文字，再比对给结论。'
+            '一致且无新增、无乱码判 pass；确实看不清判 needs_human。'
+        )
+    else:
+        lead = _PAIR_COMPARE_PROMPT
     is_strict = bool(review_input.strict_text_check) or (
         (review_input.generation_method or '').strip().lower() == 'ai'
     )
@@ -114,7 +187,7 @@ def build_review_prompt(
     if is_strict:
         parts.append(_AI_STRICT_QC_ADDENDUM)
     if review_input.slot_index is not None:
-        parts.append(f'Slot: #{review_input.slot_index}.')
+        parts.append(f'Slot: #{review_input.slot_index} ({target_aspect}).')
     parts.append(f'Title: {review_input.title}')
     return ' '.join(parts)
 
@@ -167,11 +240,38 @@ def _has_positive_observation(parsed: Mapping[str, Any]) -> bool:
     """True when the model named readable text or a product it saw."""
     if _observation_text(parsed.get('text_seen')):
         return True
-    for key in ('product', 'product_description', 'description'):
+    for key in (
+        'product',
+        'product_description',
+        'description',
+        'original_subject',
+        'candidate_subject',
+    ):
         value = parsed.get(key)
         if isinstance(value, str) and value.strip():
             return True
+    for key in ('original_text', 'candidate_text'):
+        if _observation_text(parsed.get(key)):
+            return True
     return False
+
+
+# A model that described a difference but still said PASS contradicts
+# itself. These keys describe consistency with the original, so a false
+# value is a rejection on its own.
+_CONSISTENCY_FALSE_REASONS: tuple[tuple[str, str], ...] = (
+    ('subject_same', 'subject_changed'),
+    ('text_same', 'original_text_missing_or_damaged'),
+)
+
+
+def _consistency_violations(parsed: Mapping[str, Any]) -> tuple[str, ...]:
+    """Keys the model set to false that rule out a PASS."""
+    out: list[str] = []
+    for key, reason in _CONSISTENCY_FALSE_REASONS:
+        if parsed.get(key) is False:
+            out.append(reason)
+    return tuple(out)
 
 
 def _has_rejection_evidence(parsed: Mapping[str, Any]) -> bool:
@@ -351,16 +451,24 @@ async def _as_image_url(candidate: str) -> str | None:
     return f'data:{mime};base64,{b64}'
 
 
-async def _resolve_reference_image_url(
+async def _resolve_reference_image_urls(
     reference_images: Sequence[str],
-) -> str | None:
+) -> list[str]:
+    resolved: list[str] = []
     for ref in reference_images:
         if not isinstance(ref, str) or not ref.strip():
             continue
         url = await _as_image_url(ref)
         if url:
-            return url
-    return None
+            resolved.append(url)
+    return resolved
+
+
+async def _resolve_reference_image_url(
+    reference_images: Sequence[str],
+) -> str | None:
+    urls = await _resolve_reference_image_urls(reference_images)
+    return urls[0] if urls else None
 
 
 class MagpieVisionReviewer:
@@ -425,17 +533,27 @@ class MagpieVisionReviewer:
         image_url = await _as_image_url(review_input.candidate_image_path)
         if not image_url:
             return _needs_human('image_not_found', model=model)
-        ref_url = await _resolve_reference_image_url(
+        ref_urls = await _resolve_reference_image_urls(
             review_input.reference_images
         )
+        if not ref_urls and review_input.reference_images:
+            # References were named but none could be read (unreachable CDN,
+            # http://, missing file). That is the silent downgrade this guard
+            # exists for: a review with no original cannot judge consistency,
+            # so it goes to a person with the reason instead of comparing
+            # against nothing. A caller that passes NO reference has chosen
+            # the single-image path deliberately and keeps it.
+            return _needs_human('reference_image_unavailable', model=model)
         prompt_text = build_review_prompt(
-            review_input, has_reference_image=bool(ref_url)
+            review_input,
+            has_reference_image=bool(ref_urls),
+            reference_count=len(ref_urls),
         )
-        # Fixed image order: Image 1 = original 1:1 reference, Image 2 = 3:4 candidate.
+        # Fixed image order: Images 1..N = original 1:1 reference(s), last = candidate.
         content_parts: list[dict[str, Any]] = [
             {'type': 'text', 'text': prompt_text}
         ]
-        if ref_url:
+        for ref_url in ref_urls:
             content_parts.append({
                 'type': 'image_url',
                 'image_url': {'url': ref_url},
@@ -458,9 +576,16 @@ class MagpieVisionReviewer:
             'User-Agent': MAGPIE_USER_AGENT,
         }
         try:
-            resp = await self._post(
-                f'{base}/v1/chat/completions', headers, body
-            )
+            async with get_review_semaphore():
+                resp = await asyncio.wait_for(
+                    self._post(f'{base}/v1/chat/completions', headers, body),
+                    timeout=REVIEW_DEADLINE_S,
+                )
+        except TimeoutError:
+            # wait_for's own deadline: httpx's per-phase timeout resets on
+            # every byte, so a trickling gateway could otherwise hold the
+            # slot in "ai_reviewing" indefinitely.
+            return _needs_human('timeout', model=model)
         except httpx.TimeoutException:
             return _needs_human('timeout', model=model)
         except httpx.RequestError as exc:
@@ -512,6 +637,20 @@ class MagpieVisionReviewer:
             return _needs_human(
                 'blind_empty_json',
                 model=model,
+                raw_output=content,
+            )
+        # What the model described beats what it concluded: a product or
+        # selling point it reported as changed is a rejection even when it
+        # still wrote PASS, and never a deferral to a human.
+        violations = _consistency_violations(parsed)
+        if violations and parsed_out.verdict is not AIReviewVerdict.REJECT:
+            return VisionReviewOutcome(
+                verdict=AIReviewVerdict.REJECT,
+                reasons=violations + parsed_out.reasons,
+                checks=parsed_out.checks,
+                added_elements=parsed_out.added_elements,
+                corrupted_original_text=parsed_out.corrupted_original_text,
+                model=parsed_out.model or model,
                 raw_output=content,
             )
         if parsed_out.verdict not in (

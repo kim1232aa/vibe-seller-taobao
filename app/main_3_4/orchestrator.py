@@ -11,7 +11,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
-import inspect
 import json
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
@@ -22,6 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import VIBE_SELLER_DIR
 from app.main_3_4.ai_orchestration import ai_slot
+from app.main_3_4.concurrency import (
+    ProgressCallback,
+    current_generation_progress,
+    emit_progress,
+    ordered_slot_results,
+    take_slot_window,
+)
 from app.main_3_4.generator import (
     MAX_MAIN_3_4_SLOTS,
     ExtensionMethod,
@@ -30,6 +36,11 @@ from app.main_3_4.generator import (
     candidate_filename,
     generate_main_3_4_image as generate_main_3_4_image,
 )
+from app.main_3_4.orchestrator_helpers import (
+    fetch_extra_references,
+    persist_one_slot_candidate,
+    persist_zero_usable_failure,
+)
 from app.main_3_4.repository import (
     is_supported_store,
     parse_json_list,
@@ -37,19 +48,21 @@ from app.main_3_4.repository import (
 )
 from app.main_3_4.slot_state import (
     build_reusable_candidates_by_slot,
+    format_slot_failures_error,
     parse_slot_occupancy,
     plan_generation_slots,
     select_active_candidates_by_slot,
     select_primary_candidate,
 )
 from app.main_3_4.slot_utils import (
+    candidate_target_aspect,
     clean_optional_task_id,
     effective_slot_index,
     ensure_dir_outside_repo,
     extract_extension_method_from_note,
     extract_source_url,
-    format_extend_generation_note,
     generate_slot_from_bytes,
+    invoke_source_fetcher,
     probe_existing_candidate,
     resolve_now_iso,
     resolve_orchestrator_output_dir,
@@ -60,7 +73,6 @@ from app.main_3_4.state import (
     WorkbenchItemStatus,
     start_generation,
     submit_for_ai_review,
-    transition,
 )
 from app.models.main_3_4 import Main34Candidate, Main34Item
 from app.models.store import Store
@@ -77,6 +89,8 @@ _RETRYABLE_STATUSES = frozenset({
 _RESUME_MISSING_STATUSES = frozenset({
     WorkbenchItemStatus.AI_REVIEWING,
     WorkbenchItemStatus.PENDING_HUMAN_REVIEW,
+    WorkbenchItemStatus.PENDING_WRITEBACK,
+    WorkbenchItemStatus.DONE,
 })
 _FATAL_GEN_REASONS = frozenset({
     GenerationFailureReason.OUTPUT_DIR_INSIDE_REPO,
@@ -133,6 +147,8 @@ class ProducedCandidate(BaseModel):
     slot_index: int
     source_index: int
     source_url: str
+    reference_urls: tuple[str, ...] = ()
+    target_aspect: str = '3:4'
     image_path: Path
     filename: str
     width: int
@@ -220,49 +236,20 @@ def _map_gen_reason(
 
 
 def _slot_failure(
-    slot: int, url: str | None, reason: OrchestrationFailureReason, detail: str
+    slot: int,
+    url: str | None,
+    reason: OrchestrationFailureReason,
+    detail: str,
+    *,
+    source_index: int | None = None,
 ) -> SlotFailure:
     return SlotFailure(
         slot_index=slot,
-        source_index=slot - 1,
+        source_index=slot - 1 if source_index is None else source_index,
         source_url=url,
         reason=reason,
         detail=detail,
     )
-
-
-def _format_failures_error(
-    prefix: str,
-    *,
-    produced: int,
-    attempted: int,
-    failures: Sequence[SlotFailure],
-) -> str:
-    details = '; '.join(
-        f'slot {f.slot_index} (source[{f.source_index}]): '
-        f'{f.reason.value}: {f.detail}'
-        for f in failures
-    )
-    return f'{prefix} ({produced}/{attempted} produced): {details}'
-
-
-async def _invoke_fetcher(fetcher: FetcherLike, url: str) -> bytes:
-    fetch_attr = getattr(fetcher, 'fetch', None)
-    if callable(fetch_attr):
-        result = fetch_attr(url)
-    elif callable(fetcher):
-        result = fetcher(url)
-    else:
-        raise TypeError('fetcher must be callable or define fetch(url)')
-    if inspect.isawaitable(result):
-        result = await result
-    if isinstance(result, (bytearray, memoryview)):
-        return bytes(result)
-    if not isinstance(result, bytes):
-        raise TypeError(
-            f'fetcher must return bytes, got {type(result).__name__}'
-        )
-    return result
 
 
 def _enter_generation_snapshot(
@@ -316,37 +303,18 @@ async def _persist_zero_usable_failure(
     prefix: str,
     now_iso: str,
 ) -> None:
-    detail = (
-        _format_failures_error(
-            prefix, produced=0, attempted=attempted_count, failures=failures
-        )
-        if failures
-        else f'{prefix}: item {item.item_id!r} has 0 eligible slots to generate'
-    )
-    if snap.status in (
-        WorkbenchItemStatus.MISSING_3_4,
-        *_RETRYABLE_STATUSES,
-        *_RESUME_MISSING_STATUSES,
-    ):
-        target_status = snap.status
-    else:
-        base = (
-            snap
-            if snap.status == WorkbenchItemStatus.GENERATING
-            else start_generation(snap, automatic=False)
-        )
-        target_status = transition(base, WorkbenchItemStatus.MISSING_3_4).status
-    item.status = target_status.value
-    item.last_error = detail
-    item.updated_at = now_iso
-    await db.commit()
-    await db.refresh(item)
-    raise OrchestrationError(
+    await persist_zero_usable_failure(
+        db,
+        item,
+        snap,
+        attempted_count,
+        failures,
         reason,
-        detail,
-        item_id=item.item_id,
-        status=target_status,
-        failed_slots=failures,
+        prefix,
+        now_iso,
+        retryable_statuses=_RETRYABLE_STATUSES,
+        resume_missing_statuses=_RESUME_MISSING_STATUSES,
+        error_cls=OrchestrationError,
     )
 
 
@@ -358,36 +326,43 @@ async def _process_source_slot(
     fetcher: FetcherLike,
     reusable_by_slot: Mapping[int, Main34Candidate],
     *,
+    source_index: int | None = None,
+    extra_reference_entries: Sequence[Any] = (),
+    target_aspect: str = '3:4',
     forced_method: ExtensionMethod | None,
     prev_method: ExtensionMethod | None,
     slot_retry_count: int,
 ) -> ProducedCandidate | SlotFailure:
+    src_idx = slot_index - 1 if source_index is None else source_index
+
+    def fail(
+        url: str | None, reason: OrchestrationFailureReason, detail: str
+    ) -> SlotFailure:
+        return _slot_failure(
+            slot_index, url, reason, detail, source_index=src_idx
+        )
+
     source_url = extract_source_url(raw_entry)
     if source_url is None:
-        return _slot_failure(
-            slot_index,
-            None,
-            _R.INVALID_SOURCE_ENTRY,
-            'Source entry missing URL',
-        )
+        return fail(None, _R.INVALID_SOURCE_ENTRY, 'Source entry missing URL')
     expected_name = candidate_filename(item_id, slot_index)
-    expected_path = cfg.target_dir / expected_name
     expected_ref = json.dumps([source_url], ensure_ascii=False)
     existing = reusable_by_slot.get(slot_index)
-    if (
-        existing is not None
-        and existing.reference_images == expected_ref
-        and Path(existing.image_path) == expected_path
-    ):
-        probed = await asyncio.to_thread(
-            probe_existing_candidate, expected_path
+    if existing is not None and existing.reference_images == expected_ref:
+        expected_path = Path(existing.image_path)
+        probed = (
+            await asyncio.to_thread(
+                probe_existing_candidate, expected_path, output_root=cfg.target_dir
+            )
+            if expected_path.name == expected_name
+            else None
         )
         if probed is not None:
             w, h, size_bytes = probed
             return ProducedCandidate(
                 candidate_id=existing.candidate_id,
                 slot_index=slot_index,
-                source_index=slot_index - 1,
+                source_index=src_idx,
                 source_url=source_url,
                 image_path=expected_path,
                 filename=expected_name,
@@ -402,20 +377,47 @@ async def _process_source_slot(
             )
 
     try:
-        raw_bytes = await _invoke_fetcher(fetcher, source_url)
+        raw_bytes = await invoke_source_fetcher(fetcher, source_url)
     except Exception as exc:
         detail = str(exc).strip() or type(exc).__name__
-        return _slot_failure(slot_index, source_url, _R.FETCH_FAILED, detail)
+        return fail(source_url, _R.FETCH_FAILED, detail)
     if not raw_bytes:
-        return _slot_failure(
-            slot_index,
-            source_url,
-            _R.EMPTY_SOURCE_BYTES,
-            'Fetcher returned 0 bytes',
+        return fail(
+            source_url, _R.EMPTY_SOURCE_BYTES, 'Fetcher returned 0 bytes'
         )
 
-    if out := await ai_slot(slot_index, raw_bytes, item_id, source_url, cfg):
+    extra_urls: list[str] = []
+    extra_bytes: list[bytes] = []
+    if extra_reference_entries:
+        fetched = await fetch_extra_references(
+            extra_reference_entries,
+            fetcher,
+            primary_url=source_url,
+            fail_fn=fail,
+            reasons=_R,
+        )
+        if isinstance(fetched, SlotFailure):
+            return fetched
+        extra_urls, extra_bytes = fetched
+
+    if out := await ai_slot(
+        slot_index,
+        raw_bytes,
+        item_id,
+        source_url,
+        cfg,
+        source_index=src_idx,
+        extra_reference_bytes=extra_bytes,
+        extra_reference_urls=extra_urls,
+        target_aspect=target_aspect,
+    ):
         return out
+    if target_aspect == '1:1':
+        return fail(
+            source_url,
+            _R.INVALID_REQUEST,
+            'target_aspect=1:1 requires AI generation',
+        )
     try:
         gen_res = await asyncio.to_thread(
             generate_slot_from_bytes,
@@ -430,7 +432,7 @@ async def _process_source_slot(
         mapped = _map_gen_reason(exc.reason)
         if exc.reason in _FATAL_GEN_REASONS:
             raise OrchestrationError(mapped, exc.detail, item_id=item_id)
-        return _slot_failure(slot_index, source_url, mapped, exc.detail)
+        return fail(source_url, mapped, exc.detail)
 
     switched = (
         prev_method
@@ -439,7 +441,7 @@ async def _process_source_slot(
     )
     return ProducedCandidate(
         slot_index=slot_index,
-        source_index=slot_index - 1,
+        source_index=src_idx,
         source_url=source_url,
         image_path=gen_res.output_path,
         filename=gen_res.filename,
@@ -526,38 +528,9 @@ async def _persist_one_slot_candidate(
     reusable_by_slot: Mapping[int, Main34Candidate],
     cfg: _RunConfig,
 ) -> ProducedCandidate:
-    existing = reusable_by_slot.get(prod.slot_index)
-    if existing is not None and prod.reused_existing:
-        if existing.slot_index is None:
-            existing.slot_index = prod.slot_index
-            await db.commit()
-            await db.refresh(existing)
-        return prod.model_copy(update={'candidate_id': existing.candidate_id})
-
-    method = prod.method or ExtensionMethod.FLAT_GRADIENT
-    note = format_extend_generation_note(
-        method, switched_from=prod.switched_from, retry_count=prod.retry_count
+    return await persist_one_slot_candidate(
+        db, item, prod, reusable_by_slot, cfg
     )
-    cand = Main34Candidate(
-        workbench_item_id=item.id,
-        store_id=item.store_id,
-        item_id=item.item_id,
-        slot_index=prod.slot_index,
-        task_id=cfg.task_id,
-        image_path=str(prod.image_path),
-        prompt_version=cfg.prompt_version,
-        model=cfg.model,
-        generation_method='extend',
-        generation_note=note,
-        risk='none',
-        retry_count=prod.retry_count,
-        reference_images=json.dumps([prod.source_url], ensure_ascii=False),
-        created_at=cfg.now_iso,
-    )
-    db.add(cand)
-    await db.commit()
-    await db.refresh(cand)
-    return prod.model_copy(update={'candidate_id': cand.candidate_id})
 
 
 async def generate_candidates_for_item(
@@ -578,9 +551,15 @@ async def generate_candidates_for_item(
     prompt_version: str = 'v1',
     model: str = '',
     target_slots: Sequence[int] | None = None,
+    borrow_source_slot: int | None = None,
+    slot_borrow_sources: Mapping[int, int] | None = None,
+    reference_slots: Sequence[int] | None = None,
+    slot_reference_slots: Mapping[int, Sequence[int]] | None = None,
+    target_aspect: str | None = None,
     slot_method_overrides: Mapping[int, ExtensionMethod] | None = None,
     slot_retry_counts: Mapping[int, int] | None = None,
     resume_missing_slots: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> OrchestrationResult:
     """Orchestrate per-slot 1:1 fetch -> zero-edit 3:4 generation -> DB."""
     if fetcher is None:
@@ -641,12 +620,18 @@ async def generate_candidates_for_item(
     )
     raw_sources = parse_json_list(item.source_images)
     occupancy = parse_slot_occupancy(item.slot_occupancy)
+    resolved_aspect = (target_aspect or '3:4').strip()
     try:
         planned_slots = plan_generation_slots(
             raw_sources,
             occupancy,
             max_candidates=max_candidates,
             target_slots=target_slots,
+            borrow_source_slot=borrow_source_slot,
+            inherited_borrow_sources=slot_borrow_sources,
+            reference_slots=reference_slots,
+            slot_reference_slots=slot_reference_slots,
+            target_aspect=resolved_aspect,
         )
     except ValueError as exc:
         raise OrchestrationError(
@@ -678,6 +663,7 @@ async def generate_candidates_for_item(
         effective_slot_index(c): c
         for c in select_active_candidates_by_slot(all_rows)
         if effective_slot_index(c) is not None
+        and candidate_target_aspect(c) == resolved_aspect
     }
     productions: list[ProducedCandidate] = []
     failures: list[SlotFailure] = []
@@ -687,51 +673,75 @@ async def generate_candidates_for_item(
         else max(0, MAX_MAIN_3_4_SLOTS - existing_unreviewed)
     )
 
-    for slot_index in planned_slots:
-        if slot_index not in reusable_by_slot and new_budget <= 0:
-            break
-        raw_entry = raw_sources[slot_index - 1]
+    progress_cb = on_progress or current_generation_progress()
+    await emit_progress(progress_cb, 'planned', len(planned_slots))
+
+    async def process(slot_index: int) -> ProducedCandidate | SlotFailure:
         prev_cand = prev_active.get(slot_index)
         prev_method = (
             extract_extension_method_from_note(prev_cand.generation_note)
             if prev_cand is not None
             else None
         )
-        forced = (
-            slot_method_overrides.get(slot_index)
-            if slot_method_overrides
-            else None
-        )
         retry_num = (
             int(slot_retry_counts.get(slot_index, 0))
             if slot_retry_counts
             else (
-                int(prev_cand.retry_count or 0) + (1 if automatic else 0)
+                int(prev_cand.retry_count or 0) + int(automatic)
                 if allow_retry and prev_cand is not None
                 else 0
             )
         )
+        refs = (slot_reference_slots or {}).get(slot_index, reference_slots)
+        ref_list = [int(s) for s in refs] if refs else []
+        if ref_list:
+            src_slot = ref_list[0]
+            extra_entries = [raw_sources[r - 1] for r in ref_list[1:]]
+        else:
+            src_slot = (
+                borrow_source_slot
+                if borrow_source_slot is not None
+                else (slot_borrow_sources or {}).get(slot_index, slot_index)
+            )
+            extra_entries = []
+        src_idx = src_slot - 1
         outcome = await _process_source_slot(
             slot_index,
-            raw_entry,
+            raw_sources[src_idx],
             item.item_id,
             cfg,
             fetcher,
             reusable_by_slot,
-            forced_method=forced,
+            source_index=src_idx,
+            extra_reference_entries=extra_entries,
+            target_aspect=resolved_aspect,
+            forced_method=(slot_method_overrides or {}).get(slot_index),
             prev_method=prev_method,
             slot_retry_count=retry_num,
         )
-        if isinstance(outcome, SlotFailure):
-            failures.append(outcome)
-        else:
-            if slot_index not in reusable_by_slot:
-                new_budget -= 1
-            productions.append(
-                await _persist_one_slot_candidate(
-                    db, item, outcome, reusable_by_slot, cfg
+        if isinstance(outcome, ProducedCandidate):
+            await emit_progress(progress_cb, 'slot_produced', slot_index)
+        return outcome
+
+    remaining = planned_slots
+    while slots := take_slot_window(
+        remaining, reusable_by_slot.keys(), new_budget
+    ):
+        remaining = remaining[len(slots) :]
+        async with ordered_slot_results(
+            slots, process, ordered_dispatch=True
+        ) as results:
+            async for slot_index, outcome in results:
+                if isinstance(outcome, SlotFailure):
+                    failures.append(outcome)
+                    continue
+                if slot_index not in reusable_by_slot:
+                    new_budget -= 1
+                productions.append(
+                    await _persist_one_slot_candidate(
+                        db, item, outcome, reusable_by_slot, cfg
+                    )
                 )
-            )
 
     if not productions:
         reason = _R.NO_SOURCE_IMAGES if not raw_sources else _R.NO_USABLE_IMAGES
@@ -749,7 +759,7 @@ async def generate_candidates_for_item(
 
     review_snap = submit_for_ai_review(gen_snap)
     last_error = (
-        _format_failures_error(
+        format_slot_failures_error(
             'partial_generation',
             produced=len(productions),
             attempted=len(planned_slots),

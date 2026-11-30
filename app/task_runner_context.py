@@ -658,7 +658,9 @@ def uploaded_files_note(task: Task) -> str:
         files = sorted(str(p) for p in up.iterdir() if p.is_file())
     except OSError:
         return ''
-    model = profile_model(getattr(task, 'ai_profile_id', None))
+    model = getattr(task, 'ai_model', None) or profile_model(
+        getattr(task, 'ai_profile_id', None)
+    )
     blind = unseen_images(model, files)  # told apart, never to be Read
     files = [p for p in files if p not in blind]
     lines = []

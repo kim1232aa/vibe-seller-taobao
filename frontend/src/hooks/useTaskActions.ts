@@ -10,6 +10,7 @@ type Setter<T> = React.Dispatch<React.SetStateAction<T>>
 export interface TaskActionDeps {
   selectedTask: Task | null
   profileId: string
+  modelOverride?: string | null
   tasks: Task[]
   scheduleTasks: Task[]
   setTasks: Setter<Task[]>
@@ -38,7 +39,7 @@ export function useTaskActions(d: TaskActionDeps) {
   const isOpen = (taskId: string) => openTaskIdRef.current === taskId
 
   const handlerDeps = {
-    api, profileId: d.profileId,
+    api, profileId: d.profileId, modelOverride: d.modelOverride,
     setTasks: d.setTasks, setSelectedTask: d.setSelectedTask, setScheduleTasks: d.setScheduleTasks,
   }
 

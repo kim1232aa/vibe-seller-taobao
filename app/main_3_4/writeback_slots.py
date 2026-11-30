@@ -26,7 +26,9 @@ from app.main_3_4.qianniu_spec import (
 from app.main_3_4.state import StateTransitionError
 from app.taobao_publish.submit_contract import GateResolution
 
-_SLOT_FILENAME_RE = re.compile(r'^1_.+_([1-5])\.[A-Za-z0-9]+$', re.IGNORECASE)
+_SLOT_FILENAME_RE = re.compile(
+    r'^1_.+_([1-5])(?:_[A-Za-z0-9_]+)?\.[A-Za-z0-9]+$', re.IGNORECASE
+)
 READBACK_UNLOCK_GATE_CODE = 'readback_unlock_confirmed'
 
 
@@ -42,6 +44,7 @@ class WritebackGateCode(StrEnum):
     PUBLISH_CONFIRMATION_REQUIRED = 'publish_confirmation_required'
     SECURITY_CHECK_REQUIRED = 'security_check_required'
     READBACK_MISMATCH_LOCKED = 'readback_mismatch_locked'
+    READBACK_UNAVAILABLE = 'readback_unavailable'
 
 
 class ReadbackStatus(StrEnum):
@@ -108,6 +111,7 @@ class QianniuItemSnapshot(BaseModel):
     item_id: str
     title: str = ''
     images_3_4: tuple[MeasuredSlotImage, ...] = ()
+    images_1_1: tuple[MeasuredSlotImage, ...] | None = None
     empty_slot_count: int | None = None
     reloaded: bool = False
     slot_occupancy: tuple[SlotOccupancyEntry, ...] = ()
@@ -123,6 +127,8 @@ class ExpectedSlotImage(BaseModel):
     expected_image_id: str | None = None
     candidate_id: str | None = None
     local_path: str | None = None
+    target_aspect: str = '3:4'
+    expected_pix: str | None = None
 
 
 class SlotReadbackResult(BaseModel):
@@ -132,6 +138,7 @@ class SlotReadbackResult(BaseModel):
 
     slot_index: int
     matched: bool
+    target_aspect: str = '3:4'
     reason: str | None = None
     expected_url: str | None = None
     expected_image_id: str | None = None
@@ -153,6 +160,7 @@ class WritebackSlotTarget:
     source_index: int | None = None
     source_image_url: str | None = None
     slot_inferred: bool = False
+    target_aspect: str = '3:4'
 
 
 @dataclass(frozen=True)
@@ -202,12 +210,16 @@ def safe_slot_filename(
     slot_index: int,
     *,
     fallback_path: str = '',
+    target_aspect: str = '3:4',
 ) -> str:
-    """Format ``1_<itemId>_<n>.jpg`` when ``slot_index`` is within 1..5."""
-    if 1 <= slot_index <= MAX_MAIN_3_4_SLOTS:
-        return candidate_filename(item_id, slot_index, ext='jpg')
-    name = Path(fallback_path).name if fallback_path else ''
-    return name or f'1_{item_id}_{slot_index}.jpg'
+    """Name a slot download without colliding with the other aspect."""
+    path = Path(fallback_path.replace('\\', '/'))
+    if not 1 <= slot_index <= MAX_MAIN_3_4_SLOTS:
+        return path.name or f'1_{item_id}_{slot_index}.jpg'
+    ext = path.suffix.lower()
+    if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
+        ext = 'jpg'
+    return candidate_filename(item_id, slot_index, ext, target_aspect=target_aspect)
 
 
 def resolve_ordered_targets(
@@ -223,7 +235,8 @@ def resolve_ordered_targets(
         normalized: list[WritebackSlotTarget] = []
         for target in slot_targets:
             fname = target.filename.strip() or safe_slot_filename(
-                item_id, target.slot_index, fallback_path=target.image_path
+                item_id, target.slot_index, fallback_path=target.image_path,
+                target_aspect=target.target_aspect,
             )
             src_idx = (
                 target.source_index
@@ -239,9 +252,15 @@ def resolve_ordered_targets(
                     source_index=src_idx,
                     source_image_url=target.source_image_url,
                     slot_inferred=target.slot_inferred,
+                    target_aspect=target.target_aspect,
                 )
             )
-        normalized.sort(key=lambda item: item.slot_index)
+        normalized.sort(
+            key=lambda item: (
+                item.slot_index,
+                0 if item.target_aspect == '1:1' else 1,
+            )
+        )
         return tuple(normalized)
 
     raw_paths = [
@@ -314,7 +333,8 @@ def format_manual_fallback_summary(
     parts: list[str] = []
     for target in targets:
         fname = target.filename or safe_slot_filename(
-            item_id, target.slot_index, fallback_path=target.image_path
+            item_id, target.slot_index, fallback_path=target.image_path,
+            target_aspect=target.target_aspect,
         )
         src_num = (
             target.source_index

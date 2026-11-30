@@ -274,6 +274,31 @@ Key behaviors:
 
 From the CDP endpoint on it reuses `CDPMuxProxy` exactly like the other backends, and it is routed through the anti-detect prompt path (`is_antidetect`) like ziniao — minus ziniao's credential auto-fill (yuehulian envs are session-persisted). **One login per machine, auto-signed-in**: the team-login credential is configured in the create-store form (the 悦互联团队登录 section, like ziniao's add-account) and `InjectCdpBackend.start()` / the enumerate endpoint call `ensure_logged_in()` so a logged-out client is signed in automatically (`InjectClient`'s default is a no-op, so ziniao is unaffected). Store selection comes from `GET /api/yuehulian/stores`; the **aux** browser is a login-less Chromium like ziniao's; agent prompts name the actual product (悦互联), never "Ziniao". **Windows-only** (incl. WSL-on-Windows); refused elsewhere at runtime and hidden in the UI off-Windows. A live smoke (`tests/e2e/yuehulian_live_smoke.py`, not in CI) drives the real client through every state.
 
+## Taobao-family browser sessions
+
+- **Login** (`taobao_auth.py`, `taobao_login_flow.py`, `taobao_slider.py`):
+  the normal Qianniu skill flow asks the user to scan a QR code or sign in
+  in the visible browser, then verifies the bound account. The unwired
+  account/password autofill helper has a post-submit path that can attempt the
+  supported rightward slider; this is off by default (Settings → General,
+  `captcha_auto_solve`). Unresolved challenges stay with the user. Puzzle,
+  click-select, and SMS verification are never automated by that helper.
+- **Cookie backups** (`cookie_vault.py`): encrypted snapshots for managed
+  profiles, with no plaintext fallback. The managed Chrome backend can restore
+  a saved snapshot on launch. External sessions are not backed up by keepalive.
+- **Keepalive** (`app/scheduler/taobao_keepalive.py`): a 20-second scheduler
+  tick checks for due, staggered Taobao/Tmall/1688 slots. It only visits
+  already-running managed store browsers, skips busy stores, closes its
+  temporary tabs, and backs up cookies after a successful check. It does not
+  start a browser, submit credentials, or attempt a slider.
+
+The browser supplies store data and writeback access, not the image model.
+For generated images, configure **kie.ai** or the **Magpie gateway** under
+Settings → AI → AI Images ([Integrations overview](integrations.md)).
+The workbench's AI generation and visual review use the Magpie configuration;
+its local image extension and the task conversation's generation card are
+separate workflows. See [Vision configuration](vision.md#config--secret).
+
 ## Browser Lifecycle — idle termination + tab cap
 
 Browsers start lazily but historically were **never stopped**
@@ -283,9 +308,11 @@ browser lived until reboot — accumulating one tab per agent navigation
 thousand-tab windows. Two mechanisms bound this
 (`app/browser/idle_sweep.py`, `VIBE_*` knobs in `env_options.py`):
 
-- **Idle-browser sweeper** (1-min cron job): stops a store's main
-  browser, its aux browser, or the store-less `web` browser when BOTH
-  hold — no live task is bound to it (PENDING/QUEUED/DESIGNING/
+- **Idle-browser sweeper** (1-min cron job): preserves managed Taobao
+  and Tmall main browsers so an idle task queue does not close the seller's
+  window. A manual stop is still available. The sweeper can stop other
+  store main browsers, aux browsers, and the store-less `web` browser
+  when BOTH hold — no live task is bound to it (PENDING/QUEUED/DESIGNING/
   PLANNED/RUNNING; **WAITING does not hold** — a parked task can wait
   hours and the wrapper lazily restarts the browser on wake), AND its
   CDP mux reports no connected clients and ≥ `VIBE_BROWSER_IDLE_S`

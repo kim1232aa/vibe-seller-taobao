@@ -765,6 +765,61 @@ class TestKeepaliveTimezone:
             == []
         )
 
+    async def test_keepalive_tick_uses_default_schedule_timezone_and_logs(
+        self, monkeypatch, caplog
+    ):
+        from sqlalchemy.ext.asyncio import (  # noqa: PLC0415
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from app.models.app_settings import AppSettings  # noqa: PLC0415
+        from app.models.base import Base  # noqa: PLC0415
+
+        engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with maker() as db:
+            db.add(
+                AppSettings(
+                    key='default_schedule_timezone', value='Asia/Shanghai'
+                )
+            )
+            await db.commit()
+
+        monkeypatch.setattr('app.database.async_session', maker)
+        seen_tz = []
+
+        async def _fake_sweep(stores, open_tab_for, *, timezone=None, **_kw):
+            seen_tz.append(timezone)
+            return []
+
+        monkeypatch.setattr(tk, 'sweep_due_stores', _fake_sweep)
+        monkeypatch.setattr(tk, '_LAST_LOGGED_TZ', None, raising=False)
+
+        with caplog.at_level('INFO'):
+            await tk.keepalive_tick()
+
+        await engine.dispose()
+        assert seen_tz == ['Asia/Shanghai']
+        assert any('Asia/Shanghai' in rec.message for rec in caplog.records)
+
+    def test_register_taobao_keepalive_logs_timezone(self, caplog):
+        class _Scheduler:
+            def add_job(self, *_a, **_kw):
+                pass
+
+        with caplog.at_level('INFO'):
+            tk.register_taobao_keepalive(_Scheduler())
+        assert any(
+            'timezone=' in rec.message and 'UTC' in rec.message
+            for rec in caplog.records
+        )
+
 
 def _write_legacy_state(
     store_id: str,

@@ -101,6 +101,11 @@ async def ai_slot(
     item_id: str,
     source_url: str,
     cfg: Any,
+    *,
+    source_index: int | None = None,
+    extra_reference_bytes: Sequence[bytes] = (),
+    extra_reference_urls: Sequence[str] = (),
+    target_aspect: str | None = None,
 ) -> Any:
     """Single-call-site hook invoked by ``orchestrator._process_source_slot``.
 
@@ -117,8 +122,10 @@ async def ai_slot(
         return None
 
     orch = _orchestrator_module()
+    resolved_src_idx = slot_index - 1 if source_index is None else source_index
     ai_mode = ctx.opts.ai_modes.get(slot_index, ctx.opts.ai_mode)
     ai_model = requested_model_for_slot(slot_index, ctx.opts)
+    resolved_aspect = target_aspect or ctx.opts.target_aspect
     try:
         ai_res = await generate_ai_3_4_image(
             raw_bytes,
@@ -129,6 +136,10 @@ async def ai_slot(
             staging_dir=cfg.staging_dir,
             model=ai_model,
             ai_mode=ai_mode,
+            prompt_style=ctx.opts.prompt_style.value,
+            prompt_model=ctx.opts.prompt_model,
+            extra_reference_bytes=extra_reference_bytes,
+            target_aspect=resolved_aspect,
             generate_image_fn=ctx.opts.ai_generate_fn,
         )
     except AIGenerationError as exc:
@@ -143,17 +154,20 @@ async def ai_slot(
         )
         return orch.SlotFailure(
             slot_index=slot_index,
-            source_index=slot_index - 1,
+            source_index=resolved_src_idx,
             source_url=source_url,
             reason=mapped,
             detail=detail,
         )
 
     ctx.produced_ai[slot_index] = ai_res
+    all_refs = tuple([source_url, *extra_reference_urls])
     return orch.ProducedCandidate(
         slot_index=slot_index,
-        source_index=slot_index - 1,
+        source_index=resolved_src_idx,
         source_url=source_url,
+        reference_urls=all_refs,
+        target_aspect=ai_res.aspect_ratio,
         image_path=ai_res.output_path,
         filename=ai_res.filename,
         width=ai_res.width,
@@ -196,6 +210,7 @@ async def _persist_ai_candidate_fields(
             continue
         cand.model = ai_res.model_used
         cand.slot_index = prod.slot_index
+        cand.target_aspect = ai_res.aspect_ratio
         cand.generation_method = GenerationMethod.AI.value
         cand.generation_note = ai_res.generation_note
         cand.risk = ai_res.risk
@@ -218,6 +233,7 @@ async def generate_candidates_with_ai(
     | None = None,
     ai_mode: AIMode | str | None = None,
     ai_modes: Mapping[str | int, AIMode | str] | None = None,
+    prompt_style: str | None = None,
     ai_model: str | None = None,
     ai_models: Mapping[str | int, str] | None = None,
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None,
@@ -235,6 +251,7 @@ async def generate_candidates_with_ai(
             ai_modes=ai_modes,
             ai_model=ai_model,
             ai_models=ai_models,
+            prompt_style=prompt_style,
             ai_generate_fn=ai_generate_fn,
         )
     except AIGenerationError as exc:
@@ -467,12 +484,18 @@ def merge_retry_generation_kwargs(
     if merged_modes:
         merged['ai_modes'] = merged_modes
 
-    if 'ai_model' in explicit:
-        merged['ai_model'] = explicit['ai_model']
-    elif 'ai_model' in history:
-        merged['ai_model'] = history['ai_model']
-    elif history.get('ai_models'):
-        merged['ai_models'] = dict(history['ai_models'])
+    for key in (
+        'ai_model',
+        'reference_slots',
+        'target_aspect',
+    ):
+        if key in explicit:
+            merged[key] = explicit[key]
+        elif key == 'ai_model':
+            if 'ai_model' in history:
+                merged['ai_model'] = history['ai_model']
+            elif history.get('ai_models'):
+                merged['ai_models'] = dict(history['ai_models'])
 
     return merged
 

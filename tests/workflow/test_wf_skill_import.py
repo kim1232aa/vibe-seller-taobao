@@ -25,7 +25,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
+import shutil
 import socket
+import subprocess
 import tarfile
 import threading
 import time
@@ -73,22 +75,35 @@ def _build_skill_dir(tmp_path, name: str = 'wf-import-skill'):
     run.write_bytes(RUN)
     run.chmod(0o755)
     notes = d / 'notes.md'
-    notes.write_text('top-level text\n', encoding='utf-8')
+    notes.write_bytes(b'top-level text\n')
     (d / '.DS_Store').write_bytes(b'junk')
     (d / 'assets' / '._icon.png').write_bytes(b'junk')
     (d / 'notes-link.md').symlink_to(notes)  # inside the dir: allowed
     return d
 
 
+def _assert_exec_script(path):
+    assert path.read_bytes() == RUN
+    if os.name == 'nt':
+        bash = shutil.which('bash.exe')
+        assert bash is not None
+        command = [bash, '--', path.as_posix()]
+    else:
+        assert path.stat().st_mode & 0o111
+        command = [str(path)]
+    result = subprocess.run(command, check=True, capture_output=True, timeout=5)
+    assert result.stdout.strip() == b'invoice-check'
+
+
 def _assert_installed(skill_dir, name='wf-import-skill'):
-    assert (skill_dir / 'SKILL.md').read_text() == _skill_md(name)
+    assert (skill_dir / 'SKILL.md').read_text(encoding='utf-8') == _skill_md(name)
     assert (skill_dir / 'assets' / 'icon.png').read_bytes() == PNG
     assert (skill_dir / 'assets' / 'model.bin').read_bytes() == BIN
     assert (skill_dir / 'notes.md').read_text() == 'top-level text\n'
     # dereferenced in-dir symlink: a plain copy of the target bytes
     assert (skill_dir / 'notes-link.md').read_bytes() == b'top-level text\n'
     assert not (skill_dir / 'notes-link.md').is_symlink()
-    assert (skill_dir / 'scripts' / 'run.sh').stat().st_mode & 0o111
+    _assert_exec_script(skill_dir / 'scripts' / 'run.sh')
     # junk skipped by extraction, not installed
     assert not (skill_dir / '.DS_Store').exists()
     assert not (skill_dir / 'assets' / '._icon.png').exists()
@@ -256,6 +271,7 @@ class TestLocalDirectoryImport:
             real_workspace.root / '.claude' / 'skills' / 'wf-import-skill'
         )
         _assert_installed(skill_dir)
+        assert (skill_dir / 'SKILL.md').read_bytes() == (d / 'SKILL.md').read_bytes()
         # provenance: the path lands in the lockfile → lists imported
         entry = real_workspace._read_lockfile()['skills']['wf-import-skill']
         assert entry['source'] == 'url'
@@ -394,7 +410,7 @@ class TestUrlImportInTask:
             real_workspace.root / '.claude' / 'skills' / 'wf-import-skill'
         )
         assert (skill_dir / 'assets' / 'icon.png').read_bytes() == PNG
-        assert (skill_dir / 'scripts' / 'run.sh').stat().st_mode & 0o111
+        _assert_exec_script(skill_dir / 'scripts' / 'run.sh')
         # origin_url defaults to the URL → lists as imported
         entry = real_workspace._read_lockfile()['skills']['wf-import-skill']
         assert entry['source'] == 'url'
@@ -477,7 +493,7 @@ class TestUrlImportInTask:
         # nested directories install (round-6 bug: only top-level files
         # arrived, silently). The installed set is EXACTLY the source.
         names = sorted(
-            str(p.relative_to(skill_dir))
+            p.relative_to(skill_dir).as_posix()
             for p in skill_dir.rglob('*')
             if p.is_file()
         )
@@ -490,7 +506,7 @@ class TestUrlImportInTask:
         assert (skill_dir / 'examples' / 'demo.md').read_bytes() == b'demo\n'
         assert (skill_dir / 'examples' / 'icon.png').read_bytes() == PNG
         assert (skill_dir / 'scripts' / 'run.sh').read_bytes() == run
-        assert (skill_dir / 'scripts' / 'run.sh').stat().st_mode & 0o111
+        _assert_exec_script(skill_dir / 'scripts' / 'run.sh')
 
     async def test_github_api_without_recursive_fails_loudly(
         self, client, real_workspace, monkeypatch, source_server, loopback_ok
@@ -695,7 +711,7 @@ class TestExternalManageSkillUrl:
             real_workspace.root / '.claude' / 'skills' / 'wf-import-skill'
         )
         assert (skill_dir / 'scripts' / 'run.sh').read_bytes() == RUN
-        assert (skill_dir / 'scripts' / 'run.sh').stat().st_mode & 0o111
+        _assert_exec_script(skill_dir / 'scripts' / 'run.sh')
 
         refused = await _mcp_call(
             client, 'manage_skill', {'action': 'import', 'url': url}

@@ -171,25 +171,51 @@ describe('Main 3:4 Workbench UI Polish & Consistency (M29)', () => {
       expect(th.className).toContain('whitespace-nowrap')
     }
 
-    // 2. Table uses table-fixed + w-full + horizontal min-w and 6 fixed colgroup tracks
+    // 2. Table uses table-fixed + w-full and 6 colgroup tracks. The fixed
+    // pixel min-width is gone on purpose: it pushed the 3:4 column outside a
+    // ~646px side panel and forced sideways scrolling. The percents must
+    // sum to 100 so no track is left to the table's default distribution
+    // (that is what squeezed 状态/操作 until their nowrap content overlapped
+    // the neighbouring columns).
     const table = screen.getByRole('table')
     expect(table.className).toContain('w-full')
     expect(table.className).toContain('table-fixed')
-    expect(table.className).toContain('min-w-[')
+    expect(table.className).not.toContain('min-w-[')
     const cols = table.querySelectorAll('colgroup col')
     expect(cols).toHaveLength(6)
+    let percentSum = 0
     for (const col of cols) {
-      expect(col.className).toMatch(/w-\[?\d+/)
+      const match = col.className.match(/w-\[(\d+)%\]/)
+      expect(match).not.toBeNull()
+      percentSum += Number(match![1])
     }
+    expect(percentSum).toBe(100)
+    // 状态 (index 4) and 操作 (index 5) keep enough room for their nowrap
+    // badges/buttons; the two image strips are the ones that shrink.
+    expect(cols[4].className).toContain('w-[18%]')
+    expect(cols[5].className).toContain('w-[22%]')
 
-    // 3. Both 1:1 and 3:4 strips render 5 slots horizontally with flex-nowrap (never wrap)
+    // 3. Both 1:1 and 3:4 strips render all 5 slots and wrap instead of
+    // clipping: five 44px cards never fit one track at panel widths, and a
+    // clipped card is unreachable. No ancestor may clip either — the 改图
+    // menu is absolute top-full and must escape the cell.
     const strip11 = screen.getByTestId('slot-strip-1-1-r1')
     const strip34 = screen.getByTestId('slot-strip-3-4-r1')
-    expect(strip11.className).toContain('flex-nowrap')
-    expect(strip34.className).toContain('flex-nowrap')
+    expect(strip11.className).toContain('flex-wrap')
+    expect(strip34.className).toContain('flex-wrap')
+    expect(strip11.className).not.toContain('flex-nowrap')
+    expect(strip34.className).not.toContain('flex-nowrap')
     expect(within(strip34).getAllByTestId(/^slot-34-\d+$/)).toHaveLength(5)
+    expect(within(strip11).getAllByTestId(/^slot-11-\d+$/)).toHaveLength(5)
     expect(within(strip34).getByText('上传图片')).toBeInTheDocument()
     expect(within(strip34).getAllByText('无原图')).toHaveLength(4)
+    for (const strip of [strip11, strip34]) {
+      // Up to (but not including) the table's scroll region, which owns
+      // overflow-auto by design: nothing in between may clip the 改图 menu.
+      for (let el: HTMLElement | null = strip; el && el.getAttribute('role') !== 'region'; el = el.parentElement) {
+        expect(el.className).not.toMatch(/overflow-(hidden|clip)|overflow-x-(hidden|clip)|overflow-y-(hidden|clip)/)
+      }
+    }
 
     // 4. All 6 stat cards share equal-height stretch grid & flex-col justify-between
     const statsGrid = screen.getByTestId('workbench-stats-grid')

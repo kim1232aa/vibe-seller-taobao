@@ -6,7 +6,7 @@ description: Integrations overview — what Vibe Seller can connect to, where ea
 
 Vibe Seller itself only schedules and executes. Getting into a store, reading mail, posting to a group or making an image all need an external service hooked up. This page answers three things: **what you can connect**, **where you configure it**, and **how they differ from each other**.
 
-Configuration lives in three places: `Settings → Integrations` (seven cards, in this order: ads, API keys, chat bots, WeCom / Feishu / DingTalk, Google Workspace, TickTick, custom MCP servers), `Settings → Email` (its own tab), and `Settings → AI` (image generation is the card at the bottom).
+Configuration lives in three places: `Settings → Integrations` (seven cards, in this order: ads, API keys, chat bots, WeCom / Feishu / DingTalk, Google Workspace, TickTick, custom MCP servers), `Settings → Email` (its own tab), and `Settings → AI` (the "**AI Images**" card at the bottom).
 
 ## What you can connect
 
@@ -20,7 +20,7 @@ Configuration lives in three places: `Settings → Integrations` (seven cards, i
 | **Dida365 / TickTick** | The AI can see your lists and write to-dos into them | `Settings → Integrations → Dida365 / TickTick` → the five-step wizard, ending with "**Authorize**" | One connection for the whole install; you may pin one default list, and if you don't the AI reaches all of your projects | Reads and writes your own lists and tasks | [TickTick](ticktick.en.md) |
 | **Google Workspace** | The AI uses Google's official program to read and send Gmail, read and edit Sheets and Docs, upload to Drive and add Calendar events | `Settings → Integrations → Google Workspace` → "**Connect**", a one-time sign-in key from your own Google Cloud project, then sign in with Google; only an admin can connect, sign in again or disable | One Google account for the whole install; every task uses it | Reads and writes Gmail, Drive, Sheets, Docs and Calendar within that account; mail, shares and document changes only when the task asks | [Google Workspace](google-workspace.en.md) |
 | **Custom MCP servers** | Lets tasks call the tools of an outside MCP service — keyword and market data from a research service, for example | `Settings → Integrations → Custom MCP servers` → "**Add MCP**", paste the config the service gives you; only an admin can add, turn off or delete | Shared across the install: every user's tasks can use it (the workspace assistant does not) | Whatever the service's tools and your token allow; the token is stored encrypted and only its last 4 characters are ever shown | [Custom MCP servers](mcp-custom.en.md) |
-| **AI image generation** | Product hero images and infographics, or editing an image against a reference | `Settings → AI → Vision (Image Generation)` → paste the kie.ai API key → "**Save**". Only an admin can enter the key | One key for the whole install | Only on request inside a task, and nothing is generated until you press "Generate" on the review card | [Below](#ai-image-generation) |
+| **AI image generation** | Product hero images, infographics, or reference-based edits through kie.ai or a Magpie gateway | `Settings → AI → AI Images`; only an admin can change the provider settings | Shared across the install | For task image requests, nothing is generated until you press "**Generate**" on the review card | [Below](#ai-image-generation) |
 
 ## How they differ
 
@@ -44,18 +44,22 @@ Configuration lives in three places: `Settings → Integrations` (seven cards, i
 
 - **Per store**: the browser backend and its profile (Ziniao account or persistent Chrome profile — see [Stores & Browsers](stores.en.md)), the Amazon Ads authorization, and the mailboxes linked to the store.
 - **Per person**: API keys for MCP access.
-- **Per machine (whole install)**: mailboxes, chat bots, the WeCom / Feishu / DingTalk CLI sign-ins, Dida365 / TickTick, Google Workspace, custom MCP servers, the image-generation key.
+- **Per machine (whole install)**: mailboxes, chat bots, the WeCom / Feishu / DingTalk CLI sign-ins, Dida365 / TickTick, Google Workspace, custom MCP servers, the image-generation provider settings.
 - In practice: a second person signing in has to create their own API key, while mail, bots, lists, Workspace and image generation are one shared set for the machine. Ads authorization hangs off the store rather than the person and only an admin can grant or revoke it — two people sharing a store authorize it once, through the admin.
 
 ## AI image generation
 
-**What it is**: inside a task the AI can propose “make a lifestyle shot of this product” or “swap the background on this reference image”. It runs on kie.ai's unified API (Nano Banana-class models), so one key reaches every model in the catalog.
+**What it is**: inside a task the AI can propose “make a lifestyle shot of this product” or “swap the background on this reference image”. It can use kie.ai's unified API (including Nano Banana models) or a Magpie gateway with an OpenAI-compatible image-generation API.
 
-**Where you set it up**: `Settings → AI → Vision (Image Generation)`. The card shows a status pill — "Not configured", or "Key set" with the last four characters. Its own wording: "kie.ai API key for AI product-image generation (Nano Banana). Required before the agent can generate main images or infographics." Paste the key into the masked field and hit **Save**. **Only an admin can set it**; everyone else sees "Only an admin can set the Vision API key."
+**Where you set it up**: open "**AI Images**" at the bottom of `Settings → AI`. **Only an admin can change these settings**. Each key shows "Not configured" or "Key set" with a masked value.
 
-With no key, the image tool isn't offered to the agent at all — asked for an image, it will only send you to this page. And this card really is just the key: you don't pick a model or see prices here, all of that lives on the review card below.
+- **kie.ai**: enter the "**kie.ai API Key**". The same key serves the models in the kie.ai catalog.
+- **Magpie**: in "**Magpie Gateway**", enter the "**Magpie Base URL**" and "**Magpie API Key**". Use a valid HTTPS gateway base URL, without the `/v1/images/generations` suffix.
+- Choose a "**Default provider**" and click "**Save**". The default is kie.ai unless changed; a request that names a provider or uses a Magpie model ID containing `/` does not use this default. Pick individual models on the review card, not in Settings.
 
-**Every step needs your nod**: the AI only proposes; it can't generate on its own. The flow is: the AI drafts a prompt and picks a model → a "**Review image generation**" card appears in the conversation — the prompt is editable ("Prompt (edit before generating)"), the model can be swapped ("Model"), reference images can be attached ("Reference images"), and the card shows roughly what this image costs → you press "**Generate**" and it starts ("Generating image… this can take 1–2 minutes"). "**Cancel**" generates nothing and costs nothing. Whatever you edited wins over what the agent proposed. The finished image shows inline in the task stream ("Generated image") and is saved in that task's workspace. The confirmation is enforced server-side, so it holds whether the task runs in auto mode or plan mode.
+**If neither provider is configured**: without a kie.ai key or both a Magpie URL and key, the image tool isn't offered to the task agent. If asked for an image, it points you to Settings. If you configure only Magpie, you can set it as the default for requests that do not name a provider.
+
+**Every step needs your nod**: the task agent only proposes. The "**Review image generation**" card lets you edit the prompt ("**Prompt (edit before generating)**"), select a model or supported aspect ratio, and add reference images. It shows a per-image estimate for priced kie.ai models; Magpie has no displayed estimate, which does not imply it is free. Press "**Generate**" to start (the card says "Generating image… this can take 1–2 minutes"), or "**Cancel**" to generate nothing and avoid a generation charge. Your edits take precedence. The finished image appears in the task stream ("**Generated image**") and is saved in that task's workspace. The confirmation is enforced server-side, whether the task runs in auto mode or plan mode.
 
 **Where it stops**: this feature only creates new files — it never edits the original image sitting on your disk; if the AI needs to touch a local file, that's the file route, not this one.
 

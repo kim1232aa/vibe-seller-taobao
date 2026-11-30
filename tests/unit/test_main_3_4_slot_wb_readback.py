@@ -107,6 +107,7 @@ def _contract(transport: Any) -> WritebackContract:
         )
 
     return WritebackContract(
+        channel='cdp',
         transport=transport,
         verified_route=VERIFIED_ALL_SUCAI_ROUTE,
         session_provider=_sess,

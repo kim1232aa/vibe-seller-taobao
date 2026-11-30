@@ -121,7 +121,7 @@ class WritebackContract:
     _readback_locked_items: set[tuple[str, str]] = field(
         default_factory=set, repr=False, compare=False, hash=False
     )
-    channel: str = 'cdp'
+    channel: str = 'http'
     http_transport: HttpWritebackExecutor | None = None
 
 
@@ -297,8 +297,10 @@ async def _resolve_verified_session(
         gate = _human_gate(code, detail, request, contract, targets)
         return None, _pending_gate_outcome(request, gate, keep_item_status=True)
 
-    if contract.transport is None or not (
-        contract.verified_route and contract.verified_route.strip()
+    if (
+        contract.channel != 'cdp'
+        or contract.transport is None
+        or not (contract.verified_route and contract.verified_route.strip())
     ):
         return _deny(
             WritebackGateCode.UNVERIFIED_WRITEBACK_ROUTE,
@@ -410,13 +412,12 @@ async def execute_writeback(
 ) -> WritebackOutcome:
     """Execute 1..5 slot writeback through a verified gate, then reload and verify."""
     contract = contract or WritebackContract()
-    fact_locked = (
-        request.readback_locked
-        or (request.store_id, request.item_id)
-        in contract._readback_locked_items
-        or request.state.status == WorkbenchItemStatus.READBACK_FAILED
-        or not request.auto_reupload_allowed
-    )
+    fact_locked = any((
+        request.readback_locked,
+        (request.store_id, request.item_id) in contract._readback_locked_items,
+        request.state.status == WorkbenchItemStatus.READBACK_FAILED,
+        not request.auto_reupload_allowed,
+    ))
     if fact_locked:
         if request.automatic:
             raise AutomaticReuploadForbiddenError(
@@ -447,14 +448,8 @@ async def execute_writeback(
         slot_targets=request.slot_targets,
     )
 
-    if contract.channel == 'http':
-        if contract.http_transport is not None:
-            return await contract.http_transport.execute(
-                request, contract, targets
-            )
-        contract = WritebackContract(
-            manual_upload_url=contract.manual_upload_url
-        )
+    if contract.channel == 'http' and contract.http_transport is not None:
+        return await contract.http_transport.execute(request, contract, targets)
 
     session, gate_outcome = await _resolve_verified_session(
         request, contract, targets
@@ -537,10 +532,9 @@ async def execute_writeback(
         )
 
     expected_slots = dispatch.expected_slots
-    expected_url = expected_slots[0].expected_url if expected_slots else None
-    expected_image_id = (
-        expected_slots[0].expected_image_id if expected_slots else None
-    )
+    head = expected_slots[0] if expected_slots else None
+    expected_url = head.expected_url if head else None
+    expected_image_id = head.expected_image_id if head else None
 
     if not dispatch.published and dispatch.write_error is None:
         # Slotted in td[3] form state only; refreshing without inline
@@ -677,6 +671,7 @@ async def execute_readback(
         WorkbenchItemStatus.PENDING_PUBLISH,
         WorkbenchItemStatus.READBACK_CHECKING,
         WorkbenchItemStatus.READBACK_FAILED,
+        WorkbenchItemStatus.DONE,
     ):
         raise StateTransitionError(
             f'Readback not valid from status {request.state.status.value}'
@@ -690,25 +685,29 @@ async def execute_readback(
         slot_targets=request.slot_targets,
     )
     normalized_expected: tuple[ExpectedSlotImage, ...] = (
-        tuple(
-            e
-            if isinstance(e, ExpectedSlotImage)
-            else ExpectedSlotImage.model_validate(e)
-            for e in expected_slots
-        )
+        tuple(ExpectedSlotImage.model_validate(e) for e in expected_slots)
         if expected_slots
         else ()
     )
+
+    http_readback = getattr(contract.http_transport, 'readback', None)
+    if contract.channel == 'http' and callable(http_readback):
+        return await http_readback(
+            request, contract, normalized_expected, before_snapshot
+        )
 
     session, gate_outcome = await _resolve_verified_session(
         request, contract, targets
     )
     if gate_outcome is not None:
+        current = request.state.status
         wb_status = (
             WritebackStatus.READBACK_FAILED
-            if request.state.status == WorkbenchItemStatus.READBACK_FAILED
+            if current is WorkbenchItemStatus.READBACK_FAILED
             else WritebackStatus.PENDING_PUBLISH
-            if request.state.status == WorkbenchItemStatus.PENDING_PUBLISH
+            if current is WorkbenchItemStatus.PENDING_PUBLISH
+            else WritebackStatus.DONE
+            if current is WorkbenchItemStatus.DONE
             else WritebackStatus.PENDING_WRITEBACK
         )
         return WritebackOutcome(

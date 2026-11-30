@@ -774,3 +774,52 @@ class TestStoreMetadata:
         assert sorted(pc['amazon']) == ['UK', 'US']
         assert 'noon' in pc
         assert pc['noon'] == ['EG']
+
+
+class TestCategoryPropDefaults:
+    async def test_saving_new_missing_fields_preserves_earlier_defaults(self, admin_client):
+        store = (await admin_client.post('/api/stores', json={'name': 'acme'})).json()
+        url = f'/api/stores/{store["id"]}/category-props/1001'
+        for props in ({'材质': '棉'}, {'场景': ['A B', 'C']}):
+            resp = await admin_client.put(url, json={'props': props, 'merge': True})
+            assert resp.status_code == 200, resp.text
+        assert (await admin_client.get(url)).json()['props'] == {
+            '材质': '棉', '场景': ['A B', 'C'],
+        }
+
+    async def test_roundtrip_and_clear(self, admin_client):
+        store = (
+            await admin_client.post('/api/stores', json={'name': 'Props Store'})
+        ).json()
+        base = f'/api/stores/{store["id"]}/category-props/202030601'
+        empty = await admin_client.get(base)
+        assert empty.status_code == 200
+        assert empty.json()['props'] == {}
+
+        saved = await admin_client.put(
+            base,
+            json={
+                'props': {
+                    '是否一次性': '可重复使用',
+                    '适用场景': ['日常通勤', '补妆'],
+                }
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()['props'] == {
+            '是否一次性': '可重复使用',
+            '适用场景': ['日常通勤', '补妆'],
+        }
+        assert (await admin_client.get(base)).json()['props'] == (
+            saved.json()['props']
+        )
+
+        cleared = await admin_client.put(base, json={'props': {}})
+        assert cleared.status_code == 200
+        assert (await admin_client.get(base)).json()['props'] == {}
+
+    async def test_unknown_store_is_404(self, admin_client):
+        r = await admin_client.get(
+            '/api/stores/missing/category-props/202030601'
+        )
+        assert r.status_code == 404

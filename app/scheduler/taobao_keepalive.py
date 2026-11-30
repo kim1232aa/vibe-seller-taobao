@@ -41,6 +41,8 @@ from app.workspace.manager import VIBE_SELLER_DIR
 
 logger = logging.getLogger(__name__)
 
+_LAST_LOGGED_TZ: str | None = None
+
 CdpSend = Callable[[str, dict], Awaitable[dict]]
 OpenTab = Callable[[str], Awaitable[CdpSend]]
 
@@ -426,6 +428,24 @@ async def sweep_due_stores(
     return results
 
 
+async def _read_configured_timezone(db) -> str:
+    """Return ``default_schedule_timezone`` from AppSettings, else server tz."""
+    from app.models.app_settings import AppSettings  # noqa: PLC0415
+
+    row = await db.get(AppSettings, 'default_schedule_timezone')
+    if row and row.value:
+        try:
+            ZoneInfo(row.value)
+            return row.value
+        except (KeyError, ValueError):
+            logger.warning(
+                'Invalid default_schedule_timezone %r; falling back to %s',
+                row.value,
+                get_server_timezone(),
+            )
+    return get_server_timezone()
+
+
 async def keepalive_tick(*, timezone: str | tzinfo | None = None) -> int:
     """Scheduler entry: check due slots for running Taobao stores.
 
@@ -442,9 +462,17 @@ async def keepalive_tick(*, timezone: str | tzinfo | None = None) -> int:
     try:
         async with async_session() as db:
             stores = list((await db.execute(select(Store))).scalars().all())
+            if timezone is None:
+                timezone = await _read_configured_timezone(db)
     except Exception as e:  # noqa: BLE001 - scheduler must survive
         logger.warning('Keepalive tick could not list stores: %s', e)
         return 0
+
+    global _LAST_LOGGED_TZ
+    tz_label = str(_resolve_timezone(timezone))
+    if tz_label != _LAST_LOGGED_TZ:
+        logger.info('Taobao keepalive using timezone %s', tz_label)
+        _LAST_LOGGED_TZ = tz_label
 
     from app.browser.manager import browser_manager  # noqa: PLC0415
 
@@ -492,8 +520,11 @@ async def keepalive_tick(*, timezone: str | tzinfo | None = None) -> int:
                 logger.debug('Keepalive tab close failed: %s', e)
 
 
-def register_taobao_keepalive(scheduler) -> None:
+def register_taobao_keepalive(
+    scheduler, *, timezone: str | None = None
+) -> None:
     """Register the 20s Taobao-family login keepalive heartbeat job."""
+    effective_tz = timezone or get_server_timezone()
     scheduler.add_job(
         keepalive_tick,
         'interval',
@@ -504,5 +535,7 @@ def register_taobao_keepalive(scheduler) -> None:
         coalesce=True,
     )
     logger.info(
-        'Taobao keepalive tick registered (every 20 s, 120s slot grace)'
+        'Taobao keepalive tick registered '
+        '(every 20 s, 120s slot grace, timezone=%s)',
+        effective_tz,
     )

@@ -31,7 +31,12 @@ from app.main_3_4.slot_state import (
     select_active_candidates_by_slot,
     select_primary_candidate,
 )
-from app.main_3_4.slot_utils import effective_slot_index, extract_source_url
+from app.main_3_4.slot_utils import (
+    candidate_target_aspect,
+    effective_slot_index,
+    extract_source_url,
+    resolve_candidate_source_index,
+)
 from app.main_3_4.state import (
     DEFAULT_MAX_AUTO_RETRIES,
     AIOutcome,
@@ -63,6 +68,7 @@ from app.taobao_publish.models import (
 )
 
 SUPPORTED_PLATFORMS = frozenset({'taobao', 'tmall'})
+VALID_SHELF_STATUSES = frozenset({'on_sale', 'in_stock', 'delisted'})
 
 
 def now_iso() -> str:
@@ -215,6 +221,11 @@ def item_to_out(
                 if entry['candidate'] is not None
                 else None
             ),
+            square_candidate=(
+                _to_out(entry['square_candidate'])
+                if entry.get('square_candidate') is not None
+                else None
+            ),
             state=entry['state'],
             source_image_url=entry['source_image_url'],
             retry_count=entry['retry_count'],
@@ -230,6 +241,7 @@ def item_to_out(
         source_images=sources,
         current_3_4_images=cur_3_4,
         slot_occupancy_known=occupancy is not None,
+        shelf_status=getattr(item, 'shelf_status', None),
         status=item.status,
         auto_retry_count=item.auto_retry_count,
         max_auto_retries=DEFAULT_MAX_AUTO_RETRIES,
@@ -335,8 +347,9 @@ def build_writeback_plan(
                     f'/api/stores/{item.store_id}/main-3-4/candidates/'
                     f'{cand.candidate_id}/download'
                 ),
-                source_index=(slot - 1) if slot is not None else None,
+                source_index=resolve_candidate_source_index(cand, sources),
                 source_image_url=src_url,
+                target_aspect=candidate_target_aspect(cand),
             )
         )
     return WritebackPlanResponse(
