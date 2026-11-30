@@ -64,11 +64,13 @@ UNSUPPORTED_URL_DETAIL = (
 # ONLY those, NOT the whole ~/.vibe-seller runtime dir (which holds the
 # DB, jwt_secret, store notes) — that would let the agent exfiltrate
 # secrets through a bot. This also blocks reads like ~/.ssh.
-_ALLOWED_FILE_ROOTS = (
-    Path('/tmp').resolve(),
-    Path('/private/tmp').resolve(),
-    DOWNLOADS_DIR.resolve(),
-)
+_LEGACY_TEMP_ROOTS = (Path('/tmp').resolve(), Path('/private/tmp').resolve())
+
+
+def send_file_staging_dir() -> Path:
+    path = DOWNLOADS_DIR / 'chat-bot-staging'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _resolve_safe_file(raw_path: str) -> Path:
@@ -85,7 +87,7 @@ def _resolve_safe_file(raw_path: str) -> Path:
         resolved = Path(expanded).resolve()
     except (OSError, RuntimeError):
         raise HTTPException(status_code=400, detail='Invalid file path')
-    for root in _ALLOWED_FILE_ROOTS:
+    for root in (*_LEGACY_TEMP_ROOTS, DOWNLOADS_DIR.resolve()):
         if resolved == root or root in resolved.parents:
             return resolved
     raise HTTPException(

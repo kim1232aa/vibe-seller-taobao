@@ -31,6 +31,7 @@ from packaging.version import Version
 
 from app import bundle, claude_cli_install, login_autostart, uv_tool
 from app.platform import (
+    IS_WINDOWS,
     collect_agent_descendants,
     find_pid_listening_on_port,
     is_process_alive,
@@ -245,6 +246,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if args.foreground or args.dev:
         import uvicorn  # noqa: PLC0415
 
+        os.environ['BACKEND_PORT'] = str(port)
         uvicorn.run('app.main:app', host=host, port=port, reload=args.dev)
         return 0
 
@@ -293,7 +295,12 @@ def _cmd_start(args: argparse.Namespace) -> int:
     # read_text default to UTF-8 process-wide, fixing the bug class
     # rather than one call site at a time.
     env['PYTHONUTF8'] = '1'
-    npm_global_bin = Path.home() / '.npm-global' / 'bin'
+    env['BACKEND_PORT'] = str(port)
+    app_data = env.get('APPDATA')
+    npm_global_bin = (
+        Path(app_data) / 'npm' if IS_WINDOWS and app_data
+        else Path.home() / '.npm-global' / 'bin'
+    )
     if npm_global_bin.is_dir():
         env['PATH'] = f'{npm_global_bin}{os.pathsep}{env.get("PATH", "")}'
 

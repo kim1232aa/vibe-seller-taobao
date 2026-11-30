@@ -55,6 +55,18 @@ def test_the_process_the_file_was_written_for_is_the_server(pid_file):
     assert pid_file.exists()
 
 
+def test_foreground_launch_uses_selected_port_for_internal_tools(monkeypatch):
+    monkeypatch.setenv('BACKEND_PORT', '7777')
+    startup = mock.Mock(side_effect=lambda *a, **kw: (
+        kw['port'], os.environ['BACKEND_PORT'],
+    ))
+    monkeypatch.setattr('uvicorn.run', startup)
+
+    assert cli.main(['start', '--foreground', '--port', str(PORT)]) == 0
+    assert startup.call_args.kwargs['port'] == PORT
+    assert os.environ['BACKEND_PORT'] == str(PORT)
+
+
 def test_a_dead_pid_is_not_the_server(pid_file):
     child = subprocess.Popen([sys.executable, '-c', 'pass'])
     child.wait()

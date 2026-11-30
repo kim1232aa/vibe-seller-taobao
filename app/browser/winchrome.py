@@ -31,9 +31,10 @@ Per-store config (browser_config dict, set by BrowserManager)
 """
 
 import asyncio
+import json
 import logging
-import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import time
@@ -47,23 +48,21 @@ from app.config import DOWNLOADS_DIR, LOCALHOST
 
 logger = logging.getLogger(__name__)
 
-# Chrome executable paths to probe on Windows (via /mnt/c in WSL).
-_CHROME_CANDIDATES = [
-    r'C:\Program Files\Google\Chrome\Application\chrome.exe',
-    r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
-]
-_CHROME_CANDIDATES_WSL = [
-    '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
-    '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-]
-
-# Windows profile base dir for per-store Chrome profiles.
-_PROFILE_BASE_WIN = r'C:\Users\Administrator\AppData\Local\vibe-seller-chrome'
-
-# Windows download base dir. Native Windows Chrome can only write
-# downloads to a Windows path (C:\...), so per-store downloads live here
-# and are surfaced to WSL agents via a symlink (see _ensure_download_link).
-_DOWNLOADS_BASE_WIN = rf'{_PROFILE_BASE_WIN}\downloads'
+_DISCOVER_CHROME = r"""
+$local = [Environment]::GetFolderPath('LocalApplicationData')
+$registered = @('HKCU:', 'HKLM:') | ForEach-Object {
+    $key = $_ + '\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+    if (Test-Path -LiteralPath $key) { (Get-Item -LiteralPath $key).GetValue('') }
+}
+$standard = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $local) |
+    Where-Object { $_ } | ForEach-Object {
+        Join-Path $_ 'Google\Chrome\Application\chrome.exe'
+    }
+$exe = (@($registered) + @($standard)) |
+    Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+    Select-Object -First 1
+@{chrome = $exe; local_appdata = $local} | ConvertTo-Json -Compress
+"""
 
 _TASK_PREFIX = 'VibeSeller-Chrome-'
 
@@ -79,30 +78,36 @@ def _is_wsl() -> bool:
         return False
 
 
-def _find_chrome_win_path() -> str | None:
-    """Return the first existing Windows Chrome path (as a Windows path)."""
-    for wsl_path, win_path in zip(
-        _CHROME_CANDIDATES_WSL, _CHROME_CANDIDATES, strict=False
-    ):
-        if os.path.isfile(wsl_path):
-            return win_path
-    return None
+def resolve_windows_chrome() -> tuple[str, pathlib.PureWindowsPath]:
+    """Find the Windows Chrome executable and this account's data root."""
+    try:
+        data = json.loads(_powershell(_DISCOVER_CHROME))
+    except (ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('Could not discover Windows Chrome via WSL.') from exc
+    chrome = data.get('chrome') if isinstance(data, dict) else None
+    local = data.get('local_appdata') if isinstance(data, dict) else None
+    if not isinstance(chrome, str) or not pathlib.PureWindowsPath(chrome).is_absolute():
+        raise RuntimeError('Google Chrome was not found on the Windows host.')
+    if not isinstance(local, str) or not pathlib.PureWindowsPath(local).is_absolute():
+        raise RuntimeError('Windows did not provide the current account’s LocalAppData directory.')
+    return chrome, pathlib.PureWindowsPath(local) / 'vibe-seller-chrome'
 
 
 def _powershell(cmd: str, timeout: int = 30) -> str:
     """Run a PowerShell command via WSL interop, return stdout."""
+    shell = shutil.which('powershell.exe')
+    if not shell:
+        raise RuntimeError('WSL cannot locate powershell.exe through Windows interop PATH.')
     result = subprocess.run(
         [
-            '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
-            '-NonInteractive',
-            '-NoProfile',
-            '-Command',
-            cmd,
+            shell, '-NonInteractive', '-NoProfile', '-Command',
+            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
+            "$ErrorActionPreference = 'Stop'; " + cmd,
         ],
         capture_output=True,
-        text=True,
+        encoding='utf-8',
         timeout=timeout,
-        cwd='/mnt/c/',
+        check=True,
     )
     return result.stdout.strip()
 
@@ -121,18 +126,19 @@ def _create_chrome_task(
     """Create a Task Scheduler task that launches Chrome in the interactive session."""
     args = (
         f'--remote-debugging-port={debug_port} '
-        f'--no-first-run '
-        f'--no-default-browser-check '
-        f'--disable-popup-blocking '
-        f'--disable-infobars '
-        f'--user-data-dir={profile_dir}'
+        '--no-first-run --no-default-browser-check '
+        '--disable-popup-blocking --disable-infobars '
+        f'"--user-data-dir={profile_dir}"'
     )
+    executable_literal = chrome_path.replace("'", "''")
+    arguments_literal = args.replace("'", "''")
+    name_literal = task_name.replace("'", "''")
     ps = f"""
-$action   = New-ScheduledTaskAction -Execute '{chrome_path}' -Argument '{args}'
-$trigger  = New-ScheduledTaskTrigger -AtLogon
+$action = New-ScheduledTaskAction -Execute '{executable_literal}' -Argument '{arguments_literal}'
+$trigger = New-ScheduledTaskTrigger -AtLogon
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances IgnoreNew
-$principal= New-ScheduledTaskPrincipal -UserId (whoami) -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName '{task_name}' -Action $action `
+$principal = New-ScheduledTaskPrincipal -UserId (whoami) -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName '{name_literal}' -Action $action `
     -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Write-Output 'created'
 """
@@ -159,10 +165,14 @@ def _win_to_wsl(win_path: str) -> str:
     out = subprocess.run(
         ['wslpath', '-u', win_path],
         capture_output=True,
-        text=True,
+        encoding='utf-8',
         timeout=10,
+        check=True,
     )
-    return out.stdout.strip()
+    translated = out.stdout.strip()
+    if not translated or not pathlib.PurePosixPath(translated).is_absolute():
+        raise RuntimeError('WSL could not translate the Windows download directory.')
+    return translated
 
 
 def _ensure_download_link(
@@ -251,16 +261,8 @@ class WinChromeBackend(BrowserBackend):
         store_slug = browser_config.get('store_slug', 'default')
 
         task_name = f'{_TASK_PREFIX}{store_slug}'
-        profile_dir = rf'{_PROFILE_BASE_WIN}\{store_slug}'
-
-        # Ensure Chrome is installed on the Windows side.
-        chrome_path = _find_chrome_win_path()
-        if not chrome_path:
-            raise RuntimeError(
-                'Google Chrome not found on Windows. '
-                'Install Chrome at the default location and retry. '
-                f'Expected: {_CHROME_CANDIDATES[0]}'
-            )
+        chrome_path, chrome_root = await asyncio.to_thread(resolve_windows_chrome)
+        profile_dir = str(chrome_root / store_slug)
 
         # Create the Task Scheduler task if it doesn't exist yet.
         if not await asyncio.to_thread(_task_exists, task_name):
@@ -294,7 +296,7 @@ class WinChromeBackend(BrowserBackend):
         # writes via the Windows form (handed to CDP setDownloadBehavior),
         # the agent reads via the standard ~/.vibe-seller/downloads/<slug>
         # path, symlinked to the Windows-backed dir.
-        dl_win = rf'{_DOWNLOADS_BASE_WIN}\{store_slug}'
+        dl_win = str(chrome_root / 'downloads' / store_slug)
         await asyncio.to_thread(_prepare_win_download_dir, store_slug, dl_win)
 
         # Wrap with CDPMuxProxy so multiple tasks share one Chrome. The mux

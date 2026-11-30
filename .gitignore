@@ -82,8 +82,13 @@ refactor.md
 # e2e evidence (screenshots, logs) written by tests/e2e/evidence.py
 tests/e2e/artifacts/
 
-# Local reference repos and raw research docs (never commit)
+# Local reference files, delivery scratch space, and machine backups
 /refs/
+/参考软件/
+/pc_backup_*/
+/onemix_fix_deliver/
+/results_test.txt
+/dashboard_taobao_core/
 
 
 # credential dump: never track (tower spawn snapshots must not capture it)

@@ -391,7 +391,7 @@ session). So the `winchrome` backend (`app/browser/winchrome.py`) runs
 
 - Set the store's `browser_backend = 'winchrome'`.
 - On first `browser/start`, the backend:
-  1. finds `chrome.exe` via `/mnt/c/...`,
+  1. finds `chrome.exe` through Windows registry and install directories using `powershell.exe` from the WSL interop `PATH`, and uses the current account's LocalAppData for new browser profiles,
   2. creates a Task Scheduler task `VibeSeller-Chrome-<slug>` (interactive
      session, so the window is visible) that launches Chrome with
      `--remote-debugging-port=<debug_port> --user-data-dir=<per-store>`,

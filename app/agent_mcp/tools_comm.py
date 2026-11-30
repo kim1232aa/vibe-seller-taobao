@@ -17,6 +17,7 @@ the drift guard on docs cannot lose them):
 * ``manage_chat_bot(send=…)`` posts a REAL message to the group.
 """
 
+import asyncio
 import base64
 import binascii
 from pathlib import Path
@@ -430,21 +431,6 @@ _CHAT_EDIT_FIELDS = (
 )
 
 
-def _send_file_staging_dir() -> Path:
-    """A directory the send-file route's own guard accepts.
-
-    The route resolves the caller's path and requires it under /tmp,
-    /private/tmp or the downloads dir — its private constant IS the
-    list, so the staging dir is taken from it rather than
-    re-declared here (the two cannot drift apart). Falls back to
-    /tmp, which every POSIX install has.
-    """
-    for root in chat_bots_route._ALLOWED_FILE_ROOTS:  # noqa: SLF001
-        if root.name == 'tmp' and root.is_dir():
-            return root
-    return Path('/tmp')
-
-
 def _decode_send_file(args: dict) -> tuple[bytes, str]:
     """Decode send_file's content_base64 + filename, with the rule-4
     cap. Returns (payload, safe filename) or raises ToolError."""
@@ -671,16 +657,10 @@ async def manage_chat_bot(ctx: McpContext, args: dict) -> dict:
     # path inside its allowed roots, and clean up.
     payload, filename = _decode_send_file(args)
     bot_id = require(args, 'bot_id')
-    # The staging dir is the ROUTE'S own allowed tmp root, not
-    # tempfile.gettempdir(): on macOS the system temp is
-    # /var/folders/…, which the route's _resolve_safe_file rejects
-    # (it allows /tmp, /private/tmp and the downloads dir) — the
-    # tool would hand the route a path its own guard refuses. The
-    # prefix keeps these identifiable if a send crashes.
     file = None
     try:
         with tempfile.NamedTemporaryFile(
-            dir=str(_send_file_staging_dir()),
+            dir=chat_bots_route.send_file_staging_dir(),
             prefix='mcp-bot-send-',
             suffix=f'-{filename}',
             delete=False,
@@ -697,4 +677,4 @@ async def manage_chat_bot(ctx: McpContext, args: dict) -> dict:
         return redact(result)
     finally:
         if file is not None:
-            Path(file.name).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(file.name).unlink, missing_ok=True)

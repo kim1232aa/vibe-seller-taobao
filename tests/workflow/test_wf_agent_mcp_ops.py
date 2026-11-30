@@ -544,7 +544,11 @@ class TestManageProfile:
             {'action': 'validate', 'env': PROFILE_ENV},
         )
         assert data['ok'] is True
-        probe.assert_awaited_once_with(PROFILE_ENV)
+        # The route forwards the client-chosen backend/api_format so
+        # the probe speaks the right API shape (0f792c33).
+        probe.assert_awaited_once_with(
+            PROFILE_ENV, backend='auto', api_format='anthropic'
+        )
         # Nothing was persisted.
         assert not isolated_profiles.exists()
 
@@ -1192,16 +1196,20 @@ class TestManageChatBot:
         assert posted[-1][2] == 'deploy done'
 
     async def test_send_file_decodes_base64_and_cleans_up(
-        self, admin_client, monkeypatch
+        self, admin_client, monkeypatch, tmp_path
     ):
+        downloads = tmp_path / 'configured-downloads'
+        monkeypatch.setattr('app.routers.chat_bots.DOWNLOADS_DIR', downloads)
         bot_id = await self._create(admin_client)
         uploaded = {}
 
         async def fake_send_file(url, path):
             uploaded['url'] = url
             uploaded['path'] = Path(path)
-            uploaded['existed'] = Path(path).exists()
-            uploaded['content'] = Path(path).read_bytes()
+            uploaded['existed'] = await asyncio.to_thread(Path(path).exists)
+            uploaded['content'] = await asyncio.to_thread(
+                Path(path).read_bytes
+            )
             return True, None
 
         monkeypatch.setattr(
@@ -1223,6 +1231,7 @@ class TestManageChatBot:
         assert uploaded['existed'] is True
         assert uploaded['content'] == b'report,attach'
         assert uploaded['path'].name.endswith('report.txt')
+        assert uploaded['path'].is_relative_to(downloads)
         # The temp file is gone once the tool returns.
         assert not uploaded['path'].exists()
 
