@@ -49,14 +49,16 @@ interface CreateTaskModalProps {
   profiles?: Profile[]
   defaultProfileId?: string
   modelPresets?: TaskModelPresets
+  /** Optional prefilled description when launched from a quick-action card. */
+  initialPrompt?: string
   /** One prompt box: `title` is always '' and the server derives it
    *  from `description` (app/task_title.py). */
   onSubmit: (title: string, description: string, files: PendingFile[], platform?: string, country?: string, ai?: TaskAISelection) => Promise<void>
 }
 
-export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit, profiles, defaultProfileId = 'default', modelPresets }: CreateTaskModalProps) {
+export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit, profiles, defaultProfileId = 'default', modelPresets, initialPrompt = '' }: CreateTaskModalProps) {
   const { t } = useTranslation()
-  const [modalPrompt, setModalPrompt] = useState('')
+  const [modalPrompt, setModalPrompt] = useState(initialPrompt)
   const [modalFiles, setModalFiles] = useState<PendingFile[]>([])
   const [modalCreating, setModalCreating] = useState(false)
   const [aiDraft, setAiDraft] = useState<TaskAISelection>()

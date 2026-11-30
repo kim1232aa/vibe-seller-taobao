@@ -94,6 +94,7 @@ export default function App() {
   const { selectedZiniaoAccountId, setSelectedZiniaoAccountId, setZiniaoBrowsers, selectedBrowserOauth, setSelectedBrowserOauth, loadZiniaoAccounts } = ziniao
   const { yuehulianStores, yuehulianError, fetchingYuehulian, fetchYuehulianStores, resetYuehulian } = useYuehulian()
   const [showCreateTask, setShowCreateTask] = useState(false)
+  const [createTaskPrefill, setCreateTaskPrefill] = useState('')
   const aiGate = useAiSetupGate()
 
   // Agent state
@@ -675,7 +676,7 @@ export default function App() {
           chatAttachments={chatAttachments} setChatAttachments={setChatAttachments} debugMode={debugMode} setDebugMode={setDebugMode}
           profiles={profiles} taskAI={taskAI.selection} onTaskAIChange={taskAI.update} taskModelPresets={taskModelPresets}
           currentUser={currentUser} showAllTasks={showAllScope}
-          openCreateModal={() => aiGate.guardOpen(() => setShowCreateTask(true))} selectTask={selectTask}
+          openCreateModal={(prefill?: string) => aiGate.guardOpen(() => { setCreateTaskPrefill(typeof prefill === 'string' ? prefill : ''); setShowCreateTask(true) })} selectTask={selectTask}
           stopAgent={stopAgent} deleteTask={deleteTask}
           retryTask={async id => { await retryTask(id); taskAI.submitted() }}
           continueTask={async id => { await continueTask(id); taskAI.submitted() }}
@@ -764,7 +765,8 @@ export default function App() {
       {showCreateTask && <CreateTaskModal
         showAllTasks={showAllTasks} storeName={selectedStore?.name} selectedStore={selectedStore}
         profiles={profiles} defaultProfileId={selectedProfileId} modelPresets={taskModelPresets}
-        onClose={() => setShowCreateTask(false)} onSubmit={submitCreateTask}
+        initialPrompt={createTaskPrefill}
+        onClose={() => { setShowCreateTask(false); setCreateTaskPrefill('') }} onSubmit={submitCreateTask}
       />}
       {aiGate.prompt}
       {showCreateSchedule && (

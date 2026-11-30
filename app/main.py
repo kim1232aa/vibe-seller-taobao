@@ -260,6 +260,11 @@ async def lifespan(app: FastAPI):
     # server instance as idle — in-memory state is fresh.
     await browser_manager.cleanup_stale_sessions()
     await _recover_stuck_main_3_4_items()
+    from app.routers.main_3_4_scan_jobs import (  # noqa: PLC0415
+        get_scan_job_manager,
+    )
+
+    await get_scan_job_manager(app).recover()
     start_scheduler(keepalive_timezone=await _resolve_keepalive_timezone())
     await rebuild_schedule_jobs()
     await _refresh_dida365_token()
@@ -425,6 +430,14 @@ async def lifespan(app: FastAPI):
     await chromium_engine.stop()
     # A workplace-CLI login waiting for a scan must not outlive us.
     await cli_login_manager.shutdown()
+    try:
+        from app.routers.main_3_4_scan_jobs import (  # noqa: PLC0415
+            get_scan_job_manager,
+        )
+
+        await get_scan_job_manager(app).stop()
+    except Exception as e:
+        logger.warning('main_3_4 scan job stop failed: %s', e)
     await task_queue_scheduler.stop()
     stop_scheduler()
     # In-flight sync runs are OUR asyncio tasks, not APScheduler's —

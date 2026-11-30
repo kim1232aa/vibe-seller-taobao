@@ -1,7 +1,8 @@
 import { useTranslation } from 'react-i18next'
 import type { Main34AiGenerationMode, Main34BannerNotice, Main34ReviewLoopEntry } from '../../api'
-import type { BatchJobOut, GenerationMethod, Main34Counts } from '../../types'
+import type { BatchJobOut, GenerationMethod, Main34Counts, ScanJobOut } from '../../types'
 import { batchJobSlotStats } from './batchJobHelpers'
+import { scanJobProgressPct, scanJobProgressText } from './scanJobHelpers'
 import { WorkbenchStatsBar } from './WorkbenchStatsBar'
 import type { PromptStyleValue } from './workbenchOptions'
 import { REVIEW_MODEL_OPTIONS } from './workbenchOptions'
@@ -53,6 +54,13 @@ export interface WorkbenchToolbarProps {
   bannerNotice: Main34BannerNotice | null
   onDismissBanner: () => void
   reviewLoops: Main34ReviewLoopEntry[]
+  activeScanJob?: ScanJobOut | null
+  cancellingScan?: boolean
+  onCancelScan?: () => void
+  openingBrowser?: boolean
+  onOpenBrowser?: () => void
+  captchaBusy?: boolean
+  onSolveCaptcha?: () => void
   onScan: () => void
   onBatchGenerate: () => void
 }
@@ -94,6 +102,13 @@ export function WorkbenchToolbar({
   bannerNotice,
   onDismissBanner,
   reviewLoops,
+  activeScanJob = null,
+  cancellingScan = false,
+  onCancelScan,
+  openingBrowser = false,
+  onOpenBrowser,
+  captchaBusy = false,
+  onSolveCaptcha,
   onScan,
   onBatchGenerate,
 }: WorkbenchToolbarProps) {
@@ -181,6 +196,54 @@ export function WorkbenchToolbar({
         </div>
       )}
 
+      {activeScanJob && (
+        <div
+          data-testid="scan-progress-banner"
+          className="px-4 py-2 bg-sky-50 border-b border-sky-200 text-sky-900 text-xs shrink-0 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <SpinnerIcon />
+              {scanJobProgressText(activeScanJob, t)}
+            </span>
+            <div className="flex items-center gap-2">
+              {(() => {
+                const pct = scanJobProgressPct(activeScanJob)
+                return pct !== null ? (
+                  <span className="tabular-nums text-[11px] font-medium text-sky-700">
+                    {pct}%
+                  </span>
+                ) : null
+              })()}
+              {onCancelScan && (
+                <button
+                  type="button"
+                  data-testid="cancel-scan-job-btn"
+                  disabled={cancellingScan}
+                  onClick={onCancelScan}
+                  className="px-2 py-0.5 text-[11px] font-medium rounded border border-rose-300 bg-white text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  {cancellingScan
+                    ? t('mainImageWorkbench.scanJob.cancelling', '取消中…')
+                    : t('mainImageWorkbench.scanJob.cancel', '取消盘点')}
+                </button>
+              )}
+            </div>
+          </div>
+          {(() => {
+            const pct = scanJobProgressPct(activeScanJob)
+            return pct !== null ? (
+              <div className="w-full h-1.5 bg-sky-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-sky-600 transition-all duration-150"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            ) : null
+          })()}
+        </div>
+      )}
+
       {(activeBatchJob || batchProgress) && (
         <div
           data-testid="batch-progress-banner"
@@ -244,15 +307,41 @@ export function WorkbenchToolbar({
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
+            {onOpenBrowser && (
+              <button
+                type="button"
+                data-testid="workbench-open-browser-btn"
+                onClick={onOpenBrowser}
+                disabled={openingBrowser}
+                className="px-3 py-1.5 text-xs font-medium bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50 shadow-sm whitespace-nowrap"
+              >
+                {openingBrowser && <SpinnerIcon />}
+                {openingBrowser
+                  ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
+                  : t('taobaoQuick.openBrowserShort', '打开浏览器')}
+              </button>
+            )}
+            {onSolveCaptcha && (
+              <button
+                type="button"
+                onClick={onSolveCaptcha}
+                disabled={captchaBusy}
+                className="px-3 py-1.5 text-xs font-medium bg-white border border-blue-300 text-blue-700 rounded-lg hover:bg-blue-50 flex items-center gap-1.5 disabled:opacity-50 shadow-sm whitespace-nowrap"
+              >
+                {captchaBusy
+                  ? t('mainImageWorkbench.captchaWaitingSlider', '等待滑块…')
+                  : t('mainImageWorkbench.captchaSolve', '过验证')}
+              </button>
+            )}
             <button
               type="button"
               onClick={onScan}
               disabled={scanning}
-              className="px-3 py-1.5 text-xs font-medium bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 flex items-center gap-1.5 disabled:opacity-50 shadow-sm whitespace-nowrap"
+              className="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 flex items-center gap-1.5 disabled:opacity-50 shadow-sm whitespace-nowrap"
             >
               {scanning ? (
                 <>
-                  <div className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+                  <SpinnerIcon />
                   {t('mainImageWorkbench.scanning', '正在盘点…')}
                 </>
               ) : (
@@ -261,15 +350,6 @@ export function WorkbenchToolbar({
                   {t('mainImageWorkbench.rescan', '重新盘点')}
                 </>
               )}
-            </button>
-            <button
-              type="button"
-              onClick={onBatchGenerate}
-              disabled={selectedCount === 0 || loading || isBatchRunning}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm whitespace-nowrap"
-            >
-              {isBatchRunning && <SpinnerIcon />}
-              {isBatchRunning ? batchSubmittingText : t('mainImageWorkbench.startProcessing', '开始处理')}
             </button>
           </div>
         </div>
@@ -282,7 +362,8 @@ export function WorkbenchToolbar({
       </div>
 
       <div className="px-4 py-3 bg-white border-b border-gray-200 shrink-0 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        {/* Row 1: Filter & Search */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             {filterButtons.map(btn => (
               <button
@@ -301,6 +382,48 @@ export function WorkbenchToolbar({
             ))}
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  onCommitSearch(searchQuery)
+                }
+              }}
+              placeholder={t('mainImageWorkbench.searchPlaceholder', '搜索：商品名 / 商品ID')}
+              className="w-56 sm:w-64 px-3 py-1 text-xs bg-gray-50 border border-gray-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:bg-white"
+            />
+
+            {setShelfStatusFilter && (
+              <div
+                data-testid="shelf-filter-group"
+                className="inline-flex items-center rounded-md border border-gray-300 overflow-hidden bg-white"
+              >
+                {shelfFilterButtons.map(btn => (
+                  <button
+                    key={btn.key}
+                    type="button"
+                    data-testid={`shelf-filter-${btn.key}`}
+                    onClick={() => setShelfStatusFilter(btn.key)}
+                    className={`px-2.5 py-1 text-xs whitespace-nowrap transition-colors ${
+                      shelfStatusFilter === btn.key
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    {btn.label}
+                    {btn.count !== undefined ? ` (${btn.count})` : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: Generation & Review Controls + Single Batch Action */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-gray-50/90 border border-gray-200">
           <div className="flex items-center gap-2.5 flex-wrap">
             <label className="inline-flex items-center gap-1 text-xs text-gray-600">
               <span>{t('mainImageWorkbench.generationMethodLabel', '生成方式：')}</span>
@@ -416,7 +539,9 @@ export function WorkbenchToolbar({
                 ))}
               </select>
             </label>
+          </div>
 
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
             <span className="text-xs text-gray-500 whitespace-nowrap" data-testid="selected-count-label">
               {selectedCount > 0
                 ? t('mainImageWorkbench.selectedCountCrossPage', {
@@ -430,7 +555,7 @@ export function WorkbenchToolbar({
                 type="button"
                 data-testid="clear-selection-btn"
                 onClick={onClearSelection}
-                className="px-2 py-0.5 text-[11px] text-gray-600 bg-gray-100 hover:bg-gray-200 rounded whitespace-nowrap"
+                className="px-2 py-0.5 text-[11px] text-gray-600 bg-white border border-gray-200 hover:bg-gray-100 rounded whitespace-nowrap"
               >
                 {t('mainImageWorkbench.clearSelection', '清空选择')}
               </button>
@@ -439,51 +564,12 @@ export function WorkbenchToolbar({
               type="button"
               onClick={onBatchGenerate}
               disabled={selectedCount === 0 || loading || isBatchRunning}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-sm"
             >
               {isBatchRunning && <SpinnerIcon />}
               {isBatchRunning ? batchSubmittingText : t('mainImageWorkbench.batchGenerate', '批量生成')}
             </button>
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Enter') {
-                onCommitSearch(searchQuery)
-              }
-            }}
-            placeholder={t('mainImageWorkbench.searchPlaceholder', '搜索：商品名 / 商品ID')}
-            className="w-full sm:w-72 px-3 py-1.5 text-xs bg-gray-50 border border-gray-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:bg-white"
-          />
-
-          {setShelfStatusFilter && (
-            <div
-              data-testid="shelf-filter-group"
-              className="inline-flex items-center rounded-md border border-gray-300 overflow-hidden bg-white"
-            >
-              {shelfFilterButtons.map(btn => (
-                <button
-                  key={btn.key}
-                  type="button"
-                  data-testid={`shelf-filter-${btn.key}`}
-                  onClick={() => setShelfStatusFilter(btn.key)}
-                  className={`px-2.5 py-1 text-xs whitespace-nowrap transition-colors ${
-                    shelfStatusFilter === btn.key
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                >
-                  {btn.label}
-                  {btn.count !== undefined ? ` (${btn.count})` : ''}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       </div>
     </>

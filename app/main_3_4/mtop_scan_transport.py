@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 import inspect
@@ -40,7 +41,8 @@ from app.main_3_4.state import WorkbenchItemStatus
 _API = 'mtop.taobao.sell.pc.manage.async'
 _TABLE_PATH = '/taobao/manager/table.htm'
 _DEFAULT_PAGE_SIZE = 20
-_DEFAULT_MAX_PAGES = 50
+_DEFAULT_MAX_PAGES = 500
+DEFAULT_MTOP_PAGE_DELAY_S = 0.35
 _PIX_RE = re.compile(r'([1-9][0-9]{0,5})x([1-9][0-9]{0,5})')
 _DIM_RE = re.compile(r'[1-9][0-9]{0,5}')
 _ITEM_ID_LINE_RE = re.compile(r'^ID[:：]\s*[A-Za-z0-9_-]*$', re.IGNORECASE)
@@ -636,6 +638,7 @@ class _BaseMtopScanTransport:
         tab: str = 'all_sucai',
         start_page: int = 1,
         on_page: Callable[[ScannedPageResult], Any] | None = None,
+        page_delay_s: float = 0.0,
     ) -> ProgressiveScanResult:
         """Scan pages sequentially, calling ``on_page`` after each valid page."""
         for name, val in (
@@ -673,6 +676,8 @@ class _BaseMtopScanTransport:
             )
 
         for step in range(max_pages):
+            if step > 0 and page_delay_s > 0:
+                await asyncio.sleep(page_delay_s)
             page = start_page + step
             result = await self.scan_page(page, page_size=page_size, tab=tab)
             if not result.ok:
@@ -738,9 +743,17 @@ class MtopScanTransport(_BaseMtopScanTransport):
     cookies: Mapping[str, str] = field(default_factory=dict, repr=False)
     client: httpx.AsyncClient | None = field(default=None, repr=False)
     executor: MtopExecutor | None = field(default=None, repr=False)
+    page_delay_s: float | None = None
 
     def _get_executor(self) -> MtopExecutor:
         return self.executor or CookieMtopExecutor(self.cookies, self.client)
+
+    def _effective_page_delay_s(self, override: float | None) -> float:
+        if override is not None:
+            return max(0.0, float(override))
+        if self.page_delay_s is not None:
+            return max(0.0, float(self.page_delay_s))
+        return DEFAULT_MTOP_PAGE_DELAY_S if self.executor is None else 0.0
 
     async def scan_inventory_pages(
         self,
@@ -750,7 +763,9 @@ class MtopScanTransport(_BaseMtopScanTransport):
         tab: str = 'all_sucai',
         start_page: int = 1,
         on_page: Callable[[ScannedPageResult], Any] | None = None,
+        page_delay_s: float | None = None,
     ) -> ProgressiveScanResult:
+        delay = self._effective_page_delay_s(page_delay_s)
         if self.executor is None and self.client is None:
             async with httpx.AsyncClient(trust_env=False) as client:
                 return await replace(self, client=client).scan_inventory_pages(
@@ -759,6 +774,7 @@ class MtopScanTransport(_BaseMtopScanTransport):
                     tab=tab,
                     start_page=start_page,
                     on_page=on_page,
+                    page_delay_s=delay,
                 )
         return await super().scan_inventory_pages(
             page_size=page_size,
@@ -766,6 +782,7 @@ class MtopScanTransport(_BaseMtopScanTransport):
             tab=tab,
             start_page=start_page,
             on_page=on_page,
+            page_delay_s=delay,
         )
 
 

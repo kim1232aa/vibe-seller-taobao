@@ -28,6 +28,7 @@ import {
   StoreMainImageWorkbenchPane,
 } from '../components/mainImageWorkbenchGuide/MainImageWorkbenchGuide'
 import { CollectItemPane } from '../components/collect/CollectItemPane'
+import { TaobaoQuickActions } from '../components/tasks/TaobaoQuickActions'
 import {
   formatTasksDate as formatDate,
   useTasksViewNavigation,
@@ -67,7 +68,7 @@ export interface TasksViewProps {
   taskAI?: TaskAISelection; onTaskAIChange?: (selection: TaskAISelection) => void
   taskModelPresets?: TaskModelPresets
   currentUser: AuthUser; showAllTasks: boolean
-  openCreateModal: () => void; selectTask: (task: Task) => void
+  openCreateModal: (prefill?: string) => void; selectTask: (task: Task) => void
   stopAgent: () => Promise<void> | void; retryTask: (taskId: string) => Promise<void> | void
   continueTask: (taskId: string) => Promise<void> | void; deleteTask: (taskId: string) => void
   selectAnswer: (questionText: string, answer: string) => void
@@ -293,7 +294,7 @@ export function TasksView({
                 </div>
                 {!isMainImageTab && (
                   <button
-                    onClick={taskSubTab === 'onetime' ? openCreateModal : () => setShowCreateSchedule(true)}
+                    onClick={() => (taskSubTab === 'onetime' ? openCreateModal() : setShowCreateSchedule(true))}
                     className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 flex items-center gap-1"
                   >
                     <span className="text-base leading-none">+</span> {taskSubTab === 'onetime' ? t('tasks.newTask') : t('schedules.newSchedule')}
@@ -331,7 +332,11 @@ export function TasksView({
                   }}
                 />
               ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
-                <MainImageWorkbenchGuide />
+                <MainImageWorkbenchGuide
+                  store={selectedStore}
+                  onOpenCollect={onSelectCollect}
+                  onOpenTasks={onSelectOnetime}
+                />
               ) : taskSubTab === 'onetime' ? (
                 tasksLoading ? (
                   <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
@@ -378,7 +383,7 @@ export function TasksView({
                       <div className="text-gray-300 text-4xl mb-3">&#9998;</div>
                       <p className="text-sm text-gray-500 mb-3">{t('tasks.noTasks')}</p>
                       <button
-                        onClick={openCreateModal}
+                        onClick={() => openCreateModal()}
                         className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700"
                       >
                         + {t('tasks.createFirstTask')}
@@ -790,6 +795,13 @@ export function TasksView({
               </div>
             </div>
           </>
+        ) : selectedStore && isTaobaoOrTmall && taskSubTab === 'onetime' ? (
+          <TaobaoQuickActions
+            store={selectedStore}
+            onOpenMainImage={onSelectMainImage}
+            onOpenCollect={onSelectCollect}
+            onStartSkillTask={(prompt) => openCreateModal(prompt)}
+          />
         ) : (
           <div className="flex items-center justify-center h-full text-gray-400">
             {taskPanelActive ? t('tasks.selectTaskHint') : t('tasks.selectStoreHint')}

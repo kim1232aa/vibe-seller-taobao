@@ -713,6 +713,7 @@ export interface WorkbenchListResponse {
   supported: boolean
   platforms: string[]
   batch_jobs_supported?: boolean
+  scan_jobs_supported?: boolean
   last_scanned_at: string | null
   counts: Record<string, number>
   shelf_counts?: Record<string, number>
@@ -721,6 +722,46 @@ export interface WorkbenchListResponse {
   total?: number
   limit?: number
   offset?: number
+}
+
+export type ScanJobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'human_required'
+  | 'login_required'
+  | 'failed'
+  | 'interrupted'
+  | 'cancelled'
+
+export type ScanJobPhase =
+  | 'preparing'
+  | 'scanning_pages'
+  | 'scanning_shelf'
+  | 'reconciling'
+  | 'done'
+
+export interface ScanJobOut {
+  job_id: string
+  store_id: string
+  status: ScanJobStatus
+  phase: ScanJobPhase
+  mode: 'auto' | 'mtop' | 'cdp' | string
+  start_page: number
+  last_completed_page: number | null
+  next_page: number | null
+  pages_scanned: number
+  total_pages: number | null
+  total_items: number | null
+  page_size: number
+  persisted_count: number
+  gate_resolution?: string | null
+  error_code?: string | null
+  detail?: string | null
+  resumable: boolean
+  created_at: string
+  updated_at: string
+  completed_at?: string | null
 }
 
 export type Main34ItemsResponse = WorkbenchListResponse

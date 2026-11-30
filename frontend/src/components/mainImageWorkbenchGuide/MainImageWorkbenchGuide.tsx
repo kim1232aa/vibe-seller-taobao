@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { api } from '../../api'
 import type { Store, Task } from '../../types'
 import { MainImageWorkbench } from '../../views/MainImageWorkbench'
 
@@ -67,8 +69,32 @@ export function TasksViewSubTabs({
   )
 }
 
-export function MainImageWorkbenchGuide() {
+export function MainImageWorkbenchGuide({
+  store,
+  onOpenCollect,
+  onOpenTasks,
+}: {
+  store?: Store
+  onOpenCollect?: () => void
+  onOpenTasks?: () => void
+} = {}) {
   const { t } = useTranslation()
+  const [launching, setLaunching] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const handleOpenBrowser = async () => {
+    if (!store || launching) return
+    setLaunching(true)
+    setNotice(null)
+    try {
+      await api.post(`/api/stores/${store.id}/browser/start`)
+      setNotice(t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'))
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : t('taobaoQuick.browserStartFailed', '启动店铺浏览器失败'))
+    } finally {
+      setLaunching(false)
+    }
+  }
 
   return (
     <div className="p-4 space-y-3">
@@ -83,6 +109,42 @@ export function MainImageWorkbenchGuide() {
           <li>{t('mainImageWorkbench.step6', '千牛回读验证')}</li>
         </ol>
       </div>
+
+      {store && (
+        <div className="p-3 bg-white rounded-lg border border-gray-200 space-y-2">
+          <div className="text-xs font-medium text-gray-800">{t('taobaoQuick.storeShortcuts', '店铺快捷操作')}</div>
+          <button
+            type="button"
+            onClick={handleOpenBrowser}
+            disabled={launching}
+            className="w-full px-2.5 py-1.5 text-xs font-medium rounded-md border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 text-left"
+          >
+            {launching
+              ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
+              : t('taobaoQuick.openBrowser', '打开店铺浏览器 / 登录千牛')}
+          </button>
+          {onOpenCollect && (
+            <button
+              type="button"
+              onClick={onOpenCollect}
+              className="w-full px-2.5 py-1.5 text-xs font-medium rounded-md border border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100 text-left"
+            >
+              {t('taobaoQuick.gotoCollect', '前往商品采集与发布 →')}
+            </button>
+          )}
+          {onOpenTasks && (
+            <button
+              type="button"
+              onClick={onOpenTasks}
+              className="w-full px-2.5 py-1.5 text-xs font-medium rounded-md border border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100 text-left"
+            >
+              {t('taobaoQuick.gotoQuickHub', '查看千牛运营专家技能 →')}
+            </button>
+          )}
+          {notice && <p className="text-[11px] text-gray-600 leading-relaxed">{notice}</p>}
+        </div>
+      )}
+
       <div className="text-xs text-gray-500 leading-relaxed">
         {t('mainImageWorkbench.guideHint', '请在右侧工作台管理商品主图缺失与补齐状态。')}
       </div>

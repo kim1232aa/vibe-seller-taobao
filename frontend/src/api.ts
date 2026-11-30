@@ -8,6 +8,7 @@ import type {
   CreatedApiToken,
   WorkbenchListResponse,
   ScanResponse,
+  ScanJobOut,
   WorkbenchItemOut,
   CandidateOut,
   GenerateRequestBody,
@@ -256,6 +257,21 @@ export const main34Api = {
       ...(options?.start_page !== undefined ? { start_page: options.start_page } : {}),
       ...(options?.resume !== undefined ? { resume: options.resume } : {}),
     }),
+  createScanJob: (
+    storeId: string,
+    options?: { mode?: 'auto' | 'mtop' | 'cdp'; start_page?: number; resume?: boolean },
+  ): Promise<ScanJobOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan-jobs`, {
+      mode: options?.mode ?? 'auto',
+      ...(options?.start_page !== undefined ? { start_page: options.start_page } : {}),
+      ...(options?.resume !== undefined ? { resume: options.resume } : {}),
+    }),
+  getLatestScanJob: (storeId: string): Promise<ScanJobOut | null> =>
+    api.get(`/api/stores/${storeId}/main-3-4/scan-jobs/latest`),
+  getScanJob: (storeId: string, jobId: string): Promise<ScanJobOut> =>
+    api.get(`/api/stores/${storeId}/main-3-4/scan-jobs/${jobId}`),
+  cancelScanJob: (storeId: string, jobId: string): Promise<ScanJobOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/scan-jobs/${jobId}/cancel`, {}),
   createBatchJob: (
     storeId: string,
     // Snake_case only. Pass the toolbar state through buildMain34MethodBody

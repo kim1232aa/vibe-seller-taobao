@@ -264,6 +264,7 @@ class WorkbenchListResponse(BaseModel):
     supported: bool
     platforms: list[str]
     batch_jobs_supported: bool = False
+    scan_jobs_supported: bool = False
     last_scanned_at: str | None
     counts: dict[str, int]
     total: int = 0

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import inspect
 import json
-from pathlib import Path
-import re
+import logging
+import time
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -23,6 +23,14 @@ from app.main_3_4.mtop_scan_transport import (
     PageMtopScanTransport,
     ProgressiveScanResult,
     collect_shelf_item_ids,
+)
+from app.main_3_4.scan_checkpoint import (
+    ScanCheckpoint as ScanCheckpoint,
+    apply_item_filters as apply_item_filters,
+    build_shelf_counts as build_shelf_counts,
+    clear_scan_checkpoint as clear_scan_checkpoint,
+    load_scan_checkpoint as load_scan_checkpoint,
+    save_scan_checkpoint as save_scan_checkpoint,
 )
 from app.main_3_4.scanner import (
     DEFAULT_ALL_SUCAI_URL,
@@ -43,13 +51,13 @@ from app.main_3_4.state import WorkbenchItemStatus
 from app.models.main_3_4 import Main34Item
 from app.taobao_publish.submit_contract import GateResolution
 
-DEFAULT_MAX_SCAN_PAGES = 50
+DEFAULT_MAX_SCAN_PAGES = 500
+logger = logging.getLogger(__name__)
 _RESCANNABLE_STATUSES = (
     WorkbenchItemStatus.UNSCANNED.value,
     WorkbenchItemStatus.MISSING_3_4.value,
     WorkbenchItemStatus.DONE.value,
 )
-_SAFE_STORE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 
 
 @runtime_checkable
@@ -61,20 +69,6 @@ class CdpScanDriver(Protocol):
     def evaluate(self, script: str) -> Any: ...
 
     def wait(self, target: str | int = '#icestarkNode') -> Any: ...
-
-
-@dataclass(frozen=True)
-class ScanCheckpoint:
-    """Per-store progressive scan checkpoint for manual resume after block."""
-
-    store_id: str
-    mode: str
-    next_page: int
-    last_completed_page: int | None
-    total_items: int | None
-    page_size: int
-    persisted_count: int
-    updated_at: str
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -297,7 +291,19 @@ async def upsert_scan_entries(
         records.append((*norm, shelf))
 
     touched: list[Main34Item] = []
+    batch_item_ids = list({rec[0] for rec in records})
     by_item_id: dict[str, Main34Item] = {}
+    if batch_item_ids:
+        existing_rows = (
+            await db.execute(
+                select(Main34Item).where(
+                    Main34Item.store_id == store_id,
+                    Main34Item.item_id.in_(batch_item_ids),
+                )
+            )
+        ).scalars()
+        for row in existing_rows:
+            by_item_id[row.item_id] = row
     for (
         item_id,
         title,
@@ -307,17 +313,7 @@ async def upsert_scan_entries(
         scanned_status,
         shelf,
     ) in records:
-        existing = (
-            by_item_id.get(item_id)
-            or (
-                await db.execute(
-                    select(Main34Item).where(
-                        Main34Item.store_id == store_id,
-                        Main34Item.item_id == item_id,
-                    )
-                )
-            ).scalar_one_or_none()
-        )
+        existing = by_item_id.get(item_id)
         src_json = json.dumps(srcs, ensure_ascii=False)
         cur_json = json.dumps(cur_imgs, ensure_ascii=False)
         if existing is None:
@@ -418,126 +414,6 @@ async def reconcile_delisted_items(
     return delisted
 
 
-def _checkpoint_path(store_id: str) -> Path | None:
-    if not isinstance(store_id, str) or not _SAFE_STORE_ID_RE.fullmatch(
-        store_id
-    ):
-        return None
-    root = repo.VIBE_SELLER_DIR / 'data' / 'main_3_4_scan_checkpoints'
-    return root / f'{store_id}.json'
-
-
-def _read_checkpoint_sync(path: Path) -> ScanCheckpoint | None:
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            return None
-        return ScanCheckpoint(
-            store_id=str(raw['store_id']),
-            mode=str(raw.get('mode') or 'auto'),
-            next_page=int(raw['next_page']),
-            last_completed_page=(
-                int(raw['last_completed_page'])
-                if raw.get('last_completed_page') is not None
-                else None
-            ),
-            total_items=(
-                int(raw['total_items'])
-                if raw.get('total_items') is not None
-                else None
-            ),
-            page_size=int(raw.get('page_size') or 20),
-            persisted_count=int(raw.get('persisted_count') or 0),
-            updated_at=str(raw.get('updated_at') or ''),
-        )
-    except (OSError, KeyError, TypeError, ValueError):
-        return None
-
-
-def _write_checkpoint_sync(path: Path, checkpoint: ScanCheckpoint) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(asdict(checkpoint), ensure_ascii=False),
-        encoding='utf-8',
-    )
-
-
-def _delete_checkpoint_sync(path: Path) -> None:
-    if path.exists():
-        path.unlink()
-
-
-async def load_scan_checkpoint(store_id: str) -> ScanCheckpoint | None:
-    """Load the saved scan checkpoint for *store_id*, if any."""
-    path = _checkpoint_path(store_id)
-    if path is None:
-        return None
-    return await asyncio.to_thread(_read_checkpoint_sync, path)
-
-
-async def save_scan_checkpoint(checkpoint: ScanCheckpoint) -> None:
-    """Persist *checkpoint* off the event loop for subsequent resume."""
-    path = _checkpoint_path(checkpoint.store_id)
-    if path is None:
-        return
-    await asyncio.to_thread(_write_checkpoint_sync, path, checkpoint)
-
-
-async def clear_scan_checkpoint(store_id: str) -> None:
-    """Remove any saved scan checkpoint after a complete scan."""
-    path = _checkpoint_path(store_id)
-    if path is None:
-        return
-    await asyncio.to_thread(_delete_checkpoint_sync, path)
-
-
-def apply_item_filters(
-    stmt: Any,
-    *,
-    status: str | None = None,
-    shelf_status: str | None = None,
-    q: str | None = None,
-) -> Any:
-    """Apply validated status/shelf_status/search filters to item query."""
-    if status:
-        if status not in {s.value for s in WorkbenchItemStatus}:
-            raise HTTPException(400, detail=f'Invalid status filter: {status}')
-        stmt = stmt.where(Main34Item.status == status)
-    if shelf_status is not None and shelf_status != '':
-        if shelf_status not in repo.VALID_SHELF_STATUSES:
-            raise HTTPException(
-                400, detail=f'Invalid shelf_status filter: {shelf_status}'
-            )
-        stmt = stmt.where(Main34Item.shelf_status == shelf_status)
-    if q and q.strip():
-        needle = f'%{q.strip()}%'
-        stmt = stmt.where(
-            Main34Item.title.ilike(needle) | Main34Item.item_id.ilike(needle)
-        )
-    return stmt
-
-
-async def build_shelf_counts(db: AsyncSession, store_id: str) -> dict[str, int]:
-    """Count items by ``shelf_status`` (on_sale/in_stock/delisted/unknown)."""
-    rows = (
-        await db.execute(
-            select(Main34Item.shelf_status).where(
-                Main34Item.store_id == store_id
-            )
-        )
-    ).scalars()
-    counts = {'on_sale': 0, 'in_stock': 0, 'delisted': 0, 'unknown': 0}
-    total = 0
-    for shelf in rows:
-        key = shelf if shelf in counts else 'unknown'
-        counts[key] += 1
-        total += 1
-    counts['total'] = total
-    return counts
-
-
 async def _scan_human_gate(
     db: AsyncSession,
     store_id: str,
@@ -628,6 +504,20 @@ async def _load_ordered_items(
     return ordered
 
 
+@dataclass(frozen=True)
+class ScanProgressUpdate:
+    """Progress snapshot emitted by :func:`execute_store_scan`."""
+
+    phase: str
+    start_page: int
+    last_completed_page: int | None
+    next_page: int | None
+    pages_scanned: int
+    total_items: int | None
+    page_size: int
+    persisted_count: int
+
+
 async def execute_store_scan(
     db: AsyncSession,
     store_id: str,
@@ -638,8 +528,10 @@ async def execute_store_scan(
     manager: Any,
     cookies_resolver: Callable[[Any, Any], Any],
     error_formatter: Callable[[Any], str],
+    on_progress: Callable[[ScanProgressUpdate], Any] | None = None,
 ) -> ScanResponse:
     """Execute progressive store scan over MTOP or CDP fallback."""
+    started = time.monotonic()
     store = await repo.require_taobao_store(db, store_id)
     now = repo.now_iso()
     if body.items:
@@ -660,13 +552,47 @@ async def execute_store_scan(
         )
 
     effective_start = body.start_page
+    prior_persisted = 0
+    prior_last_completed: int | None = None
+    prior_total_items: int | None = None
+    prior_page_size = 20
     if body.resume and body.start_page == 1:
         ckpt = await load_scan_checkpoint(store_id)
         if ckpt is not None and ckpt.next_page >= 1:
             effective_start = ckpt.next_page
+            prior_persisted = max(0, ckpt.persisted_count)
+            prior_last_completed = ckpt.last_completed_page
+            prior_total_items = ckpt.total_items
+            prior_page_size = ckpt.page_size or 20
 
     row_ids: list[str] = []
     item_ids: set[str] = set()
+    state: dict[str, Any] = {
+        'last_completed_page': prior_last_completed,
+        'next_page': effective_start,
+        'pages_scanned': 0,
+        'total_items': prior_total_items,
+        'page_size': prior_page_size,
+        'persisted_count': prior_persisted,
+    }
+
+    async def _emit(phase: str) -> None:
+        if on_progress is None:
+            return
+        await _maybe_await(
+            on_progress(
+                ScanProgressUpdate(
+                    phase=phase,
+                    start_page=effective_start,
+                    last_completed_page=state['last_completed_page'],
+                    next_page=state['next_page'],
+                    pages_scanned=state['pages_scanned'],
+                    total_items=state['total_items'],
+                    page_size=state['page_size'],
+                    persisted_count=state['persisted_count'],
+                )
+            )
+        )
 
     async def _on_page(page_result: ScannedPageResult) -> None:
         rows = await _upsert_guarded(db, store_id, page_result.items, now)
@@ -674,50 +600,104 @@ async def execute_store_scan(
             if row.id not in row_ids:
                 row_ids.append(row.id)
         item_ids.update(item.item_id for item in page_result.items)
+        state['pages_scanned'] += 1
+        pag = page_result.pagination
+        if pag is not None:
+            state['last_completed_page'] = pag.current_page
+            state['next_page'] = pag.next_page if pag.has_next_page else None
+            state['total_items'] = pag.total_items
+            state['page_size'] = pag.page_size
+        else:
+            last_p = (state['last_completed_page'] or (effective_start - 1)) + 1
+            state['last_completed_page'] = last_p
+            state['next_page'] = last_p + 1
+        state['persisted_count'] = prior_persisted + len(row_ids)
+        await _emit('scanning_pages')
 
+    await _emit('scanning_pages')
     used_mtop: MtopScanTransport | PageMtopScanTransport | None = None
-    if mtop_transport is not None and body.mode in ('auto', 'mtop'):
-        used_mtop = mtop_transport
-        prog = await used_mtop.scan_inventory_pages(
-            start_page=effective_start, on_page=_on_page
-        )
-    elif isinstance(scan_driver, (MtopScanTransport, PageMtopScanTransport)):
-        used_mtop = scan_driver
-        prog = await used_mtop.scan_inventory_pages(
-            start_page=effective_start, on_page=_on_page
-        )
-    elif body.mode != 'cdp' and isinstance(scan_driver, CdpSucaiDriver):
-        cookies = await cookies_resolver(store, manager)
-        used_mtop = (
-            MtopScanTransport(cookies)
-            if cookies
-            else PageMtopScanTransport(scan_driver)
-        )
-        prog = await used_mtop.scan_inventory_pages(
-            start_page=effective_start, on_page=_on_page
-        )
-        stub = (
-            isinstance(used_mtop, PageMtopScanTransport)
-            and used_mtop.page_executor.saw_empty_stub_eval
-        )
-        sdk_missing = (
-            not prog.ok
-            and prog.pages_scanned == 0
-            and prog.error is not None
-            and (prog.error.code == ScanErrorCode.SDK_UNAVAILABLE or stub)
-        )
-        if sdk_missing and body.mode == 'auto':
-            used_mtop = None
+    try:
+        if mtop_transport is not None and body.mode in ('auto', 'mtop'):
+            used_mtop = mtop_transport
+            prog = await used_mtop.scan_inventory_pages(
+                start_page=effective_start, on_page=_on_page
+            )
+        elif isinstance(scan_driver, (MtopScanTransport, PageMtopScanTransport)):
+            used_mtop = scan_driver
+            prog = await used_mtop.scan_inventory_pages(
+                start_page=effective_start, on_page=_on_page
+            )
+        elif body.mode != 'cdp' and isinstance(scan_driver, CdpSucaiDriver):
+            cookies = await cookies_resolver(store, manager)
+            used_mtop = (
+                MtopScanTransport(cookies)
+                if cookies
+                else PageMtopScanTransport(scan_driver)
+            )
+            prog = await used_mtop.scan_inventory_pages(
+                start_page=effective_start, on_page=_on_page
+            )
+            stub = (
+                isinstance(used_mtop, PageMtopScanTransport)
+                and used_mtop.page_executor.saw_empty_stub_eval
+            )
+            sdk_missing = (
+                not prog.ok
+                and prog.pages_scanned == 0
+                and prog.error is not None
+                and (prog.error.code == ScanErrorCode.SDK_UNAVAILABLE or stub)
+            )
+            if sdk_missing and body.mode == 'auto':
+                used_mtop = None
+                prog = await scan_store_inventory_pages(
+                    scan_driver, start_page=effective_start, on_page=_on_page
+                )
+        else:
             prog = await scan_store_inventory_pages(
                 scan_driver, start_page=effective_start, on_page=_on_page
             )
-    else:
-        prog = await scan_store_inventory_pages(
-            scan_driver, start_page=effective_start, on_page=_on_page
+    except asyncio.CancelledError:
+        next_pg = state['next_page'] or effective_start
+        await save_scan_checkpoint(
+            ScanCheckpoint(
+                store_id=store_id,
+                mode=body.mode,
+                next_page=next_pg,
+                last_completed_page=state['last_completed_page'],
+                total_items=state['total_items'],
+                page_size=state['page_size'],
+                persisted_count=state['persisted_count'],
+                updated_at=repo.now_iso(),
+            )
         )
+        logger.info(
+            'main_3_4 scan cancelled: store=%s last_page=%s next_page=%s '
+            'persisted=%s elapsed=%.1fs',
+            store_id[:8],
+            state['last_completed_page'],
+            next_pg,
+            state['persisted_count'],
+            time.monotonic() - started,
+        )
+        raise
 
     if not prog.ok:
         next_pg = prog.next_page or effective_start
+        err_code = getattr(
+            getattr(prog.error, 'code', None), 'value', 'SCAN_ERROR'
+        )
+        logger.warning(
+            'main_3_4 scan stopped: store=%s mode=%s code=%s last_page=%s '
+            'next_page=%s persisted=%s total=%s elapsed=%.1fs',
+            store_id[:8],
+            body.mode,
+            err_code,
+            prog.last_completed_page,
+            next_pg,
+            state['persisted_count'],
+            prog.total_items,
+            time.monotonic() - started,
+        )
         await save_scan_checkpoint(
             ScanCheckpoint(
                 store_id=store_id,
@@ -728,7 +708,7 @@ async def execute_store_scan(
                 page_size=(
                     prog.pagination.page_size if prog.pagination else 20
                 ),
-                persisted_count=len(row_ids),
+                persisted_count=state['persisted_count'],
                 updated_at=now,
             )
         )
@@ -743,6 +723,7 @@ async def execute_store_scan(
         )
 
     if used_mtop is not None:
+        await _emit('scanning_shelf')
         if prog.total_items == 0:
             on_sale_ids, in_stock_ids, shelf_err = set(), set(), None
         else:
@@ -750,6 +731,16 @@ async def execute_store_scan(
                 used_mtop
             )
         if shelf_err is not None:
+            logger.warning(
+                'main_3_4 shelf scan failed: store=%s code=%s persisted=%s '
+                'elapsed=%.1fs',
+                store_id[:8],
+                getattr(
+                    getattr(shelf_err, 'code', None), 'value', 'SCAN_ERROR'
+                ),
+                state['persisted_count'],
+                time.monotonic() - started,
+            )
             return await _scan_human_gate(
                 db,
                 store_id,
@@ -762,14 +753,25 @@ async def execute_store_scan(
         await apply_shelf_statuses(db, store_id, on_sale_ids, in_stock_ids, now)
 
     if prog.complete_from_page_one:
+        await _emit('reconciling')
         await reconcile_delisted_items(db, store_id, item_ids, now)
     await clear_scan_checkpoint(store_id)
+    await _emit('done')
 
     touched = await _load_ordered_items(db, store_id, row_ids)
     anomaly_detail = (
         f'ANOMALIES: {len(prog.anomalies)} item(s) with 0 source 1:1 images'
         if prog.anomalies
         else None
+    )
+    logger.info(
+        'main_3_4 scan completed: store=%s pages=%s persisted=%s total=%s '
+        'elapsed=%.1fs',
+        store_id[:8],
+        prog.pages_scanned,
+        len(touched),
+        prog.total_items,
+        time.monotonic() - started,
     )
     return _scan_ok_response(
         store_id,

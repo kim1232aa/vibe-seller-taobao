@@ -1,4 +1,19 @@
 {
+  "taobaoQuick": {
+    "hubTitle": "{{store}} · Taobao / Qianniu Quick Hub",
+    "hubSubtitle": "Direct access to store tools and ported Qianniu operator skills.",
+    "openBrowser": "Open Store Browser / Sign In",
+    "openBrowserShort": "Open Browser",
+    "openBrowserLogin": "Open Browser to Sign In",
+    "launchingBrowser": "Launching browser…",
+    "browserStarted": "Store browser launched. Sign in to Qianniu in the opened window if needed.",
+    "browserStartFailed": "Failed to launch store browser",
+    "skillsTitle": "Qianniu Operator Skills (click to prefill task)",
+    "skillsSubtitle": "Built-in Qwen store playbooks and 12 calibrated SYCM recipes; adjust the prompt or pick a model before running.",
+    "storeShortcuts": "Store Shortcuts",
+    "gotoCollect": "Go to Product Collect & Publish →",
+    "gotoQuickHub": "Browse Qianniu Operator Skills →"
+  },
   "common": {
     "save": "Save",
     "cancel": "Cancel",
@@ -1657,6 +1672,26 @@
       "cancelledWithFailures": "Batch cancelled: {{succeeded}} succeeded, {{failed}} failed, {{skipped}} skipped",
       "interrupted": "The background batch was interrupted by the server; finished items are kept, re-select to submit again",
       "partialFailures": "Finished {{succeeded}} item(s), {{failed}} failed{{detail}}"
+    },
+    "scanJob": {
+      "cancel": "Cancel Scan",
+      "cancelling": "Cancelling…",
+      "resume": "Resume Scan",
+      "phasePreparing": "Connecting to Qianniu and preparing scan…",
+      "phaseStarting": "Reading Qianniu product list…",
+      "phasePagesWithTotal": "Scanning: {{page}}/{{totalPages}} pages · {{persisted}}/{{totalItems}} items saved",
+      "phasePagesPartial": "Scanning: {{page}} page(s) · {{persisted}} item(s) saved",
+      "phaseShelf": "Saved {{persisted}} items; syncing on-sale / in-stock status…",
+      "phaseReconciling": "Saved {{persisted}} items; reconciling delisted records…",
+      "completedEmpty": "Scan complete: no products found in this Qianniu store",
+      "completedCount": "Scan complete: synced {{count}} product(s)",
+      "resumeHumanRequired": "Verification required at page {{nextPage}} ({{countPart}} saved). Complete verification below, then click Resume Scan.",
+      "resumeLoginRequired": "Qianniu session expired at page {{nextPage}} ({{countPart}} saved). Sign in via the store browser, then click Resume Scan.",
+      "resumeCancelled": "Scan cancelled after {{donePages}} page(s) ({{countPart}} saved). Resume from page {{nextPage}}.",
+      "resumeInterrupted": "Previous scan stopped at page {{nextPage}} ({{donePages}} page(s), {{countPart}} saved). Click Resume Scan to continue.",
+      "resumeScannerUnavailable": "No logged-in Qianniu browser session available ({{countPart}} saved). Launch the store browser, sign in to Qianniu, then click Resume Scan.",
+      "resumeFailed": "Scan interrupted at page {{nextPage}} ({{countPart}} saved): {{detail}}",
+      "pollFailed": "Scan status check interrupted: {{detail}}. Saved items are kept; refresh or click Resume Scan."
     },
     "humanReview": {
       "title": "Human Image Review",

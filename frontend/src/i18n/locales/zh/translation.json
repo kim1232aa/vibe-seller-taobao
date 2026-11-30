@@ -1,4 +1,19 @@
 {
+  "taobaoQuick": {
+    "hubTitle": "{{store}} · 淘宝/千牛快捷工作台",
+    "hubSubtitle": "常用工具与已移植的运营专家技能集中入口，点击即可启动或预填任务。",
+    "openBrowser": "打开店铺浏览器 / 登录千牛",
+    "openBrowserShort": "打开浏览器",
+    "openBrowserLogin": "打开浏览器登录",
+    "launchingBrowser": "正在启动浏览器…",
+    "browserStarted": "已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。",
+    "browserStartFailed": "启动店铺浏览器失败",
+    "skillsTitle": "千牛运营专家技能（点击一键预填任务）",
+    "skillsSubtitle": "已内置千问运营套件与 12 份生意参谋采集配方，点击后可在弹窗中微调并选模型。",
+    "storeShortcuts": "店铺快捷操作",
+    "gotoCollect": "前往商品采集与发布 →",
+    "gotoQuickHub": "查看千牛运营专家技能 →"
+  },
   "common": {
     "save": "保存",
     "cancel": "取消",
@@ -1659,6 +1674,26 @@
       "cancelledWithFailures": "批量任务已取消：成功 {{succeeded}} 件，失败 {{failed}} 件，已跳过 {{skipped}} 件",
       "interrupted": "后台批次被服务端中断，已完成的部分保留，可重新选择后再次提交",
       "partialFailures": "完成 {{succeeded}} 件，失败 {{failed}} 件{{detail}}"
+    },
+    "scanJob": {
+      "cancel": "取消盘点",
+      "cancelling": "取消中…",
+      "resume": "继续盘点",
+      "phasePreparing": "正在连接千牛并准备盘点…",
+      "phaseStarting": "正在读取千牛商品列表…",
+      "phasePagesWithTotal": "正在盘点：已完成 {{page}}/{{totalPages}} 页 · 已保存 {{persisted}}/{{totalItems}} 件",
+      "phasePagesPartial": "正在盘点：已完成 {{page}} 页 · 已保存 {{persisted}} 件",
+      "phaseShelf": "已保存 {{persisted}} 件商品，正在同步出售中 / 仓库中状态…",
+      "phaseReconciling": "已保存 {{persisted}} 件商品，正在核对已下架记录…",
+      "completedEmpty": "盘点完成：当前千牛店铺下暂无商品记录",
+      "completedCount": "盘点完成：已同步 {{count}} 件商品",
+      "resumeHumanRequired": "盘点在第 {{nextPage}} 页触发安全验证（已保存 {{countPart}} 件），请点下方「过验证」完成后点「继续盘点」。",
+      "resumeLoginRequired": "千牛登录已失效，盘点停在第 {{nextPage}} 页（已保存 {{countPart}} 件）。请先在店铺浏览器登录后点「继续盘点」。",
+      "resumeCancelled": "盘点已取消，已保存前 {{donePages}} 页共 {{countPart}} 件，可从第 {{nextPage}} 页继续。",
+      "resumeInterrupted": "上次盘点停在第 {{nextPage}} 页（已保存前 {{donePages}} 页共 {{countPart}} 件），可点击「继续盘点」接着读取。",
+      "resumeScannerUnavailable": "未连接到已登录的千牛浏览器会话（已保存 {{countPart}} 件），请先启动店铺浏览器并登录千牛后点击「继续盘点」。",
+      "resumeFailed": "盘点在第 {{nextPage}} 页中断（已保存 {{countPart}} 件）：{{detail}}",
+      "pollFailed": "盘点状态查询暂时中断：{{detail}}。已保存的商品已保留，可稍后刷新页面或点击「继续盘点」。"
     },
     "humanReview": {
       "title": "人工看图审核",

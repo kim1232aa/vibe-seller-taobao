@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  api,
   buildMain34MethodBody,
   main34Api,
   runMain34GenerateAndReview,
@@ -15,6 +16,7 @@ import type {
   GenerationMethod,
   Main34Counts,
   Main34Item,
+  ScanJobOut,
   Store,
   WritebackPlanSlot,
 } from '../types'
@@ -28,6 +30,13 @@ import {
   isBatchJobActive,
 } from '../components/mainImageWorkbench/batchJobHelpers'
 import { isBatchSseConnected, watchBatchProgress } from '../components/mainImageWorkbench/batchLiveProgress'
+import {
+  canResumeScanJob,
+  isScanJobActive,
+  scanJobOutcomeNotice,
+  scanJobResumeSummary,
+} from '../components/mainImageWorkbench/scanJobHelpers'
+import { isScanSseConnected, watchScanProgress } from '../components/mainImageWorkbench/scanLiveProgress'
 import { HumanReviewModal } from '../components/mainImageWorkbench/HumanReviewModal'
 import { ImageLightboxModal } from '../components/mainImageWorkbench/ImageLightboxModal'
 import { ManualFallbackBanner } from '../components/mainImageWorkbench/ManualFallbackBanner'
@@ -83,8 +92,12 @@ export function MainImageWorkbench({
   const [shelfCounts, setShelfCounts] = useState<Record<string, number>>({})
   const [lastScannedAt, setLastScannedAt] = useState<string | null>(null)
   const [lastBatchSupported, setLastBatchSupported] = useState(false)
+  const [lastScanJobsSupported, setLastScanJobsSupported] = useState(false)
   const [loading, setLoading] = useState(false)
   const [scanning, setScanning] = useState(false)
+  const [activeScanJob, setActiveScanJob] = useState<ScanJobOut | null>(null)
+  const [resumableScanJob, setResumableScanJob] = useState<ScanJobOut | null>(null)
+  const [cancellingScan, setCancellingScan] = useState(false)
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [shelfStatusFilter, setShelfStatusFilter] = useState<string>('all')
   const [page, setPage] = useState(1)
@@ -103,6 +116,7 @@ export function MainImageWorkbench({
 
   const [bannerNotice, setBannerNotice] = useState<Main34BannerNotice | null>(null)
   const [captchaBusy, setCaptchaBusy] = useState(false)
+  const [openingBrowser, setOpeningBrowser] = useState(false)
   const [batchProgress, setBatchProgress] = useState<{ submitted: number; total: number } | null>(null)
   const [activeBatchJob, setActiveBatchJob] = useState<BatchJobOut | null>(null)
   const [interruptedBatch, setInterruptedBatch] = useState<BatchJobOut | null>(null)
@@ -122,6 +136,9 @@ export function MainImageWorkbench({
   const activeBatchJobRef = useRef<BatchJobOut | null>(null)
   const batchWatchRef = useRef<AbortController | null>(null)
   const resumedStoreIdRef = useRef<string | null>(null)
+  const activeScanJobRef = useRef<ScanJobOut | null>(null)
+  const scanWatchRef = useRef<AbortController | null>(null)
+  const scanResumedStoreIdRef = useRef<string | null>(null)
   // Bumped by every captcha run and on unmount / store switch, so a
   // poll loop that is no longer the current one stops instead of
   // calling setState on an unmounted component.
@@ -139,6 +156,7 @@ export function MainImageWorkbench({
     return () => {
       mountedRef.current = false
       batchWatchRef.current?.abort()
+      scanWatchRef.current?.abort()
     }
   }, [])
 
@@ -158,15 +176,24 @@ export function MainImageWorkbench({
     inFlightActionsRef.current.clear()
     captchaRunTokenRef.current++
     batchWatchRef.current?.abort()
+    scanWatchRef.current?.abort()
     setInterruptedBatch(null)
     resumedStoreIdRef.current = null
     activeBatchJobRef.current = null
+    setActiveScanJob(null)
+    activeScanJobRef.current = null
+    setResumableScanJob(null)
+    scanResumedStoreIdRef.current = null
+    setScanning(false)
+    setCancellingScan(false)
     setCaptchaBusy(false)
+    setOpeningBrowser(false)
     setItems([])
     setTotalItems(0)
     setShelfCounts({})
     setLastScannedAt(null)
     setLastBatchSupported(false)
+    setLastScanJobsSupported(false)
     setSelectedIds(new Set())
     setStatusFilter('all')
     setShelfStatusFilter('all')
@@ -227,6 +254,7 @@ export function MainImageWorkbench({
         }
         setTotalItems(typeof res.total === 'number' ? res.total : (res.items?.length ?? 0))
         setLastBatchSupported(res.batch_jobs_supported === true)
+        setLastScanJobsSupported(res.scan_jobs_supported === true)
         if (res.last_scanned_at) {
           setLastScannedAt(res.last_scanned_at)
         }
@@ -291,11 +319,158 @@ export function MainImageWorkbench({
     return () => { cancelled = true }
   }, [items, store.id])
 
-  const handleScan = async () => {
+  const runScanPolling = useCallback(async (
+    targetStoreId: string,
+    initialJob: ScanJobOut,
+    opts?: { waitForUpdate?: boolean },
+  ) => {
+    scanWatchRef.current?.abort()
+    const ctrl = new AbortController()
+    scanWatchRef.current = ctrl
+    const watcher = watchScanProgress(initialJob.job_id, ctrl.signal)
+    const isCurrent = () =>
+      mountedRef.current &&
+      activeStoreIdRef.current === targetStoreId &&
+      !ctrl.signal.aborted
+
+    setScanning(true)
+    setActiveScanJob(initialJob)
+    activeScanJobRef.current = initialJob
+    setResumableScanJob(null)
+
+    let waitNext = opts?.waitForUpdate ?? true
+    let lastPersisted = initialJob.persisted_count
+    let lastCompletedPage = initialJob.last_completed_page
+    let consecutivePollErrors = 0
+
+    try {
+      while (isCurrent()) {
+        if (waitNext) {
+          await watcher.wait()
+        }
+        waitNext = true
+        if (!isCurrent()) return
+        let job: ScanJobOut
+        try {
+          job = await main34Api.getScanJob(targetStoreId, initialJob.job_id)
+          consecutivePollErrors = 0
+        } catch (err) {
+          if (!isCurrent()) return
+          consecutivePollErrors += 1
+          if (consecutivePollErrors < 4) {
+            await sleep(1500)
+            continue
+          }
+          throw err
+        }
+        if (!isCurrent()) return
+        setActiveScanJob(job)
+        activeScanJobRef.current = job
+        const progressed =
+          job.persisted_count !== lastPersisted ||
+          job.last_completed_page !== lastCompletedPage
+        if (progressed) {
+          lastPersisted = job.persisted_count
+          lastCompletedPage = job.last_completed_page
+          void loadData()
+        }
+        if (isScanJobActive(job)) continue
+
+        setActiveScanJob(null)
+        activeScanJobRef.current = null
+        setScanning(false)
+        setResumableScanJob(canResumeScanJob(job) ? job : null)
+        const notice = scanJobOutcomeNotice(job, t)
+        if (notice) setBannerNotice(notice)
+        await loadData()
+        return
+      }
+    } catch (err: unknown) {
+      if (isCurrent()) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setBannerNotice({
+          type: 'error',
+          text: t('mainImageWorkbench.scanJob.pollFailed', {
+            detail: msg,
+            defaultValue: `盘点状态查询暂时中断：${msg}。已保存的商品已保留，可稍后刷新页面或点击「继续盘点」。`,
+          }),
+        })
+        await loadData()
+      }
+    } finally {
+      watcher.stop()
+      if (isCurrent()) {
+        setActiveScanJob(null)
+        activeScanJobRef.current = null
+        setScanning(false)
+      }
+    }
+  }, [loadData, t])
+
+  useEffect(() => {
+    if (!lastScanJobsSupported || scanResumedStoreIdRef.current === store.id) return
+    scanResumedStoreIdRef.current = store.id
+    const targetStoreId = store.id
+    void main34Api.getLatestScanJob(targetStoreId)
+      .then(latest => {
+        if (
+          !mountedRef.current ||
+          activeStoreIdRef.current !== targetStoreId ||
+          !latest ||
+          activeScanJobRef.current !== null
+        ) {
+          return
+        }
+        if (isScanJobActive(latest)) {
+          void runScanPolling(targetStoreId, latest, { waitForUpdate: !isScanSseConnected() })
+        } else if (canResumeScanJob(latest)) {
+          setResumableScanJob(latest)
+        }
+      })
+      .catch(() => null)
+  }, [lastScanJobsSupported, store.id, runScanPolling])
+
+  const startScanJob = async (resume: boolean) => {
+    if (scanning || activeScanJobRef.current !== null) return
+    const targetStoreId = store.id
+    if (lastScanJobsSupported) {
+      try {
+        setScanning(true)
+        setBannerNotice(null)
+        const job = await main34Api.createScanJob(targetStoreId, {
+          mode: 'auto',
+          resume,
+        })
+        if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+        setResumableScanJob(null)
+        if (isScanJobActive(job)) {
+          await runScanPolling(targetStoreId, job, { waitForUpdate: true })
+        } else {
+          setScanning(false)
+          setResumableScanJob(canResumeScanJob(job) ? job : null)
+          const notice = scanJobOutcomeNotice(job, t)
+          if (notice) setBannerNotice(notice)
+          await loadData()
+        }
+      } catch (err: unknown) {
+        console.error('Failed to start scan job:', err)
+        if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+          const msg = err instanceof Error ? err.message : String(err)
+          setBannerNotice({ type: 'error', text: msg })
+          setScanning(false)
+          await loadData()
+        }
+      }
+      return
+    }
     try {
       setScanning(true)
       setBannerNotice(null)
-      const res = await main34Api.scan(store.id, [], { mode: 'auto' })
+      const res = await main34Api.scan(targetStoreId, [], {
+        mode: 'auto',
+        ...(resume ? { resume: true } : {}),
+      })
+      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
       if (res && res.gate_resolution === 'human_required') {
         setBannerNotice({
           type: 'info',
@@ -310,10 +485,70 @@ export function MainImageWorkbench({
       await loadData()
     } catch (err: unknown) {
       console.error('Failed to scan store images:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      setBannerNotice({ type: 'error', text: msg })
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setBannerNotice({ type: 'error', text: msg })
+        await loadData()
+      }
     } finally {
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setScanning(false)
+      }
+    }
+  }
+
+  const handleOpenBrowser = async () => {
+    if (openingBrowser) return
+    const targetStoreId = store.id
+    setOpeningBrowser(true)
+    setBannerNotice(null)
+    try {
+      await api.post(`/api/stores/${targetStoreId}/browser/start`)
+      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+      setBannerNotice({
+        type: 'info',
+        text: t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'),
+      })
+    } catch (err: unknown) {
+      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+      setBannerNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : t('taobaoQuick.browserStartFailed', '启动店铺浏览器失败'),
+      })
+    } finally {
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setOpeningBrowser(false)
+      }
+    }
+  }
+
+  const handleScan = () => startScanJob(false)
+  const handleResumeScan = () => startScanJob(true)
+
+  const handleCancelScan = async () => {
+    const currentJob = activeScanJobRef.current
+    if (!currentJob || cancellingScan) return
+    const targetStoreId = store.id
+    setCancellingScan(true)
+    try {
+      const cancelled = await main34Api.cancelScanJob(targetStoreId, currentJob.job_id)
+      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
+      scanWatchRef.current?.abort()
+      setActiveScanJob(null)
+      activeScanJobRef.current = null
       setScanning(false)
+      setResumableScanJob(canResumeScanJob(cancelled) ? cancelled : null)
+      const notice = scanJobOutcomeNotice(cancelled, t)
+      if (notice) setBannerNotice(notice)
+      await loadData()
+    } catch (err: unknown) {
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
+      }
+    } finally {
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setCancellingScan(false)
+      }
     }
   }
 
@@ -1103,9 +1338,49 @@ export function MainImageWorkbench({
         bannerNotice={bannerNotice}
         onDismissBanner={() => setBannerNotice(null)}
         reviewLoops={Object.values(reviewLoops)}
+        activeScanJob={activeScanJob}
+        cancellingScan={cancellingScan}
+        onCancelScan={handleCancelScan}
+        openingBrowser={openingBrowser}
+        onOpenBrowser={handleOpenBrowser}
+        captchaBusy={captchaBusy}
+        onSolveCaptcha={solveCaptchaNow}
         onScan={handleScan}
         onBatchGenerate={handleBatchGenerate}
       />
+
+      {resumableScanJob && !activeScanJob && (
+        <div
+          data-testid="scan-resume-banner"
+          className="mx-3 mt-3 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-center gap-3 flex-wrap shrink-0"
+        >
+          <span>{scanJobResumeSummary(resumableScanJob, t)}</span>
+          <div className="ml-auto flex items-center gap-2 shrink-0">
+            {(resumableScanJob.status === 'login_required' || resumableScanJob.error_code === 'SCANNER_UNAVAILABLE') && (
+              <button
+                type="button"
+                data-testid="resume-open-browser-btn"
+                onClick={handleOpenBrowser}
+                disabled={openingBrowser}
+                className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+              >
+                {openingBrowser
+                  ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
+                  : t('taobaoQuick.openBrowserLogin', '打开浏览器登录')}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="resume-scan-job-btn"
+              onClick={handleResumeScan}
+              disabled={scanning}
+              className="rounded border border-amber-400 bg-white px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+            >
+              {t('mainImageWorkbench.scanJob.resume', '继续盘点')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {interruptedBatch && (
         <div className="mx-3 mt-3 px-3 py-2 rounded border border-amber-200 bg-amber-50 text-sm text-amber-900 flex items-center gap-3">
@@ -1127,16 +1402,6 @@ export function MainImageWorkbench({
       >
         <span aria-hidden="true" className="text-blue-600 shrink-0">ℹ</span>
         <span>{t('mainImageWorkbench.publishReminder', '请注意：更改主图后，您必须点击“发布”按钮才可生效')}</span>
-        <button
-          type="button"
-          onClick={solveCaptchaNow}
-          disabled={captchaBusy}
-          className="ml-auto shrink-0 px-2 py-1 rounded border border-blue-300 bg-white text-blue-700 disabled:opacity-50"
-        >
-          {captchaBusy
-            ? t('mainImageWorkbench.captchaWaitingSlider', '等待滑块…')
-            : t('mainImageWorkbench.captchaSolve', '过验证')}
-        </button>
       </div>
 
       <QianniuMaterialEntries key={store.id} storeId={store.id} />

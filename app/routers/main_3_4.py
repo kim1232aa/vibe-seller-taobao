@@ -18,6 +18,7 @@ from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.item_claims import claim_item
+from app.main_3_4.scan_jobs import resolve_store_last_scanned_at
 from app.main_3_4.scan_transport import apply_item_filters, build_shelf_counts
 from app.main_3_4.schemas import (
     AttachCandidateRequest,
@@ -85,6 +86,7 @@ from app.models.user import User
 from app.routers.main_3_4_actions import actions_router
 from app.routers.main_3_4_batch import batch_router
 from app.routers.main_3_4_materials import materials_router
+from app.routers.main_3_4_scan_jobs import scan_jobs_router
 from app.routers.main_3_4_stuck import stuck_router
 from app.routers.main_3_4_upload import upload_router
 from app.taobao_publish.submit_contract import GateResolution
@@ -97,6 +99,7 @@ router = APIRouter(
 router.include_router(actions_router)
 router.include_router(batch_router)
 router.include_router(materials_router)
+router.include_router(scan_jobs_router)
 router.include_router(stuck_router)
 router.include_router(upload_router)
 
@@ -169,22 +172,13 @@ async def list_workbench_items(
             await db.execute(stmt.order_by(*order).offset(offset).limit(limit))
         ).scalars()
     )
-    last_scanned_at = (
-        await db.execute(
-            select(Main34Item.last_scanned_at)
-            .where(
-                Main34Item.store_id == store_id,
-                Main34Item.last_scanned_at.is_not(None),
-            )
-            .order_by(Main34Item.last_scanned_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    last_scanned_at = await resolve_store_last_scanned_at(db, store_id)
     return WorkbenchListResponse(
         store_id=store_id,
         supported=supported,
         platforms=platforms,
         batch_jobs_supported=supported,
+        scan_jobs_supported=supported,
         last_scanned_at=last_scanned_at,
         counts=counts,
         total=total,

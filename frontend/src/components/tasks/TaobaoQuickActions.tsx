@@ -1,0 +1,212 @@
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { api } from '../../api'
+import type { Store } from '../../types'
+
+export interface TaobaoQuickSkill {
+  id: string
+  category: 'ops' | 'traffic' | 'data'
+  title: string
+  desc: string
+  prompt: string
+}
+
+export const TAOBAO_QUICK_SKILLS: TaobaoQuickSkill[] = [
+  {
+    id: 'qianniu-store-health',
+    category: 'ops',
+    title: '店铺健康诊断',
+    desc: '按经营核心指标体检店铺，定位流量、转化或售后短板',
+    prompt: '请使用 qianniu-store-health 技能对当前店铺做一次完整的店铺健康诊断，输出异常指标与优先处理建议。',
+  },
+  {
+    id: 'qianniu-store-daily',
+    category: 'ops',
+    title: '每日经营日报',
+    desc: '汇总近一日成交、访客、转化与异常波动，生成日报',
+    prompt: '请使用 qianniu-store-daily 技能拉取当前店铺最新经营数据，生成一份每日经营日报与待关注事项。',
+  },
+  {
+    id: 'qianniu-store-review',
+    category: 'ops',
+    title: '周期经营复盘',
+    desc: '对比周/月维度的推广花费、ROI 与退款，输出复盘报告',
+    prompt: '请使用 qianniu-store-review 技能对当前店铺近 7 天经营、推广花费、ROI 和退款做周期复盘。',
+  },
+  {
+    id: 'qianniu-store-traffic',
+    category: 'traffic',
+    title: '流量结构分析',
+    desc: '拆解手淘搜索、推荐与付费渠道占比，找出增长抓手',
+    prompt: '请使用 qianniu-store-traffic 技能分析当前店铺的流量来源结构与转化表现，给出流量提升方案。',
+  },
+  {
+    id: 'qianniu-store-campaign',
+    category: 'traffic',
+    title: '万相台 / 推广诊断',
+    desc: '诊断直通车、引力魔方与万相台计划的投产与出价效率',
+    prompt: '请使用 qianniu-store-campaign 技能检查当前店铺在投推广计划的花费、点击率和 ROI，给出调优清单。',
+  },
+  {
+    id: 'qianniu-sycm',
+    category: 'data',
+    title: '生意参谋数据采集',
+    desc: '运行已校准的 12 份淘宝采集配方，导出商品与流量明细',
+    prompt: '请使用 qianniu-sycm 技能采集当前店铺生意参谋核心经营与商品排行数据，并整理成表格输出。',
+  },
+  {
+    id: 'qianniu-growth',
+    category: 'ops',
+    title: '单品攻坚与增长',
+    desc: '定位潜力款与掉量款，制定主图、标题、价格与转化优化',
+    prompt: '请使用 qianniu-growth 技能分析当前店铺重点商品的访客、加购和转化，给出单品攻坚优化方案。',
+  },
+  {
+    id: 'qianniu-listing',
+    category: 'data',
+    title: '商品上架与标题优化',
+    desc: '按千牛规范排查类目属性、SKU 与标题关键词并辅助上架',
+    prompt: '请使用 qianniu-listing 技能检查当前店铺待优化商品的标题、必填属性与卖点，并给出可执行优化方案。',
+  },
+]
+
+export interface TaobaoQuickActionsProps {
+  store: Store
+  onOpenMainImage: () => void
+  onOpenCollect: () => void
+  onStartSkillTask: (prompt?: string) => void
+}
+
+export function TaobaoQuickActions({
+  store,
+  onOpenMainImage,
+  onOpenCollect,
+  onStartSkillTask,
+}: TaobaoQuickActionsProps) {
+  const { t } = useTranslation()
+  const [launchingBrowser, setLaunchingBrowser] = useState(false)
+  const [browserMsg, setBrowserMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+
+  const handleOpenBrowser = async () => {
+    if (launchingBrowser) return
+    setLaunchingBrowser(true)
+    setBrowserMsg(null)
+    try {
+      await api.post(`/api/stores/${store.id}/browser/start`)
+      setBrowserMsg({
+        type: 'ok',
+        text: t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'),
+      })
+    } catch (err) {
+      setBrowserMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : t('taobaoQuick.browserStartFailed', '启动店铺浏览器失败'),
+      })
+    } finally {
+      setLaunchingBrowser(false)
+    }
+  }
+
+  return (
+    <div className="h-full overflow-y-auto p-6" data-testid="taobao-quick-hub">
+      <div className="max-w-4xl mx-auto space-y-6">
+        <div className="bg-white rounded-xl border border-gray-200 p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-gray-900">
+                {t('taobaoQuick.hubTitle', {
+                  store: store.name,
+                  defaultValue: `${store.name} · 淘宝/千牛快捷工作台`,
+                })}
+              </h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                {t('taobaoQuick.hubSubtitle', '常用工具与已移植的运营专家技能集中入口，点击即可启动或预填任务。')}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="quick-open-browser-btn"
+              onClick={handleOpenBrowser}
+              disabled={launchingBrowser}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+            >
+              {launchingBrowser
+                ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
+                : t('taobaoQuick.openBrowser', '打开店铺浏览器 / 登录千牛')}
+            </button>
+          </div>
+
+          {browserMsg && (
+            <div
+              className={`mt-3 px-3 py-2 rounded-lg text-xs border ${
+                browserMsg.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              {browserMsg.text}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
+            <button
+              type="button"
+              onClick={onOpenMainImage}
+              className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors"
+            >
+              <div className="text-sm font-semibold text-gray-900">3:4 主图补齐工作台</div>
+              <div className="text-xs text-gray-500 mt-1">盘点缺图商品、AI 生成与质检、人工看图并补到千牛</div>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCollect}
+              className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors"
+            >
+              <div className="text-sm font-semibold text-gray-900">商品采集与发布入仓</div>
+              <div className="text-xs text-gray-500 mt-1">采集淘宝/天猫/1688/抖音商品，预检后直接发布或入仓</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => onStartSkillTask()}
+              className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors"
+            >
+              <div className="text-sm font-semibold text-gray-900">+ 新建自定义 AI 任务</div>
+              <div className="text-xs text-gray-500 mt-1">自由输入运营指令，可自选模型服务与具体模型执行</div>
+            </button>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-gray-200 p-5 shadow-sm">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h3 className="text-sm font-semibold text-gray-900">
+                {t('taobaoQuick.skillsTitle', '千牛运营专家技能（点击一键预填任务）')}
+              </h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                {t('taobaoQuick.skillsSubtitle', '已内置千问运营套件与 12 份生意参谋采集配方，点击后可在弹窗中微调并选模型。')}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {TAOBAO_QUICK_SKILLS.map(skill => (
+              <button
+                key={skill.id}
+                type="button"
+                data-testid={`quick-skill-${skill.id}`}
+                onClick={() => onStartSkillTask(skill.prompt)}
+                className="text-left p-3 rounded-lg border border-gray-200 hover:border-indigo-400 hover:bg-indigo-50/40 transition-colors flex flex-col justify-between"
+              >
+                <div>
+                  <div className="text-xs font-semibold text-gray-900">{skill.title}</div>
+                  <div className="text-[11px] text-gray-500 mt-1 leading-relaxed">{skill.desc}</div>
+                </div>
+                <div className="text-[11px] font-medium text-indigo-600 mt-2">发起任务 →</div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

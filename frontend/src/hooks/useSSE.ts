@@ -8,6 +8,7 @@ import { NOTICE_ROLE, parseNotice } from '../lib/notice'
 import { ATTENTION_EVENT } from './useScheduleAttention'
 import { addLiveResult, refreshLatestResult } from '../lib/conversation'
 import { publishBatchProgress, setBatchSseConnected } from '../components/mainImageWorkbench/batchLiveProgress'
+import { publishScanProgress, setScanSseConnected } from '../components/mainImageWorkbench/scanLiveProgress'
 
 /** Finalize any streaming thinking block — set isStreaming to false. */
 function _finalizeThinking(items: ConversationItem[]): ConversationItem[] {
@@ -95,14 +96,24 @@ export function useSSE({
 
   useEffect(() => {
     const es = new EventSource('/api/sse')
-    es.addEventListener?.('open', () => setBatchSseConnected(true))
-    es.addEventListener?.('error', () => setBatchSseConnected(false))
+    es.addEventListener?.('open', () => {
+      setBatchSseConnected(true)
+      setScanSseConnected(true)
+    })
+    es.addEventListener?.('error', () => {
+      setBatchSseConnected(false)
+      setScanSseConnected(false)
+    })
     es.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data)
         if (data.type === 'ping') return
         if (data.type === 'main_3_4_batch_progress') {
           if (typeof data.job_id === 'string') publishBatchProgress(data.job_id)
+          return
+        }
+        if (data.type === 'main_3_4_scan_progress') {
+          if (typeof data.job_id === 'string') publishScanProgress(data.job_id)
           return
         }
         if (data.type === 'task_created' && data.task) {
