@@ -63,6 +63,7 @@ export interface WorkbenchToolbarProps {
   onSolveCaptcha?: () => void
   onScan: () => void
   onBatchGenerate: () => void
+  onBatchClearCandidates?: () => void
 }
 
 export function WorkbenchToolbar({
@@ -111,6 +112,7 @@ export function WorkbenchToolbar({
   onSolveCaptcha,
   onScan,
   onBatchGenerate,
+  onBatchClearCandidates,
 }: WorkbenchToolbarProps) {
   const { t } = useTranslation()
 
@@ -558,6 +560,17 @@ export function WorkbenchToolbar({
                 className="px-2 py-0.5 text-[11px] text-gray-600 bg-white border border-gray-200 hover:bg-gray-100 rounded whitespace-nowrap"
               >
                 {t('mainImageWorkbench.clearSelection', '清空选择')}
+              </button>
+            )}
+            {selectedCount > 0 && onBatchClearCandidates && (
+              <button
+                type="button"
+                data-testid="batch-clear-candidates-btn"
+                onClick={onBatchClearCandidates}
+                disabled={loading || isBatchRunning}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-rose-50 text-rose-700 border border-rose-300 rounded-md hover:bg-rose-100 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                {t('mainImageWorkbench.batchClearCandidates', '清空所选候选图')}
               </button>
             )}
             <button

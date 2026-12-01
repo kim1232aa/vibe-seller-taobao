@@ -1482,6 +1482,7 @@
     "scanning": "正在盘点…",
     "startProcessing": "开始处理",
     "batchGenerate": "批量生成",
+    "batchClearCandidates": "清空所选候选图",
     "batchProgress": "正在批量提交：已提交 {{submitted}} / 共 {{total}} 格",
     "selectedCount": "已选 {{count}} 件",
     "searchPlaceholder": "搜索：商品名 / 商品ID",
@@ -1656,7 +1657,11 @@
       "resetStuck": "重置",
       "resetStuckHint": "这件商品长时间没有进展，重置后可以重新生成",
       "resetToHumanReview": "已重置：候选图已生成，已转为待人工看图",
-      "resetToMissing": "已重置：可以重新生成"
+      "resetToMissing": "已重置：可以重新生成",
+      "clearCandidates": "清空候选图",
+      "clearCandidatesConfirm": "确定清空这件商品的全部候选图吗？清空后可重新生成。",
+      "batchClearCandidatesConfirm": "确定清空已选 {{count}} 件商品的全部候选图吗？清空后可重新生成。",
+      "batchClearCandidatesDone": "已清空 {{count}} 件商品的候选图，可重新生成"
     },
     "aiLoop": {
       "reviewing": "{{title}}：正在 AI 审核…",

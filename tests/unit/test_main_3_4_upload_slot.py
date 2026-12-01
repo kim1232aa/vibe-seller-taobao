@@ -675,6 +675,49 @@ class TestOptionalAutoReviewAndWithdraw:
         assert item.status == WorkbenchItemStatus.AI_REJECTED.value
         assert 'product mismatch' in (item.last_error or '')
 
+    async def test_clear_item_candidates_empties_all_slots_and_is_idempotent(
+        self,
+        authenticated_client: AsyncClient,
+        async_db_session: AsyncSession,
+        ws_dir: Path,
+    ):
+        store = await _seed_store(async_db_session)
+        item = await _seed_item(
+            async_db_session, store.id, item_id='widget-clear'
+        )
+        raw = _make_rich_image_bytes(900, 1200, fmt='JPEG')
+        for slot in (1, 2):
+            resp = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/{slot}/upload',
+                files={'file': (f's{slot}.jpg', raw, 'image/jpeg')},
+            )
+            assert resp.status_code == 200
+
+        clear = await authenticated_client.delete(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/candidates'
+        )
+        assert clear.status_code == 200, clear.text
+        body = clear.json()
+        assert body['status'] == WorkbenchItemStatus.MISSING_3_4.value
+        assert all(
+            s['candidate'] is None and s['state'] in ('empty', 'no_source')
+            for s in body['slot_states']
+        )
+        assert await repo.list_candidates(async_db_session, item.id) == []
+
+        again = await authenticated_client.delete(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/candidates'
+        )
+        assert again.status_code == 200
+
+        bot_headers = await _ensure_ai_bot_headers(async_db_session)
+        authenticated_client.cookies.clear()
+        bot = await authenticated_client.delete(
+            f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/candidates',
+            headers=bot_headers,
+        )
+        assert bot.status_code == 403
+
     async def test_withdraw_slot_candidate_restores_empty_slot_state(
         self,
         authenticated_client: AsyncClient,

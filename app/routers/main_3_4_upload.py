@@ -366,6 +366,46 @@ async def upload_slot_image(
 
 
 @upload_router.delete(
+    '/items/{item_id}/candidates',
+    response_model=WorkbenchItemOut,
+)
+async def clear_item_candidates(
+    store_id: str,
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Withdraw ALL workbench candidates for an item in one call."""
+    _refuse_ai_bot(user, 'clear candidates')
+    await repo.require_taobao_store(db, store_id)
+    try:
+        validate_item_id_segment(item_id)
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    item = await repo.find_item(db, store_id, item_id)
+    snap = repo.snapshot_from_records(
+        item, await repo.latest_candidate(db, item.id)
+    )
+    all_cands = await repo.list_candidates(db, item.id)
+    try:
+        next_snap = apply_candidate_withdraw(
+            snap, WorkbenchItemStatus.MISSING_3_4
+        )
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    for cand in all_cands:
+        await db.delete(cand)
+    item.status = next_snap.status.value
+    item.last_error = None
+    item.updated_at = repo.now_iso()
+    await db.commit()
+    await db.refresh(item)
+    return (await repo.hydrate_items(db, [item]))[0]
+
+
+@upload_router.delete(
     '/items/{item_id}/slots/{slot_index}/candidate',
     response_model=WorkbenchItemOut,
 )

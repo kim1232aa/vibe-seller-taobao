@@ -192,6 +192,18 @@ export function WorkbenchRow({
     if (updated) commitItemUpdate(updated)
   }
 
+  const hasAnyCandidates =
+    (effectiveItem.candidates?.length ?? 0) > 0 || !!effectiveItem.latest_candidate
+
+  const handleClearCandidates = async () => {
+    if (!window.confirm(t(
+      'mainImageWorkbench.actions.clearCandidatesConfirm',
+      '确定清空这件商品的全部候选图吗？清空后可重新生成。',
+    ))) return
+    const updated = await main34Api.clearItemCandidates(storeId, effectiveItem.item_id)
+    if (updated) commitItemUpdate(updated)
+  }
+
   const handleSlotHumanReview = (decision: 'approve' | 'reject') =>
     async (_targetItem: Main34Item, candidateId: string, _slotIndex: number, note?: string) => {
       const updated = await main34Api.submitHumanReview(storeId, latestItemRef.current.item_id, {
@@ -637,6 +649,18 @@ export function WorkbenchRow({
             className="px-2.5 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded hover:bg-gray-200 whitespace-nowrap"
           >
             {t('mainImageWorkbench.actions.viewResult', '查看结果')}
+          </button>
+        )}
+
+        {hasAnyCandidates && (
+          <button
+            type="button"
+            data-testid="action-clear-candidates-btn"
+            onClick={handleClearCandidates}
+            disabled={isBusy}
+            className="px-2.5 py-1 text-xs font-medium bg-rose-50 text-rose-700 rounded border border-rose-200 hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap"
+          >
+            {t('mainImageWorkbench.actions.clearCandidates', '清空候选图')}
           </button>
         )}
       </div>

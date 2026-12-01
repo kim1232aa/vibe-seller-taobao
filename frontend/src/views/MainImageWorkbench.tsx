@@ -1064,6 +1064,51 @@ export function MainImageWorkbench({
     }
   }
 
+  const handleBatchClearCandidates = async () => {
+    if (selectedIds.size === 0 || isBatchRunning) return
+    if (!window.confirm(t(
+      'mainImageWorkbench.actions.batchClearCandidatesConfirm',
+      {
+        count: selectedIds.size,
+        defaultValue: `确定清空已选 ${selectedIds.size} 件商品的全部候选图吗？清空后可重新生成。`,
+      },
+    ))) return
+    const targetStoreId = store.id
+    const idList = Array.from(selectedIds)
+    const errors: string[] = []
+    setLoading(true)
+    setBannerNotice(null)
+    try {
+      for (const id of idList) {
+        const item = items.find(i => i.id === id)
+        if (!item) continue
+        try {
+          const updated = await main34Api.clearItemCandidates(targetStoreId, item.item_id)
+          patchItemInList(updated)
+        } catch (err) {
+          errors.push(`${item.item_id}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      if (errors.length > 0) {
+        setBannerNotice({ type: 'error', text: errors.slice(0, 3).join('; ') })
+      } else {
+        setBannerNotice({
+          type: 'success',
+          text: t('mainImageWorkbench.actions.batchClearCandidatesDone', {
+            count: idList.length,
+            defaultValue: `已清空 ${idList.length} 件商品的候选图，可重新生成`,
+          }),
+        })
+      }
+      setSelectedIds(new Set())
+      await loadData()
+    } finally {
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setLoading(false)
+      }
+    }
+  }
+
   const handleWriteback = (item: Main34Item) => {
     // Send every approved candidate via candidate_ids when multiple slots are
     // approved, and omit candidate_id because the backend gives candidate_id
@@ -1347,6 +1392,7 @@ export function MainImageWorkbench({
         onSolveCaptcha={solveCaptchaNow}
         onScan={handleScan}
         onBatchGenerate={handleBatchGenerate}
+        onBatchClearCandidates={handleBatchClearCandidates}
       />
 
       {resumableScanJob && !activeScanJob && (

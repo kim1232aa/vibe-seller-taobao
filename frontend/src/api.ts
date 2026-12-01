@@ -426,6 +426,8 @@ export const main34Api = {
     api.del(`/api/stores/${storeId}/main-3-4/items/${itemId}/slots/${slotIndex}/candidate${
       targetAspect ? `?${new URLSearchParams({ target_aspect: targetAspect })}` : ''
     }`),
+  clearItemCandidates: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
+    api.del(`/api/stores/${storeId}/main-3-4/items/${itemId}/candidates`),
   skip: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/skip`),
   submitHumanReview: (

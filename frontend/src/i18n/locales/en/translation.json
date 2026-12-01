@@ -1480,6 +1480,7 @@
     "scanning": "Scanning…",
     "startProcessing": "Start Processing",
     "batchGenerate": "Batch Generate",
+    "batchClearCandidates": "Clear selected candidates",
     "batchProgress": "Submitting batch: {{submitted}} / {{total}} slot(s)",
     "selectedCount": "{{count}} selected",
     "searchPlaceholder": "Search: Title / Item ID",
@@ -1654,7 +1655,11 @@
       "resetStuck": "Reset",
       "resetStuckHint": "This item has not progressed for a long time. Reset it so it can be generated again.",
       "resetToHumanReview": "Reset: candidates were already generated, moved to human review",
-      "resetToMissing": "Reset: it can be generated again"
+      "resetToMissing": "Reset: it can be generated again",
+      "clearCandidates": "Clear candidates",
+      "clearCandidatesConfirm": "Clear ALL candidates for this item? You can generate them again afterwards.",
+      "batchClearCandidatesConfirm": "Clear ALL candidates for the {{count}} selected items? You can generate them again afterwards.",
+      "batchClearCandidatesDone": "Cleared candidates for {{count}} item(s); you can generate them again"
     },
     "aiLoop": {
       "reviewing": "{{title}}: Running AI review…",
