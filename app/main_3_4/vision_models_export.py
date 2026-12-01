@@ -28,9 +28,12 @@ def generation_model_ids() -> list[str]:
     from app.vision_models import MAGPIE_MODEL_IDS  # noqa: PLC0415
 
     return [
-        mid
-        for mid in MAGPIE_MODEL_IDS
-        if mid not in RATIO_NONCOMPLIANT_GENERATION_MODELS
+        *[mid
+          for mid in MAGPIE_MODEL_IDS
+          if mid not in RATIO_NONCOMPLIANT_GENERATION_MODELS],
+        # Live-verified 2026-12-01: multipart edits honor size=768x1024 and
+        # return exact 3:4 (1086x1448). flare answers 403 on this key.
+        'birdsun:gpt-image-2.5-sunburst',
     ]
 
 

@@ -174,7 +174,14 @@ async def generate_ai_3_4_image(
             slot_index=slot_index,
         )
     try:
-        resolved_model = vision.resolve_request_model('magpie', requested_model)
+        if requested_model.startswith('birdsun:'):
+            resolved_model = requested_model.split(':', 1)[1]
+            resolved_provider = 'birdsun'
+        else:
+            resolved_model = vision.resolve_request_model(
+                'magpie', requested_model
+            )
+            resolved_provider = 'magpie'
     except vision.VisionConfigError as exc:
         raise AIGenerationError(
             _R.INVALID_REQUEST, str(exc), slot_index=slot_index
@@ -225,7 +232,7 @@ async def generate_ai_3_4_image(
         'reference_images': [ref_name, *extra_names],
         'task_dir': tmp_dir,
         'aspect_ratio': resolved_aspect,
-        'provider': 'magpie',
+        'provider': resolved_provider,
     }
     if extra_names and generate_image_fn is None:
         call_kwargs['magpie_edit_references'] = True

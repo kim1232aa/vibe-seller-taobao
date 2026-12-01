@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from app import vision_catalog, vision_magpie, vision_models
+from app import vision_birdsun, vision_catalog, vision_magpie, vision_models
 from app.config import VIBE_SELLER_DIR
 from app.events.bus import event_bus
 
@@ -128,11 +128,11 @@ def get_default_provider() -> str:
 
 
 def resolve_provider(provider: str | None, model: str | None = None) -> str:
-    """``kie`` or ``magpie`` (falls back to saved ``default_provider``)."""
+    """``kie``/``magpie``/``birdsun`` (falls back to ``default_provider``)."""
     if model and '/' in model:
         return 'magpie'
     p = (provider or '').strip().lower()
-    if p in ('kie', 'magpie'):
+    if p in ('kie', 'magpie', 'birdsun'):
         return p
     return get_default_provider()
 
@@ -301,6 +301,26 @@ def get_magpie_base_url() -> str | None:
     if env:
         return env.rstrip('/')
     url = (load_vision_config().get('magpie_base_url') or '').strip()
+    return url.rstrip('/') or None
+
+
+def get_birdsun_api_keys() -> list[str]:
+    """Birdsun keys from BIRDSUN_KEYS (csv) or vision.json ``birdsun_keys``."""
+    env = os.environ.get('BIRDSUN_KEYS', '').strip()
+    if env:
+        return [k.strip() for k in env.split(',') if k.strip()]
+    raw = load_vision_config().get('birdsun_keys') or []
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    return [k for k in raw if isinstance(k, str) and k.strip()]
+
+
+def get_birdsun_base() -> str | None:
+    """Birdsun gateway origin from BIRDSUN_BASE or vision.json. Env wins."""
+    env = os.environ.get('BIRDSUN_BASE', '').strip()
+    if env:
+        return env.rstrip('/')
+    url = (load_vision_config().get('birdsun_base') or '').strip()
     return url.rstrip('/') or None
 
 
@@ -574,6 +594,15 @@ async def generate_image(
             client=client,
             edit_references=magpie_edit_references,
         )
+    elif backend == 'birdsun':
+        png = await _generate_birdsun(
+            prompt=prompt,
+            model=model,
+            aspect_ratio=ratio,
+            reference_images=reference_images,
+            task_dir=task_dir,
+            client=client,
+        )
     else:
         png = await _generate_kie(
             prompt=prompt,
@@ -610,6 +639,29 @@ async def _generate_magpie(
         task_dir=task_dir,
         client=client,
         edit_references=edit_references,
+    )
+
+
+async def _generate_birdsun(
+    *,
+    prompt: str,
+    model: str,
+    aspect_ratio: str | None,
+    reference_images: list[str] | None = None,
+    task_dir: Path | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> bytes:
+    keys = get_birdsun_api_keys()
+    return await vision_birdsun.generate_birdsun(
+        api_keys=keys,
+        base_url=get_birdsun_base(),
+        masked_key=mask_key(keys[0]) if keys else '',
+        prompt=prompt,
+        model=model,
+        aspect_ratio=aspect_ratio,
+        reference_images=reference_images,
+        task_dir=task_dir,
+        client=client,
     )
 
 
