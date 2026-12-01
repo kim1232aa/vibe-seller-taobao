@@ -34,6 +34,9 @@ def generation_model_ids() -> list[str]:
         # Live-verified 2026-12-01: multipart edits honor size=768x1024 and
         # return exact 3:4 (1086x1448). flare answers 403 on this key.
         'birdsun:gpt-image-2.5-sunburst',
+        # Live-verified 2026-12-01: Gemini-native generateContent honors
+        # imageConfig.aspectRatio=3:4 and returns 896x1200 (official spec).
+        'nano:gemini-nano-banana-2.1',
     ]
 
 

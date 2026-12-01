@@ -13,7 +13,13 @@ from pathlib import Path
 
 import httpx
 
-from app import vision_birdsun, vision_catalog, vision_magpie, vision_models
+from app import (
+    vision_birdsun,
+    vision_catalog,
+    vision_magpie,
+    vision_models,
+    vision_nano_banana,
+)
 from app.config import VIBE_SELLER_DIR
 from app.events.bus import event_bus
 
@@ -132,7 +138,7 @@ def resolve_provider(provider: str | None, model: str | None = None) -> str:
     if model and '/' in model:
         return 'magpie'
     p = (provider or '').strip().lower()
-    if p in ('kie', 'magpie', 'birdsun'):
+    if p in ('kie', 'magpie', 'birdsun', 'nano'):
         return p
     return get_default_provider()
 
@@ -321,6 +327,20 @@ def get_birdsun_base() -> str | None:
     if env:
         return env.rstrip('/')
     url = (load_vision_config().get('birdsun_base') or '').strip()
+    return url.rstrip('/') or None
+
+
+def get_nano_banana_api_key() -> str | None:
+    """Nano-banana key from NANO_BANANA_KEY or vision.json. Env wins."""
+    return _cfg_secret('NANO_BANANA_KEY', 'nano_banana_key')
+
+
+def get_nano_banana_base() -> str | None:
+    """Nano-banana gateway origin from NANO_BANANA_BASE or vision.json."""
+    env = os.environ.get('NANO_BANANA_BASE', '').strip()
+    if env:
+        return env.rstrip('/')
+    url = (load_vision_config().get('nano_banana_base') or '').strip()
     return url.rstrip('/') or None
 
 
@@ -603,6 +623,15 @@ async def generate_image(
             task_dir=task_dir,
             client=client,
         )
+    elif backend == 'nano':
+        png = await _generate_nano(
+            prompt=prompt,
+            model=model,
+            aspect_ratio=ratio,
+            reference_images=reference_images,
+            task_dir=task_dir,
+            client=client,
+        )
     else:
         png = await _generate_kie(
             prompt=prompt,
@@ -656,6 +685,29 @@ async def _generate_birdsun(
         api_keys=keys,
         base_url=get_birdsun_base(),
         masked_key=mask_key(keys[0]) if keys else '',
+        prompt=prompt,
+        model=model,
+        aspect_ratio=aspect_ratio,
+        reference_images=reference_images,
+        task_dir=task_dir,
+        client=client,
+    )
+
+
+async def _generate_nano(
+    *,
+    prompt: str,
+    model: str,
+    aspect_ratio: str | None,
+    reference_images: list[str] | None = None,
+    task_dir: Path | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> bytes:
+    api_key = get_nano_banana_api_key()
+    return await vision_nano_banana.generate_nano_banana(
+        api_key=api_key,
+        base_url=get_nano_banana_base(),
+        masked_key=mask_key(api_key),
         prompt=prompt,
         model=model,
         aspect_ratio=aspect_ratio,

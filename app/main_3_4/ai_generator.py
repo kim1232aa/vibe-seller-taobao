@@ -177,6 +177,9 @@ async def generate_ai_3_4_image(
         if requested_model.startswith('birdsun:'):
             resolved_model = requested_model.split(':', 1)[1]
             resolved_provider = 'birdsun'
+        elif requested_model.startswith('nano:'):
+            resolved_model = requested_model.split(':', 1)[1]
+            resolved_provider = 'nano'
         else:
             resolved_model = vision.resolve_request_model(
                 'magpie', requested_model

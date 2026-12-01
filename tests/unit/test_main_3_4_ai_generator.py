@@ -634,6 +634,28 @@ def test_workbench_generation_models_exclude_ratio_noncompliant_codex():
     assert 'gptfree-pool/gpt-image-2.6-flare' in ids
     assert 'gptfree-pool/gpt-image-2.6-sunburst' in ids
     assert 'birdsun:gpt-image-2.5-sunburst' in ids
+    assert 'nano:gemini-nano-banana-2.1' in ids
+
+
+async def test_nano_prefixed_model_routes_to_nano_provider(tmp_path):
+    captured: dict = {}
+
+    async def _stub(**kwargs):
+        captured.update(kwargs)
+        return _make_ai_3_4_bytes()
+
+    res = await generate_ai_3_4_image(
+        _make_white_bg_product_bytes(),
+        'widget-006',
+        1,
+        output_dir=tmp_path / 'out',
+        model='nano:gemini-nano-banana-2.1',
+        generate_image_fn=_stub,
+    )
+    assert captured['provider'] == 'nano'
+    assert captured['model'] == 'gemini-nano-banana-2.1'
+    assert res.model_used == 'gemini-nano-banana-2.1'
+    assert res.output_path.is_file()
 
 
 async def test_birdsun_prefixed_model_routes_to_birdsun_provider(tmp_path):
