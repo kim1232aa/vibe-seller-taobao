@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 import io
 import json
@@ -763,6 +764,44 @@ class TestOptionalAutoReviewAndWithdraw:
         assert response.status_code == 400
         assert 'invalid_reference_slots' in response.json()['detail']
         assert not list(ws_dir.glob('main_3_4/**/*.jpg'))
+
+    async def test_upload_rechecks_state_after_review_and_refuses_rewind(
+        self,
+        authenticated_client: AsyncClient,
+        async_db_session: AsyncSession,
+        ws_dir: Path,
+    ):
+        store = await _seed_store(async_db_session)
+        item = await _seed_item(
+            async_db_session,
+            store.id,
+            item_id='widget-race',
+            status=WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value,
+        )
+        raw = _make_rich_image_bytes(900, 1200, fmt='JPEG')
+
+        class _WritebackFinishesMidReview(_FakeDualImageReviewer):
+            async def inspect(self, review_input):
+                # A background writeback moves the item while this upload's
+                # AI review is still running.
+                row = await async_db_session.get(Main34Item, item.id)
+                row.status = WorkbenchItemStatus.WRITING.value
+                await async_db_session.commit()
+                return await super().inspect(review_input)
+
+        with _reviewer_override(_WritebackFinishesMidReview()):
+            resp = await authenticated_client.post(
+                f'/api/stores/{store.id}/main-3-4/items/{item.item_id}/slots/1/upload?auto_review=true',
+                files={'file': ('race.jpg', raw, 'image/jpeg')},
+            )
+
+        assert resp.status_code == 409
+        await async_db_session.refresh(item)
+        assert item.status == WorkbenchItemStatus.WRITING.value
+        leftover = await asyncio.to_thread(
+            lambda: list(ws_dir.glob('main_3_4/**/*.jpg'))
+        )
+        assert leftover == []
 
     @pytest.mark.parametrize('aspect', ['1:1', '3:4'])
     async def test_withdraw_leaves_candidate_in_other_aspect(

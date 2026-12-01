@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import (
@@ -187,6 +188,13 @@ def _build_candidate_record(
     return Main34Candidate(**kwargs)
 
 
+def _unlink_quiet(path: Any) -> None:
+    try:
+        Path(str(path)).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _status_after_withdraw(
     remaining: list[Main34Candidate],
 ) -> WorkbenchItemStatus:
@@ -302,9 +310,17 @@ async def upload_slot_image(
         if review_result.verdict == AIOutcome.REJECT:
             next_error = '; '.join(review_result.reasons) or 'ai_rejected'
 
+    # The AI review above can take seconds; a concurrent writeback may have
+    # moved the item meanwhile. Re-read and re-validate against the fresh
+    # state instead of blindly writing the stale snapshot's status back.
+    await db.refresh(item)
+    snap = repo.snapshot_from_records(
+        item, await repo.latest_candidate(db, item.id)
+    )
     try:
         next_snap = apply_user_upload(snap, ai_outcome=ai_outcome)
     except StateTransitionError as exc:
+        await asyncio.to_thread(_unlink_quiet, saved.path)
         raise HTTPException(status_code=409, detail=str(exc))
 
     existing_latest = (

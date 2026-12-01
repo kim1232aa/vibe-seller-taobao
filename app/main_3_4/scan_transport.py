@@ -283,7 +283,7 @@ async def upsert_scan_entries(
     records = []
     for entry in entries:
         norm = normalize_scan_entry(
-            entry, has_valid_3_4_fn=repo.has_valid_3_4_image
+            entry, count_valid_3_4_fn=repo.count_valid_3_4_images
         )
         shelf = getattr(entry, 'shelf_status', None)
         if shelf is not None and shelf not in VALID_SHELF_STATUSES:
@@ -336,8 +336,10 @@ async def upsert_scan_entries(
             existing.title = title or existing.title
             existing.source_images = src_json
             existing.current_3_4_images = cur_json
-            if occ_json is not None:
-                existing.slot_occupancy = occ_json
+            # The scan entry is authoritative: a scan without per-slot
+            # occupancy must not leave the previous scan's occupancy in
+            # place next to freshly overwritten image lists.
+            existing.slot_occupancy = occ_json
             if shelf is not None:
                 existing.shelf_status = shelf
             elif existing.shelf_status == 'delisted':

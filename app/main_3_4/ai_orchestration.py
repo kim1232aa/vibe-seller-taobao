@@ -417,7 +417,9 @@ def infer_history_generation_kwargs(
         if mode:
             out['ai_mode'] = mode
         model = (getattr(fallback_latest, 'model', '') or '').strip()
-        if model and '/' in model:
+        # kie catalog ids carry no '/' (e.g. nano-banana-pro-2k); the stored
+        # value is the model that actually produced the slot — inherit it.
+        if model:
             out['ai_model'] = model
         return out
 
@@ -435,7 +437,8 @@ def infer_history_generation_kwargs(
             if mode:
                 modes[str(slot)] = mode
             model = (getattr(cand, 'model', '') or '').strip()
-            if model and '/' in model:
+            # kie catalog ids carry no '/' (e.g. nano-banana-pro-2k).
+            if model:
                 models[str(slot)] = model
 
     if not any_ai:

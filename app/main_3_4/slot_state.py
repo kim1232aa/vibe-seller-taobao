@@ -487,7 +487,7 @@ def compute_human_review_item_outcome(
 def normalize_scan_entry(
     entry: Any,
     *,
-    has_valid_3_4_fn: Any,
+    count_valid_3_4_fn: Any,
 ) -> tuple[str, str, list[Any], list[Any], str | None, str]:
     """Normalize a ScannedWorkbenchItem or ScanItemInput for DB upsert."""
     item_id = entry.item_id.strip()
@@ -534,9 +534,11 @@ def normalize_scan_entry(
     else:
         occ_json = None
         cur_list = list(entry.current_3_4_images)
+        # Mirror the occupancy branch: DONE only when every slot holds a
+        # verified portrait — a single valid 3:4 image is not "complete".
         status = (
             WorkbenchItemStatus.DONE.value
-            if has_valid_3_4_fn(cur_list)
+            if count_valid_3_4_fn(cur_list) >= MAX_SLOTS
             else WorkbenchItemStatus.MISSING_3_4.value
         )
     return (

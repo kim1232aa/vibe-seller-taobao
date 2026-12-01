@@ -331,8 +331,17 @@ def build_writeback_plan(
         evaluate_human_confirm_completeness(sources, occupancy, active)
     )
     plan_slots: list[WritebackPlanSlotOut] = []
+    file_missing: list[int] = []
     for cand in approved:
         slot = effective_slot_index(cand)
+        try:
+            resolve_candidate_path(cand, require_exists=True)
+        except HTTPException:
+            # Approved on paper but the image file is gone from disk —
+            # the slot is not writable until a fresh candidate exists.
+            if slot is not None:
+                file_missing.append(slot)
+            continue
         refs = parse_json_list(cand.reference_images)
         src_url = extract_source_url(refs[0]) if refs else None
         if src_url is None and slot is not None and slot <= len(sources):
@@ -356,8 +365,8 @@ def build_writeback_plan(
         store_id=item.store_id,
         item_id=item.item_id,
         status=item.status,
-        ready=all_confirmed and bool(plan_slots),
-        missing_slots=missing_slots,
+        ready=all_confirmed and not file_missing and bool(plan_slots),
+        missing_slots=sorted({*missing_slots, *file_missing}),
         slots=plan_slots,
     )
 
@@ -501,7 +510,9 @@ def snapshot_from_records(
     )
 
 
-def has_valid_3_4_image(entries: list[Any]) -> bool:
+def count_valid_3_4_images(entries: list[Any]) -> int:
+    """Count entries with a URL and verified portrait dimensions."""
+    count = 0
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -523,8 +534,8 @@ def has_valid_3_4_image(entries: list[Any]) -> bool:
             image_aspect(width, height, DEFAULT_ASPECT_TOLERANCE)
             == ImageAspect.PORTRAIT
         ):
-            return True
-    return False
+            count += 1
+    return count
 
 
 _SKIP_NAMES = frozenset({'.claude', '.mcp.json', 'CLAUDE.md'})

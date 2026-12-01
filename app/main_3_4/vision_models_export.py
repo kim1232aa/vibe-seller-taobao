@@ -21,10 +21,17 @@ def review_model_ids() -> list[str]:
 
 
 def generation_model_ids() -> list[str]:
-    """Image-generation ids the Magpie provider catalogue exposes."""
+    """Image-generation ids the workbench offers for ratio-bound output."""
+    from app.main_3_4.ai_generator_prompts import (  # noqa: PLC0415
+        RATIO_NONCOMPLIANT_GENERATION_MODELS,
+    )
     from app.vision_models import MAGPIE_MODEL_IDS  # noqa: PLC0415
 
-    return list(MAGPIE_MODEL_IDS)
+    return [
+        mid
+        for mid in MAGPIE_MODEL_IDS
+        if mid not in RATIO_NONCOMPLIANT_GENERATION_MODELS
+    ]
 
 
 def default_review_model() -> str:

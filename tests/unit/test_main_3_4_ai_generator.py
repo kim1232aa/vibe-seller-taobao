@@ -57,6 +57,7 @@ from app.main_3_4.generator import (
     candidate_filename,
 )
 from app.main_3_4.schemas import GenerateRequest
+from app.main_3_4.vision_models_export import generation_model_ids
 
 pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -600,3 +601,35 @@ def test_generate_request_carries_prompt_style_into_options():
     assert kwargs['prompt_style'] == 'scene'
     assert opts is not None
     assert str(opts.prompt_style) == 'scene'
+
+
+async def test_ratio_noncompliant_codex_model_refused_before_any_api_call(
+    tmp_path,
+):
+    called = False
+
+    async def _stub(**_kwargs):
+        nonlocal called
+        called = True
+        return _make_ai_3_4_bytes()
+
+    with pytest.raises(AIGenerationError) as exc:
+        await generate_ai_3_4_image(
+            _make_white_bg_product_bytes(),
+            'widget-006',
+            1,
+            output_dir=tmp_path / 'out',
+            model='codex/gpt-image-2',
+            generate_image_fn=_stub,
+        )
+    assert exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
+    assert '1536x1024' in str(exc.value.detail)
+    assert called is False
+
+
+def test_workbench_generation_models_exclude_ratio_noncompliant_codex():
+    ids = generation_model_ids()
+    assert 'codex/gpt-image-2' not in ids
+    assert 'gptfree-pool/gpt-image-2.6' in ids
+    assert 'gptfree-pool/gpt-image-2.6-flare' in ids
+    assert 'gptfree-pool/gpt-image-2.6-sunburst' in ids

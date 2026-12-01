@@ -674,7 +674,8 @@ class TestModelsAndRouterAPI:
             {
                 'item_id': 'widget-007',
                 'current_3_4_images': [
-                    {'url': '7.jpg', 'width': 240, 'height': 320}
+                    {'url': f'7-{n}.jpg', 'width': 240, 'height': 320}
+                    for n in range(5)
                 ],
             },
         )

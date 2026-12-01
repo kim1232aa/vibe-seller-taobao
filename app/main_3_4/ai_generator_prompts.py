@@ -30,6 +30,13 @@ VALID_TARGET_ASPECTS: tuple[str, ...] = ('3:4', '1:1')
 # outpaint images in ~30s. Keep vision_models.MAGPIE_MODEL_IDS untouched.
 DEFAULT_WORKBENCH_AI_MODEL = 'gptfree-pool/gpt-image-2.6'
 
+# Live probes (2026-12-01): the codex reverse-proxy ignores both ``size``
+# and ``aspect_ratio`` — every request, even 1440x1920, comes back as a
+# 1536x1024 landscape render, so it can never satisfy a 3:4/1:1 slot.
+# Upstream gpt-image-2 does support arbitrary 16-aligned sizes; this route
+# simply drops the parameters. Refuse it before burning a paid render.
+RATIO_NONCOMPLIANT_GENERATION_MODELS = frozenset({'codex/gpt-image-2'})
+
 MIN_AI_SOURCE_SIDE_PX = 750
 OUTPAINT_EDGE_SAMPLE_PX = 12
 OUTPAINT_REF_BLUR_RADIUS = 28

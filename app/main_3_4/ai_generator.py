@@ -25,6 +25,7 @@ from app.main_3_4.ai_generator_prompts import (
     OUTPAINT_EDGE_SAMPLE_PX as OUTPAINT_EDGE_SAMPLE_PX,
     OUTPAINT_REF_BLUR_RADIUS as OUTPAINT_REF_BLUR_RADIUS,
     OUTPAINT_REF_FEATHER_PX as OUTPAINT_REF_FEATHER_PX,
+    RATIO_NONCOMPLIANT_GENERATION_MODELS as RATIO_NONCOMPLIANT_GENERATION_MODELS,
     RISK_FULL_IMAGE_TEXT_DISTORTION as RISK_FULL_IMAGE_TEXT_DISTORTION,
     RISK_NONE as RISK_NONE,
     RISK_TEXT_HEAVY as RISK_TEXT_HEAVY,
@@ -164,6 +165,14 @@ async def generate_ai_3_4_image(
         ensure_outside_repo(Path(staging_dir)) if staging_dir else None
     )
     requested_model = (model or '').strip() or DEFAULT_WORKBENCH_AI_MODEL
+    if requested_model in RATIO_NONCOMPLIANT_GENERATION_MODELS:
+        raise AIGenerationError(
+            _R.INVALID_REQUEST,
+            f'模型 {requested_model} 不遵守尺寸/比例参数'
+            '（该反代通道实测任何请求都返回 1536x1024 横版图），'
+            '无法用于主图生图，请改用 gptfree-pool/gpt-image-2.6 系列模型',
+            slot_index=slot_index,
+        )
     try:
         resolved_model = vision.resolve_request_model('magpie', requested_model)
     except vision.VisionConfigError as exc:
