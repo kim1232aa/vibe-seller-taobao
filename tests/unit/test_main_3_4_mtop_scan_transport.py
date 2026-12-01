@@ -675,3 +675,78 @@ async def test_scan_inventory_pages_calls_on_page_until_mid_scan_block():
     assert prog.total_items == 3
     assert prog.complete_from_page_one is False
     assert prog.error.code == ScanErrorCode.HUMAN_REQUIRED
+
+
+async def test_scan_prunes_broken_404_missing_dim_3_4_slots_and_marks_missing_3_4(
+    monkeypatch,
+):
+    from app.main_3_4 import broken_slot_probe  # noqa: PLC0415
+
+    async def _fake_validate(url: str, **_kw):
+        return url
+
+    monkeypatch.setattr(
+        broken_slot_probe, 'validate_source_image_url', _fake_validate
+    )
+
+    def respond(request):
+        if request.method == 'HEAD':
+            if 'dead-' in str(request.url):
+                return httpx.Response(404)
+            if 'spacer-' in str(request.url):
+                return httpx.Response(
+                    200,
+                    headers={
+                        'content-type': 'image/gif',
+                        'content-length': '49',
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={
+                    'content-type': 'image/jpeg',
+                    'content-length': '54321',
+                },
+            )
+        row = _real_row_without_3_4(1, [{'text': 'Acme Partial Broken'}])
+        row['threeToFourImages'] = {
+            'value': [
+                {
+                    'url': '//img.alicdn.com/ok-1.jpg',
+                    'pix': '750x1000',
+                    'width': '750',
+                    'height': '1000',
+                },
+                {'url': '//img.alicdn.com/dead-2.jpg'},
+                {'url': '//img.alicdn.com/spacer-3.gif'},
+                {'url': '//img.alicdn.com/live-nodim-4.jpg'},
+                {
+                    'url': '//img.alicdn.com/ok-5.jpg',
+                    'pix': '750x1000',
+                    'width': '750',
+                    'height': '1000',
+                },
+            ]
+        }
+        return _table_page([row], 1)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond)
+    ) as client:
+        prog = await MtopScanTransport(
+            _COOKIES, client=client, probe_missing_dim_urls=True
+        ).scan_inventory_pages(page_size=20)
+
+    assert prog.ok
+    assert len(prog.items) == 1
+    item = prog.items[0]
+    assert item.status == 'missing_3_4'
+    assert item.empty_slot_count == 2
+    assert [img.slot_index for img in item.current_3_4_images] == [1, 4, 5]
+    assert [s.occupied for s in item.slot_occupancy] == [
+        True,
+        False,
+        False,
+        True,
+        True,
+    ]

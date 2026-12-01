@@ -177,10 +177,11 @@ describe('Main 3:4 workbench background batch jobs', () => {
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1))
     expect(createSpy).toHaveBeenCalledWith('tb-job', {
       item_ids: [item.id, failedItem.id],
-      // The visible toolbar default is 智能扩边, so that is what the request
-      // must name. Omitting the key would let the server keep a slot's
-      // previous AI method instead of doing what the toolbar shows.
-      generation_method: 'extend',
+      // The visible toolbar default is AI 生成（默认）, so that is what the
+      // request sends.
+      generation_method: 'ai',
+      ai_mode: 'outpaint',
+      prompt_style: 'extend',
       review_model: 'auto/gemini-4-hydrogen',
     })
     expect(generateSpy).not.toHaveBeenCalled()
@@ -394,7 +395,9 @@ describe('Main 3:4 workbench background batch jobs', () => {
 
     await waitFor(() => {
       expect(main34Api.generate).toHaveBeenCalledWith('tb-job', 'item-job-1', {
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
     })
     expect(createSpy).not.toHaveBeenCalled()

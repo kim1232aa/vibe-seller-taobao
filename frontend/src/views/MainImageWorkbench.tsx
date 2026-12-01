@@ -105,7 +105,7 @@ export function MainImageWorkbench({
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
-  const [generationMethod, setGenerationMethod] = useState<GenerationMethod>('extend')
+  const [generationMethod, setGenerationMethod] = useState<GenerationMethod>('ai')
   const [aiMode, setAiMode] = useState<Main34AiGenerationMode>('outpaint')
   const [promptStyle, setPromptStyle] = useState<PromptStyleValue>('extend')
   const [aiModel, setAiModel] = useState<string>('')

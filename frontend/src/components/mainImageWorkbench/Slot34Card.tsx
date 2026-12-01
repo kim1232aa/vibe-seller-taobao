@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Main34Item } from '../../types'
 import { hasCandidateRisk, type ResolvedSlot } from './statusConfig'
@@ -65,6 +66,14 @@ export function Slot34Card({
   const hasRisk = Boolean(slot.state === 'candidate' && hasCandidateRisk(slot.candidate?.risk))
   const hasImage = Boolean(slot.displayUrl)
   const previewUrl = toInlinePreviewUrl(slot.displayUrl)
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
+  const isBroken = Boolean(previewUrl && brokenUrl === previewUrl)
+  const effectiveBadge = isBroken
+    ? {
+        text: t('mainImageWorkbench.table.slotBrokenBadge', '已失效'),
+        tone: 'bg-rose-600/95 text-white',
+      }
+    : badge
   const dragHandlers = handlers
     ? {
         onDragEnter: handlers.onDragEnter,
@@ -77,12 +86,28 @@ export function Slot34Card({
   return (
     <div
       data-testid={`slot-34-${slot.slotIndex}`}
-      data-slot-state={slot.state}
+      data-slot-state={isBroken ? 'broken' : slot.state}
       data-drag-over={handlers?.isDragTarget ? 'true' : undefined}
       {...dragHandlers}
-      className={`w-[44px] h-[59px] aspect-[3/4] rounded border relative overflow-hidden shrink-0 transition-all ${slotCardBorder(slot, Boolean(handlers?.isDragTarget))}`}
+      className={`w-[44px] h-[59px] aspect-[3/4] rounded border relative overflow-hidden shrink-0 transition-all ${
+        isBroken ? 'border-rose-300 bg-rose-50' : slotCardBorder(slot, Boolean(handlers?.isDragTarget))
+      }`}
     >
       {hasImage ? (
+        isBroken ? (
+          <button
+            type="button"
+            data-testid={`slot-34-${slot.slotIndex}-broken`}
+            aria-label={viewLargeAriaLabel}
+            onClick={() => onOpenLightbox(item, slot.slotIndex)}
+            className="w-full h-full flex flex-col items-center justify-center px-0.5 text-center text-rose-700 cursor-pointer focus:outline-none focus:ring-2 focus:ring-rose-500"
+            title={t('mainImageWorkbench.table.slotBrokenHint', '千牛该格图片链接已失效（404），请点击改图或重新盘点')}
+          >
+            <span className="text-[9px] leading-tight font-medium">
+              {t('mainImageWorkbench.table.slotBrokenText', '图已失效')}
+            </span>
+          </button>
+        ) : (
         <button
           type="button"
           data-testid={`slot-34-${slot.slotIndex}-img`}
@@ -95,6 +120,13 @@ export function Slot34Card({
         >
           <img
             src={previewUrl}
+            onError={() => setBrokenUrl(previewUrl || null)}
+            onLoad={e => {
+              const img = e.currentTarget
+              if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+                setBrokenUrl(previewUrl || null)
+              }
+            }}
             alt={
               slot.state === 'candidate'
                 ? t('mainImageWorkbench.table.candidateImageAlt', '3:4 候选图')
@@ -106,6 +138,7 @@ export function Slot34Card({
             className="w-full h-full object-cover"
           />
         </button>
+        )
       ) : interactive ? (
         <button
           type="button"
@@ -166,11 +199,11 @@ export function Slot34Card({
           {t('mainImageWorkbench.humanReview.riskTextHeavy', '文字多')}
         </span>
       )}
-      {badge && (
+      {effectiveBadge && (
         <span
-          className={`pointer-events-none absolute bottom-0 inset-x-0 px-0.5 py-0.5 text-[9px] leading-none text-center font-medium truncate ${badge.tone}`}
+          className={`pointer-events-none absolute bottom-0 inset-x-0 px-0.5 py-0.5 text-[9px] leading-none text-center font-medium truncate ${effectiveBadge.tone}`}
         >
-          {badge.text}
+          {effectiveBadge.text}
         </span>
       )}
       {interactive && handlers?.isSlotBusy && (

@@ -351,7 +351,9 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
     await waitFor(() => {
       // Must call /generate on missing_3_4
       expect(generateSpy).toHaveBeenCalledWith('tb-5', 'item-miss-1', {
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
       // Must NOT call /retry on missing_3_4
       expect(retrySpy).not.toHaveBeenCalled()
@@ -364,7 +366,9 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
     await waitFor(() => {
       // Must call /retry on ai_rejected
       expect(retrySpy).toHaveBeenCalledWith('tb-5', 'item-rej-1', {
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
     })
   })
@@ -469,7 +473,9 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
     await waitFor(() => {
       // Must submit the missing_3_4 item
       expect(generateSpy).toHaveBeenCalledWith('tb-batch', 'id-m', {
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
       // Must NOT submit or retry items 2 and 3
       expect(retrySpy).not.toHaveBeenCalled()

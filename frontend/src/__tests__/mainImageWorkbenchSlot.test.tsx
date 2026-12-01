@@ -603,11 +603,11 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     // Click 重做这一格 for slot #2 -> sends ONLY { slot_indices: [2] }
     fireEvent.click(screen.getByTestId('retry-slot-btn-2'))
     await waitFor(() => {
-      // 重做这一格 must also name the visible method; an omitted method
-      // would let the server keep the slot's previous (AI) method.
       expect(retrySpy).toHaveBeenCalledWith('tb-slot', 'item-rej', {
         slot_indices: [2],
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'outpaint',
+        prompt_style: 'extend',
       })
     })
 
@@ -713,8 +713,8 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(within(riskRow).getByTestId('slot-34-2-method')).toHaveTextContent('AI')
     expect(within(riskRow).getByTestId('slot-34-2-risk')).toHaveTextContent('文字多')
 
-    // 2. The AI selector defaults to preserving the original.
-    fireEvent.change(screen.getByTestId('generation-method-select'), { target: { value: 'ai' } })
+    // 2. The AI selector is default & first, and defaults to preserving the original.
+    expect(screen.getByTestId('generation-method-select')).toHaveValue('ai')
     expect(screen.getByTestId('ai-mode-select')).toHaveValue('outpaint')
     expect(within(screen.getByTestId('prompt-style-group')).getAllByRole('button')).toHaveLength(3)
     expect(screen.getByTestId('prompt-style-extend')).toBeInTheDocument()
@@ -762,5 +762,72 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     const enDialog = await screen.findByRole('dialog')
     expect(enDialog).toHaveTextContent('Added Text / Elements')
     expect(enDialog).toHaveTextContent('Original Text Altered')
+  })
+
+  it('allows switching to extend generation and renders broken 404 qianniu slot as expired', async () => {
+    const store = makeStore({ id: 'tb-broken', name: 'TB Broken Store', platforms: ['taobao'] })
+    const itemBroken = makeItem({
+      id: 'item-broken-1',
+      store_id: 'tb-broken',
+      item_id: 'item-broken-code',
+      title: '失效槽位测试商品',
+      source_images: [
+        'https://cdn.example.com/sq1.jpg',
+        'https://cdn.example.com/sq2.jpg',
+      ],
+      current_3_4_images: [
+        { url: 'https://cdn.example.com/ok1.jpg', width: 750, height: 1000, slot_index: 1 },
+        { url: 'https://cdn.example.com/dead2.jpg', slot_index: 2 },
+      ],
+      slot_states: [
+        {
+          slot_index: 1,
+          qianniu_image_url: 'https://cdn.example.com/ok1.jpg',
+          candidate: null,
+          square_candidate: null,
+          state: 'filled_on_qianniu',
+          source_image_url: 'https://cdn.example.com/sq1.jpg',
+          retry_count: 0,
+        },
+        {
+          slot_index: 2,
+          qianniu_image_url: 'https://cdn.example.com/dead2.jpg',
+          candidate: null,
+          square_candidate: null,
+          state: 'filled_on_qianniu',
+          source_image_url: 'https://cdn.example.com/sq2.jpg',
+          retry_count: 0,
+        },
+        { slot_index: 3, qianniu_image_url: null, candidate: null, square_candidate: null, state: 'empty', retry_count: 0 },
+        { slot_index: 4, qianniu_image_url: null, candidate: null, square_candidate: null, state: 'empty', retry_count: 0 },
+        { slot_index: 5, qianniu_image_url: null, candidate: null, square_candidate: null, state: 'empty', retry_count: 0 },
+      ],
+      status: 'missing_3_4',
+    })
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue(listResponse([itemBroken]))
+    const genSpy = vi.spyOn(main34Api, 'generate').mockResolvedValue({
+      ...itemBroken,
+      status: 'generating',
+    })
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => expect(screen.getByText('失效槽位测试商品')).toBeInTheDocument())
+
+    const row = screen.getByText('失效槽位测试商品').closest('tr')!
+    const slot2Img = within(row).getByTestId('slot-34-2-img').querySelector('img')!
+    fireEvent.error(slot2Img)
+    expect(within(row).getByTestId('slot-34-2')).toHaveAttribute('data-slot-state', 'broken')
+    expect(within(row).getByTestId('slot-34-2-broken')).toHaveTextContent('图已失效')
+    expect(within(row).getByTestId('slot-34-2')).toHaveTextContent('已失效')
+
+    fireEvent.change(screen.getByTestId('generation-method-select'), { target: { value: 'extend' } })
+    expect(screen.getByTestId('generation-method-select')).toHaveValue('extend')
+    fireEvent.click(within(row).getByTestId('action-generate-btn'))
+    await waitFor(() => {
+      expect(genSpy).toHaveBeenCalledWith('tb-broken', 'item-broken-code', {
+        generation_method: 'extend',
+      })
+    })
   })
 })

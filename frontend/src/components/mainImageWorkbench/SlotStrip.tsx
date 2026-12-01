@@ -670,13 +670,13 @@ export function SlotStrip({
                 {slotBox}
               </HintTooltip>
 
-              {interactive && resolutionLabel && hasImage && (
+              {interactive && hasImage && (
                 <span
-                  data-testid={`slot-34-${slot.slotIndex}-resolution`}
-                  className="w-full text-[8px] text-gray-500 font-mono leading-tight text-center truncate"
-                  title={resolutionLabel}
+                  data-testid={resolutionLabel ? `slot-34-${slot.slotIndex}-resolution` : undefined}
+                  className="w-full min-h-[12px] text-[8px] text-gray-500 font-mono leading-tight text-center truncate"
+                  title={resolutionLabel ?? undefined}
                 >
-                  {resolutionLabel}
+                  {resolutionLabel || '—'}
                 </span>
               )}
 

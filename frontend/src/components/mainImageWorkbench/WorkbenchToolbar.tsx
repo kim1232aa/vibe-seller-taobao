@@ -433,8 +433,8 @@ export function WorkbenchToolbar({
                 onChange={e => setGenerationMethod(e.target.value as GenerationMethod)}
                 className="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               >
-                <option value="extend">{t('mainImageWorkbench.generationMethodExtend', '智能扩边（默认）')}</option>
-                <option value="ai">{t('mainImageWorkbench.generationMethodAi', 'AI 生成')}</option>
+                <option value="ai">{t('mainImageWorkbench.generationMethodAi', 'AI 生成（默认）')}</option>
+                <option value="extend">{t('mainImageWorkbench.generationMethodExtend', '智能扩边')}</option>
               </select>
             </label>
 

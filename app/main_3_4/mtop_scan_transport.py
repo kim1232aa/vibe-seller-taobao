@@ -709,6 +709,21 @@ class _BaseMtopScanTransport:
                 )
             if not result.ok:
                 return done(result.error, page)
+            probe_client = getattr(self, 'client', None)
+            if (
+                tab == 'all_sucai'
+                and getattr(self, 'probe_missing_dim_urls', False)
+                and probe_client is not None
+                and result.items
+            ):
+                from app.main_3_4.broken_slot_probe import (  # noqa: PLC0415
+                    prune_broken_3_4_slots_in_items,
+                )
+
+                pruned_items = await prune_broken_3_4_slots_in_items(
+                    result.items, client=probe_client
+                )
+                result = replace(result, items=pruned_items)
             pag = result.pagination
             assert pag is not None
             fresh_ids = {item.item_id for item in result.items}
@@ -774,6 +789,7 @@ class MtopScanTransport(_BaseMtopScanTransport):
     cookie_refresher: Callable[[], Any] | None = field(
         default=None, repr=False
     )
+    probe_missing_dim_urls: bool | None = None
 
     def _get_executor(self) -> MtopExecutor:
         return self.executor or CookieMtopExecutor(self.cookies, self.client)
@@ -797,8 +813,17 @@ class MtopScanTransport(_BaseMtopScanTransport):
     ) -> ProgressiveScanResult:
         delay = self._effective_page_delay_s(page_delay_s)
         if self.executor is None and self.client is None:
+            should_probe = (
+                True
+                if self.probe_missing_dim_urls is None
+                else self.probe_missing_dim_urls
+            )
             async with httpx.AsyncClient(trust_env=False) as client:
-                return await replace(self, client=client).scan_inventory_pages(
+                return await replace(
+                    self,
+                    client=client,
+                    probe_missing_dim_urls=should_probe,
+                ).scan_inventory_pages(
                     page_size=page_size,
                     max_pages=max_pages,
                     tab=tab,

@@ -86,8 +86,10 @@ describe('Main 3:4 Workbench — reviewer model picker and stuck-item reset', ()
     expect(optionValues).toEqual(REVIEW_MODEL_OPTIONS.map(o => o.value))
     // The first entry is the default; it does not depend on the image model.
     expect(select.value).toBe(REVIEW_MODEL_OPTIONS[0].value)
-    // Shown even though the generation method is still "extend".
-    expect(screen.getByTestId('generation-method-select')).toHaveValue('extend')
+    // AI 生成 is first and default; 智能扩边 remains selectable second.
+    const methodSelect = screen.getByTestId('generation-method-select') as HTMLSelectElement
+    expect(Array.from(methodSelect.options).map(o => o.value)).toEqual(['ai', 'extend'])
+    expect(methodSelect).toHaveValue('ai')
   })
 
   it('sends the chosen review_model on aiReview', async () => {
