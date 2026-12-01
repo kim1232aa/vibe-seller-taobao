@@ -49,6 +49,12 @@ source .venv/bin/activate  # Activate venv first
 ./restart.sh [PORT]    # Restart on same port
 ```
 
+On Windows without WSL, use the same launch from `cmd` (these are what the
+desktop shortcuts point at): `scripts\start-windows.cmd [PORT] [--dev]`
+starts the server, waits for `/api/health`, then opens the browser — and
+just opens the UI when the port is already serving. `scripts\stop-windows.cmd
+[PORT]` stops only the process holding that port's LISTENING socket.
+
 Test/demo/e2e servers on a side port: stop with
 `./stop.sh <port> --scoped` (default `stop.sh` also kills everything
 connected to the port — e.g. a local proxy relaying to it — and reaps
