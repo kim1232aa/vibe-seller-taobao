@@ -1,7 +1,7 @@
-"""Transport-free 3:4 main-image generation orchestrator.
+"""Transport-free main-image generation orchestrator (pure AI).
 
 Bridges ``Main34Item.source_images`` + per-slot Qianniu occupancy -> injected
-fetcher -> deterministic zero-edit 3:4 generation -> ordered ``Main34Candidate``
+fetcher -> pure AI full-image generation -> ordered ``Main34Candidate``
 persistence (per-slot durable commits) -> ``AI_REVIEWING`` state.
 """
 
@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import VIBE_SELLER_DIR
+from app.main_3_4.ai_generator_prompts import ai_candidate_filename
 from app.main_3_4.ai_orchestration import ai_slot
 from app.main_3_4.concurrency import (
     ProgressCallback,
@@ -30,11 +31,9 @@ from app.main_3_4.concurrency import (
 )
 from app.main_3_4.generator import (
     MAX_MAIN_3_4_SLOTS,
-    ExtensionMethod,
     GenerationError,
     GenerationFailureReason,
     candidate_filename,
-    generate_main_3_4_image as generate_main_3_4_image,
 )
 from app.main_3_4.orchestrator_helpers import (
     fetch_extra_references,
@@ -59,9 +58,7 @@ from app.main_3_4.slot_utils import (
     clean_optional_task_id,
     effective_slot_index,
     ensure_dir_outside_repo,
-    extract_extension_method_from_note,
     extract_source_url,
-    generate_slot_from_bytes,
     invoke_source_fetcher,
     probe_existing_candidate,
     resolve_now_iso,
@@ -92,15 +89,10 @@ _RESUME_MISSING_STATUSES = frozenset({
     WorkbenchItemStatus.PENDING_WRITEBACK,
     WorkbenchItemStatus.DONE,
 })
-_FATAL_GEN_REASONS = frozenset({
-    GenerationFailureReason.OUTPUT_DIR_INSIDE_REPO,
-    GenerationFailureReason.PILLOW_UNAVAILABLE,
-    GenerationFailureReason.INVALID_REQUEST,
-})
 
 
 class OrchestrationFailureReason(StrEnum):
-    """Typed rejection and failure codes for 3:4 orchestration."""
+    """Typed rejection and failure codes for main-image orchestration."""
 
     ITEM_NOT_FOUND = 'item_not_found'
     UNSUPPORTED_STORE = 'unsupported_store'
@@ -120,6 +112,7 @@ class OrchestrationFailureReason(StrEnum):
     SOURCE_NOT_SQUARE = 'source_not_square'
     OUTPUT_DIMENSIONS_INVALID = 'output_dimensions_invalid'
     OUTPUT_TOO_LARGE = 'output_too_large'
+    AI_REFERENCE_DUPLICATE = 'ai_reference_duplicate'
     GENERATION_FAILED = 'generation_failed'
 
 
@@ -139,7 +132,7 @@ class SlotFailure(BaseModel):
 
 
 class ProducedCandidate(BaseModel):
-    """Summary of one persisted 3:4 candidate derived from a 1:1 source."""
+    """Summary of one persisted candidate derived from a 1:1 source."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -154,15 +147,15 @@ class ProducedCandidate(BaseModel):
     width: int
     height: int
     size_bytes: int
-    method: ExtensionMethod | None = None
-    switched_from: ExtensionMethod | None = None
+    method: str | None = None
+    switched_from: str | None = None
     retry_count: int = 0
-    model_used: None = None
+    model_used: str | None = None
     reused_existing: bool = False
 
 
 class OrchestrationResult(BaseModel):
-    """Ordered, honest result of orchestrating 3:4 candidates for one item."""
+    """Ordered, honest result of orchestrating main-image candidates."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -329,9 +322,7 @@ async def _process_source_slot(
     source_index: int | None = None,
     extra_reference_entries: Sequence[Any] = (),
     target_aspect: str = '3:4',
-    forced_method: ExtensionMethod | None,
-    prev_method: ExtensionMethod | None,
-    slot_retry_count: int,
+    slot_retry_count: int = 0,
 ) -> ProducedCandidate | SlotFailure:
     src_idx = slot_index - 1 if source_index is None else source_index
 
@@ -345,14 +336,19 @@ async def _process_source_slot(
     source_url = extract_source_url(raw_entry)
     if source_url is None:
         return fail(None, _R.INVALID_SOURCE_ENTRY, 'Source entry missing URL')
-    expected_name = candidate_filename(item_id, slot_index)
+    expected_name = ai_candidate_filename(
+        item_id, slot_index, target_aspect=target_aspect
+    )
     expected_ref = json.dumps([source_url], ensure_ascii=False)
     existing = reusable_by_slot.get(slot_index)
     if existing is not None and existing.reference_images == expected_ref:
         expected_path = Path(existing.image_path)
         probed = (
             await asyncio.to_thread(
-                probe_existing_candidate, expected_path, output_root=cfg.target_dir
+                probe_existing_candidate,
+                expected_path,
+                output_root=cfg.target_dir,
+                target_aspect=target_aspect,
             )
             if expected_path.name == expected_name
             else None
@@ -364,14 +360,12 @@ async def _process_source_slot(
                 slot_index=slot_index,
                 source_index=src_idx,
                 source_url=source_url,
+                target_aspect=target_aspect,
                 image_path=expected_path,
                 filename=expected_name,
                 width=w,
                 height=h,
                 size_bytes=size_bytes,
-                method=extract_extension_method_from_note(
-                    existing.generation_note
-                ),
                 retry_count=int(existing.retry_count or 0),
                 reused_existing=True,
             )
@@ -400,7 +394,7 @@ async def _process_source_slot(
             return fetched
         extra_urls, extra_bytes = fetched
 
-    if out := await ai_slot(
+    outcome = await ai_slot(
         slot_index,
         raw_bytes,
         item_id,
@@ -410,48 +404,10 @@ async def _process_source_slot(
         extra_reference_bytes=extra_bytes,
         extra_reference_urls=extra_urls,
         target_aspect=target_aspect,
-    ):
-        return out
-    if target_aspect == '1:1':
-        return fail(
-            source_url,
-            _R.INVALID_REQUEST,
-            'target_aspect=1:1 requires AI generation',
-        )
-    try:
-        gen_res = await asyncio.to_thread(
-            generate_slot_from_bytes,
-            raw_bytes,
-            item_id,
-            slot_index,
-            cfg.target_dir,
-            cfg.staging_dir,
-            forced_method,
-        )
-    except GenerationError as exc:
-        mapped = _map_gen_reason(exc.reason)
-        if exc.reason in _FATAL_GEN_REASONS:
-            raise OrchestrationError(mapped, exc.detail, item_id=item_id)
-        return fail(source_url, mapped, exc.detail)
-
-    switched = (
-        prev_method
-        if prev_method is not None and prev_method is not gen_res.method
-        else None
     )
-    return ProducedCandidate(
-        slot_index=slot_index,
-        source_index=src_idx,
-        source_url=source_url,
-        image_path=gen_res.output_path,
-        filename=gen_res.filename,
-        width=gen_res.width,
-        height=gen_res.height,
-        size_bytes=gen_res.size_bytes,
-        method=gen_res.method,
-        switched_from=switched,
-        retry_count=slot_retry_count,
-    )
+    if isinstance(outcome, ProducedCandidate):
+        return outcome.model_copy(update={'retry_count': slot_retry_count})
+    return outcome
 
 
 async def _load_context(
@@ -556,12 +512,11 @@ async def generate_candidates_for_item(
     reference_slots: Sequence[int] | None = None,
     slot_reference_slots: Mapping[int, Sequence[int]] | None = None,
     target_aspect: str | None = None,
-    slot_method_overrides: Mapping[int, ExtensionMethod] | None = None,
     slot_retry_counts: Mapping[int, int] | None = None,
     resume_missing_slots: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> OrchestrationResult:
-    """Orchestrate per-slot 1:1 fetch -> zero-edit 3:4 generation -> DB."""
+    """Orchestrate per-slot 1:1 fetch -> pure AI generation -> DB."""
     if fetcher is None:
         raise OrchestrationError(
             _R.FETCHER_NOT_CONFIGURED,
@@ -678,11 +633,6 @@ async def generate_candidates_for_item(
 
     async def process(slot_index: int) -> ProducedCandidate | SlotFailure:
         prev_cand = prev_active.get(slot_index)
-        prev_method = (
-            extract_extension_method_from_note(prev_cand.generation_note)
-            if prev_cand is not None
-            else None
-        )
         retry_num = (
             int(slot_retry_counts.get(slot_index, 0))
             if slot_retry_counts
@@ -715,8 +665,6 @@ async def generate_candidates_for_item(
             source_index=src_idx,
             extra_reference_entries=extra_entries,
             target_aspect=resolved_aspect,
-            forced_method=(slot_method_overrides or {}).get(slot_index),
-            prev_method=prev_method,
             slot_retry_count=retry_num,
         )
         if isinstance(outcome, ProducedCandidate):
@@ -729,7 +677,7 @@ async def generate_candidates_for_item(
     ):
         remaining = remaining[len(slots) :]
         async with ordered_slot_results(
-            slots, process, ordered_dispatch=True
+            slots, process, ordered_dispatch=False
         ) as results:
             async for slot_index, outcome in results:
                 if isinstance(outcome, SlotFailure):

@@ -1,7 +1,8 @@
-"""Offline unit tests for AI 3:4 outpaint generation and text-density advisory."""
+"""Offline unit tests for pure-AI 3:4 and 1:1 main-image generation."""
 
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import json
@@ -15,7 +16,7 @@ import httpx
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 import pytest
 
-from app import vision, vision_models
+from app import vision
 from app.main_3_4 import (
     ai_generator,
     ai_generator_prompts,
@@ -24,38 +25,27 @@ from app.main_3_4 import (
 )
 from app.main_3_4.ai_generator import (
     AI_QC_CHECK_MAP,
-    DEFAULT_AI_ASPECT_RATIO,
     DEFAULT_WORKBENCH_AI_MODEL,
+    MIN_AI_SOURCE_SIDE_PX,
+    RATIO_NONCOMPLIANT_GENERATION_MODELS,
     RISK_FULL_IMAGE_TEXT_DISTORTION,
-    RISK_NONE,
     RISK_TEXT_HEAVY,
-    RISK_VISIBLE_SEAM,
-    SEAM_VISIBLE_COLOR_STEP_THRESHOLD,
     AIGenerationError,
     AIGenerationFailureReason,
     AIMode,
     GenerationMethod,
+    PromptStyle,
     ai_candidate_filename,
-    ai_review_extra_instructions,
-    build_ai_generation_prompt,
-    build_outpaint_reference,
     build_slot_options,
-    compose_outpaint_canvas,
     detect_text_heavy,
-    generate_ai_3_4_image,
-    measure_seam_color_step,
-    resolve_slot_method,
-    scale_source_for_outpaint,
-)
-from app.main_3_4.ai_generator_prompts import (
     extract_generation_request_kwargs,
-    parse_ai_mode,
+    generate_ai_3_4_image,
+    requested_model_for_slot,
+    resolve_slot_method,
 )
-from app.main_3_4.generator import (
-    TARGET_HEIGHT,
-    TARGET_WIDTH,
-    candidate_filename,
-)
+from app.main_3_4.ai_generator_prompts import AUTO_BRIEF_INSTRUCTION
+from app.main_3_4.generator import candidate_filename
+from app.main_3_4.qianniu_spec import MODAL_MIN_SIDE_PX
 from app.main_3_4.schemas import GenerateRequest
 from app.main_3_4.vision_models_export import generation_model_ids
 
@@ -89,59 +79,89 @@ def _png_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def _make_white_bg_product_bytes(
-    *,
-    size: int = 800,
-    center_color: tuple[int, int, int] = (210, 175, 185),
-) -> bytes:
+def _make_white_bg_product_bytes(*, size: int = 800) -> bytes:
     img = Image.new('RGB', (size, size), (255, 255, 255))
-    draw = ImageDraw.Draw(img)
     m = size // 4
-    draw.rectangle([m, m, size - m, size - m], fill=center_color)
+    ImageDraw.Draw(img).rectangle(
+        (m, m, size - m, size - m), fill=(210, 175, 185)
+    )
     return _png_bytes(img)
 
 
-def _make_text_heavy_product_bytes(
-    *,
-    size: int = 800,
-    edge_bg: tuple[int, int, int] = (242, 238, 232),
-    mid_color: tuple[int, int, int] = (40, 110, 210),
-) -> bytes:
-    img = Image.new('RGB', (size, size), edge_bg)
+def _make_text_heavy_product_bytes() -> bytes:
+    size = 800
+    img = Image.new('RGB', (size, size), (242, 238, 232))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([160, 180, size - 160, size - 200], fill=mid_color)
+    draw.rectangle((160, 180, size - 160, size - 200), fill=(40, 110, 210))
     for y in range(20, 140, 16):
         draw.text(
             (16, y),
-            'PROMO 4 PACK COTTON AAA SALE NEW HOT DEAL LIMITED OFFER 100% PURE COTTON SOFT FIT EXTRA',
+            'PROMO 4 PACK COTTON AAA SALE NEW HOT DEAL LIMITED OFFER '
+            '100% PURE COTTON SOFT FIT EXTRA',
             fill=(25, 25, 25),
         )
     for y in range(size - 160, size - 24, 16):
         draw.text(
             (16, y),
-            'LIMITED OFFER BUY 3 GET 1 FREE QUALITY ASSURANCE TOP RATED FACTORY DIRECT FAST SHIP NOW',
+            'LIMITED OFFER BUY 3 GET 1 FREE QUALITY ASSURANCE TOP RATED '
+            'FACTORY DIRECT FAST SHIP NOW',
             fill=(25, 25, 25),
         )
     return _png_bytes(img)
 
 
-def _make_ai_3_4_bytes(
-    *,
-    width: int = 1086,
-    height: int = 1448,
-    fill: tuple[int, int, int] = (242, 238, 232),
-) -> bytes:
-    img = Image.new('RGB', (width, height), fill)
+def _make_ai_render_bytes(size: tuple[int, int] = (1086, 1448)) -> bytes:
+    width, height = size
+    img = Image.new('RGB', size, (40, 70, 110))
     draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 0, width // 2, height // 8), fill=(180, 60, 40))
+    draw.rectangle((width // 2, 0, width, height // 8), fill=(50, 130, 80))
+    draw.rectangle((0, 7 * height // 8, width // 2, height), fill=(60, 60, 170))
     draw.rectangle(
-        [width // 4, height // 4, 3 * width // 4, 3 * height // 4],
+        (width // 2, 7 * height // 8, width, height), fill=(180, 110, 50)
+    )
+    draw.rectangle(
+        (width // 4, height // 3, 3 * width // 4, 3 * height // 4),
         fill=(90, 60, 170),
     )
     return _png_bytes(img)
 
 
-def _path_exists(p: Path) -> bool:
-    return p.exists()
+_BRIEF = 'Recompose the product edge to edge without added borders.'
+
+
+async def _stub_brief(*_args, **_kwargs) -> str:
+    return _BRIEF
+
+
+async def _unexpected_brief(*_args, **_kwargs) -> str:
+    pytest.fail('Brief must not be requested for an invalid input')
+
+
+async def _stub_generate_3_4(**_kwargs) -> bytes:
+    return _make_ai_render_bytes()
+
+
+def _assert_full_image_jpeg(
+    output_path: Path,
+    ai_png: bytes,
+    expected_size: tuple[int, int],
+    expected_ratio: float,
+) -> None:
+    assert output_path.is_file()
+    with (
+        Image.open(output_path) as saved,
+        Image.open(io.BytesIO(ai_png)) as ai_rgb,
+    ):
+        assert saved.format == 'JPEG'
+        assert saved.size == expected_size
+        assert saved.width / saved.height == expected_ratio
+        expected = ai_rgb.resize(expected_size, Image.Resampling.LANCZOS)
+        diff = ImageChops.difference(saved.convert('RGB'), expected)
+        assert sum(ImageStat.Stat(diff).mean) / 3 < 1.0
+        for x in (0, saved.width - 1):
+            for y in (0, saved.height - 1):
+                assert max(diff.getpixel((x, y))) <= 4
 
 
 def test_detect_text_heavy_distinguishes_white_bg_and_text_heavy():
@@ -163,285 +183,220 @@ def test_detect_text_heavy_distinguishes_white_bg_and_text_heavy():
     assert '启发式' in text_res.disclaimer
 
 
-def test_resolve_slot_method_never_silently_downgrades_user_ai_choice():
-    white = detect_text_heavy(_make_white_bg_product_bytes())
-    heavy = detect_text_heavy(_make_text_heavy_product_bytes())
-
-    d_default = resolve_slot_method(1, heavy, opts=None)
-    assert d_default.effective_method is GenerationMethod.EXTEND
-    assert d_default.risk == RISK_NONE
-
-    opts_item_ai = build_slot_options(generation_method='ai')
-    d_heavy_out = resolve_slot_method(1, heavy, opts=opts_item_ai)
-    assert d_heavy_out.effective_method is GenerationMethod.AI
-    assert d_heavy_out.ai_mode is AIMode.OUTPAINT
-    assert d_heavy_out.risk == RISK_TEXT_HEAVY
-
-    d_white_out = resolve_slot_method(2, white, opts=opts_item_ai)
-    assert d_white_out.effective_method is GenerationMethod.AI
-    assert d_white_out.risk == RISK_NONE
-
-    # Legacy alias maps cleanly to OUTPAINT.
-    assert AIMode.CROP_RECOMPOSITE is AIMode.OUTPAINT
-    assert parse_ai_mode('crop_recomposite') is AIMode.OUTPAINT
-
-    opts_full = build_slot_options(generation_method='ai', ai_mode='full_image')
-    assert resolve_slot_method(1, white, opts=opts_full).risk == (
-        RISK_FULL_IMAGE_TEXT_DISTORTION
+@pytest.mark.parametrize('text_heavy', [False, True])
+def test_resolve_slot_method_uses_full_image_with_advisory_risk(text_heavy):
+    source = (
+        _make_text_heavy_product_bytes()
+        if text_heavy
+        else _make_white_bg_product_bytes()
     )
-    assert resolve_slot_method(1, heavy, opts=opts_full).risk == (
-        f'{RISK_TEXT_HEAVY},{RISK_FULL_IMAGE_TEXT_DISTORTION}'
-    )
+    decision = resolve_slot_method(2, detect_text_heavy(source))
+
+    assert decision.slot_index == 2
+    assert decision.requested_method is GenerationMethod.AI
+    assert decision.effective_method is GenerationMethod.AI
+    assert decision.ai_mode is AIMode.FULL_IMAGE
+    assert decision.text_heavy_advisory is text_heavy
+    expected = [RISK_FULL_IMAGE_TEXT_DISTORTION]
+    if text_heavy:
+        expected.insert(0, RISK_TEXT_HEAVY)
+    assert decision.risk.split(',') == expected
 
 
-def test_prompt_styles_are_short_image_to_image_briefs():
-    # Every addition the old briefs named is still named: price, promotion,
-    # brand, frame line, watermark, extra product.
-    additions = (
-        'Do not add any new text, price, promotional wording, brand, logo, '
-        'frame line, watermark or extra product.'
-    )
-
-    extend = build_ai_generation_prompt('Acme Briefs', 2)
-    assert extend.startswith('Extend the background')
-    # The product itself must not be altered.
-    assert 'the product, its shape, colour, print and stitching' in extend
-    # Existing copy is a selling point, not clutter: it must be named as kept.
-    assert 'all existing text, labels, badges and selling points' in extend
-    assert additions in extend
-    # A blanket "no text" deletes the product's own copy (the 2026-11 bug).
-    assert 'No text, no logos' not in extend
-
-    white = build_ai_generation_prompt('Acme Briefs', 2, prompt_style='white')
-    assert 'Replace only the background' in white
-    assert 'white studio backdrop' in white
-    assert 'all existing text, labels, badges and selling points' in white
-    assert additions in white
-
-    scene = build_ai_generation_prompt('Acme Briefs', 2, prompt_style='scene')
-    assert scene.startswith('Product: Acme Briefs.')
-    assert 'ivory linen' in scene
-    assert 'all existing text, labels, badges and selling points' in scene
-    assert additions in scene
-
-    for prompt in (extend, white, scene):
-        # Still a brief, not a wall of constraints.
-        assert len(prompt) < 600
-        assert 'No text, no logos' not in prompt
-
-
-def test_invalid_prompt_style_is_rejected():
-    with pytest.raises(AIGenerationError):
-        build_ai_generation_prompt('x', 1, prompt_style='collage')
-
-
-def test_qc_mapping_and_review_instructions_still_cover_checks():
-    extra = ai_review_extra_instructions('{"seam_y":[240,1680]}')
-    assert '无乱码' in extra and 'text_matches_original' in extra
-    assert '货对版' in extra and 'same_product' in extra
-    assert '无变形' in extra and 'no_artifacts' in extra
-    assert '接缝' in extra and 'seam_y' in extra
-    assert set(AI_QC_CHECK_MAP) >= {'货对版', '无乱码', '无变形'}
-
-
-def test_compose_outpaint_canvas_keeps_center_pixels_bit_identical():
-    src = Image.new('RGB', (1440, 1440), (242, 238, 232))
-    draw = ImageDraw.Draw(src)
-    draw.rectangle([200, 200, 1240, 1240], fill=(35, 115, 205))
-    draw.text((40, 40), 'ORIGINAL CORNER TEXT 123', fill=(15, 15, 15))
-    draw.text((40, 1360), 'BOTTOM CORNER BADGE 4X', fill=(210, 40, 40))
-
-    # Build reference and verify reference size + top/bottom edge mean fill.
-    ref_img, y0, top_c, bot_c = build_outpaint_reference(src)
-    assert ref_img.size == (TARGET_WIDTH, TARGET_HEIGHT)
-    assert y0 == 240
-    assert all(abs(top_c[c] - (242, 238, 232)[c]) <= 4 for c in range(3))
-    assert all(abs(bot_c[c] - (242, 238, 232)[c]) <= 4 for c in range(3))
-
-    # AI returns a matching 3:4 background (smooth seam) with a completely
-    # different middle colour — pasting original must overwrite the middle 100%.
-    ai_match = Image.new('RGB', (1086, 1448), (242, 238, 232))
-    ImageDraw.Draw(ai_match).rectangle(
-        [200, 300, 880, 1140], fill=(10, 200, 10)
-    )
-    final, geom = compose_outpaint_canvas(
-        src, ai_match, source_size=(1440, 1440)
-    )
-    assert geom.placed_box == (0, 240, 1440, 1680)
-    assert geom.seam_y == (240, 1680)
-    assert final.crop(geom.placed_box).tobytes() == src.tobytes()
-    assert geom.seam_color_step_max <= SEAM_VISIBLE_COLOR_STEP_THRESHOLD
-
-    # Mismatched AI background colour must produce a high measured seam step.
-    ai_clash = Image.new('RGB', (1086, 1448), (40, 40, 40))
-    final_clash, geom_clash = compose_outpaint_canvas(
-        src, ai_clash, source_size=(1440, 1440)
-    )
-    assert final_clash.crop(geom_clash.placed_box).tobytes() == src.tobytes()
-    assert geom_clash.seam_color_step_max > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+def test_auto_brief_instruction_requests_full_bleed_and_preserves_text():
+    assert 'full-bleed 3:4 frame' in AUTO_BRIEF_INSTRUCTION
     assert (
-        measure_seam_color_step(final_clash, 240)
-        > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
+        'without adding solid white borders, letterbox padding, or pasted frames'
+        in AUTO_BRIEF_INSTRUCTION
     )
-
-
-async def test_generate_ai_outpaint_default_preserves_original_center_and_records_seam(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    captured: dict = {}
-    edge_bg = (242, 238, 232)
-    ai_png = _make_ai_3_4_bytes(width=1086, height=1448, fill=edge_bg)
-
-    async def _stub_generate_image(**kwargs):
-        captured.update(kwargs)
-        ref_path = Path(kwargs['task_dir']) / kwargs['reference_images'][0]
-        with Image.open(ref_path) as ref_im:
-            captured['ref_size'] = ref_im.size
-            captured['ref_format'] = ref_im.format
-        return ai_png
-
-    monkeypatch.setattr(vision, 'generate_image', _stub_generate_image)
-
-    src_bytes = _make_text_heavy_product_bytes(
-        size=800, edge_bg=edge_bg, mid_color=(40, 110, 210)
+    assert (
+        'Never ask to remove or rewrite existing text' in AUTO_BRIEF_INSTRUCTION
     )
-    out_dir = tmp_path / 'out'
-    res = await generate_ai_3_4_image(
-        src_bytes,
-        '100000000001',
-        2,
-        title='Widget Pack',
-        output_dir=out_dir,
-        staging_dir=tmp_path / 'stage',
-        ai_mode='outpaint',
-    )
-
-    # Verify Magpie contract via app.vision.generate_image & workbench default model.
-    assert captured['provider'] == 'magpie'
-    assert captured['aspect_ratio'] == DEFAULT_AI_ASPECT_RATIO == '3:4'
-    assert captured['model'] == DEFAULT_WORKBENCH_AI_MODEL
-    assert vision_models.MAGPIE_MODEL_IDS[0] == 'auto/MiniMax-Image'
-    assert len(captured['reference_images']) == 1
-    assert captured['ref_size'] == (1440, 1920)
-    assert captured['ref_format'] == 'JPEG'
-    assert not _path_exists(Path(captured['task_dir']))
-
-    # Output dimensions, filename, and risk.
-    assert res.filename == '1_100000000001_2_ai.jpg'
-    assert res.filename != candidate_filename('100000000001', 2)
-    assert res.output_path == out_dir / '1_100000000001_2_ai.jpg'
-    assert res.output_path.is_file()
-    assert (res.width, res.height) == (TARGET_WIDTH, TARGET_HEIGHT)
-    assert (res.raw_ai_width, res.raw_ai_height) == (1086, 1448)
-    assert res.generation_method is GenerationMethod.AI
-    assert res.ai_mode is AIMode.OUTPAINT
-    assert res.risk == RISK_TEXT_HEAVY
-
-    geom = res.outpaint_geometry
-    assert geom is not None
-    assert geom.placed_box == (0, 240, 1440, 1680)
-    assert geom.seam_y == (240, 1680)
-    assert geom.seam_color_step_max <= SEAM_VISIBLE_COLOR_STEP_THRESHOLD
-
-    # Saved JPEG center matches JPEG-encoded source byte-for-byte on 16x16 MCU grid.
-    with Image.open(io.BytesIO(src_bytes)) as src_im:
-        src_placed = scale_source_for_outpaint(src_im.convert('RGB'))
-    ref_buf = io.BytesIO()
-    src_placed.save(
-        ref_buf,
-        format='JPEG',
-        quality=res.jpeg_quality,
-        subsampling=0,
-        optimize=True,
-    )
-    with (
-        Image.open(res.output_path) as out_im,
-        Image.open(io.BytesIO(ref_buf.getvalue())) as ref_sq,
-    ):
-        assert out_im.format == 'JPEG'
-        assert out_im.size == (1440, 1920)
-        out_center = out_im.convert('RGB').crop(geom.placed_box)
-        assert out_center.tobytes() == ref_sq.convert('RGB').tobytes()
-        diff = ImageChops.difference(out_center, src_placed)
-        assert sum(ImageStat.Stat(diff).mean) / 3.0 < 1.0
-
-    # generation_note records outpaint geometry, seam steps, and text analysis.
-    note = json.loads(res.generation_note)
-    assert note['generation_method'] == 'ai'
-    assert note['ai_mode'] == 'outpaint'
-    assert note['aspect_ratio'] == '3:4'
-    assert note['model'] == DEFAULT_WORKBENCH_AI_MODEL
-    assert note['seam_y'] == [240, 1680]
-    assert 'seam_color_step_top' in note
-    assert 'seam_color_step_bottom' in note
-    assert len(note['text_analysis']['block_densities']) == 16
-
-
-async def test_outpaint_flags_visible_seam_and_handles_non_square_source(
-    tmp_path: Path,
-):
-    # Non-square landscape 1200x900 (>= 750 on both sides) scales to 1440x1080.
-    wide = Image.new('RGB', (1200, 900), (250, 250, 250))
-    ImageDraw.Draw(wide).rectangle([200, 150, 1000, 750], fill=(60, 120, 200))
-
-    async def _clashing_ai(**_kwargs):
-        # Dark background clashes with bright white edges -> visible_seam risk.
-        return _make_ai_3_4_bytes(width=1086, height=1448, fill=(30, 30, 30))
-
-    res = await generate_ai_3_4_image(
-        _png_bytes(wide),
-        'widget-006',
-        1,
-        output_dir=tmp_path / 'out_wide',
-        ai_mode='outpaint',
-        generate_image_fn=_clashing_ai,
-    )
-    geom = res.outpaint_geometry
-    assert geom is not None
-    assert geom.source_size == (1200, 900)
-    assert geom.placed_size == (1440, 1080)
-    assert geom.placed_box == (0, 420, 1440, 1500)
-    assert geom.top_band_px == 420
-    assert geom.bottom_band_px == 420
-    assert geom.seam_y == (420, 1500)
-    assert geom.seam_color_step_max > SEAM_VISIBLE_COLOR_STEP_THRESHOLD
-    assert RISK_VISIBLE_SEAM in res.risk.split(',')
-
-
-async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
-    tmp_path: Path,
-):
-    captured: dict = {}
-
-    async def _stub(**kwargs):
-        captured.update(kwargs)
-        ref_path = Path(kwargs['task_dir']) / kwargs['reference_images'][0]
-        with Image.open(ref_path) as im:
-            captured['ref_size'] = im.size
-        return _make_ai_3_4_bytes(width=900, height=1200)
-
-    res = await generate_ai_3_4_image(
-        _make_white_bg_product_bytes(size=800),
-        'widget-006',
-        1,
-        title='Demo Widget',
-        output_dir=tmp_path / 'out',
-        model='gptfree-pool/gpt-image-2.6',
-        ai_mode='full_image',
-        generate_image_fn=_stub,
-    )
-    assert captured['ref_size'] == (800, 800)
-    assert captured['aspect_ratio'] == '3:4'
-    assert captured['model'] == 'gptfree-pool/gpt-image-2.6'
-    assert captured['prompt'].startswith('Extend the background')
-    assert res.ai_mode is AIMode.FULL_IMAGE
-    assert res.risk == RISK_FULL_IMAGE_TEXT_DISTORTION
-    assert res.outpaint_geometry is None
-    assert res.output_path.is_file()
 
 
 @pytest.mark.parametrize(
-    ('error_or_bytes', 'expected_reason'),
+    'overrides',
+    [
+        {'generation_method': 'manual'},
+        {'ai_mode': 'background_only'},
+        {'prompt_style': 'collage'},
+    ],
+)
+def test_slot_options_reject_non_ai_full_image_auto_options(overrides):
+    with pytest.raises(AIGenerationError) as exc:
+        build_slot_options(**overrides)
+    assert exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
+
+
+def test_qc_mapping_covers_checks():
+    assert set(AI_QC_CHECK_MAP) >= {'货对版', '无乱码', '无变形', '无新增元素'}
+
+
+@pytest.mark.parametrize(
+    ('aspect', 'raw_size', 'output_size', 'ratio', 'filename'),
+    [
+        ('3:4', (900, 1200), (900, 1200), 0.75, '1_widget-006_2_ai.jpg'),
+        ('3:4', (1440, 1920), (1440, 1920), 0.75, '1_widget-006_2_ai.jpg'),
+        ('3:4', (1728, 2304), (1440, 1920), 0.75, '1_widget-006_2_ai.jpg'),
+        ('1:1', (1000, 1000), (1000, 1000), 1.0, '1_widget-006_2_1x1_ai.jpg'),
+        ('1:1', (1440, 1440), (1440, 1440), 1.0, '1_widget-006_2_1x1_ai.jpg'),
+        ('1:1', (2048, 2048), (1440, 1440), 1.0, '1_widget-006_2_1x1_ai.jpg'),
+    ],
+)
+async def test_generate_ai_full_image_scales_entire_response(
+    tmp_path: Path,
+    aspect: str,
+    raw_size: tuple[int, int],
+    output_size: tuple[int, int],
+    ratio: float,
+    filename: str,
+):
+    captured: dict = {}
+    ai_png = _make_ai_render_bytes(raw_size)
+    staging_dir = tmp_path / 'stage'
+    output_dir = tmp_path / 'out'
+
+    async def _brief(
+        reference_path, *, extra_reference_paths, target_aspect, model
+    ):
+        with Image.open(reference_path) as reference:
+            assert reference.size == (640, 640)
+            assert reference.format == 'JPEG'
+        assert extra_reference_paths == []
+        assert target_aspect == aspect
+        assert model == 'review/model'
+        captured['brief_reference'] = reference_path
+        return _BRIEF
+
+    async def _generate(**kwargs):
+        captured.update(kwargs)
+        return ai_png
+
+    result = await generate_ai_3_4_image(
+        _make_white_bg_product_bytes(size=640),
+        'widget-006',
+        2,
+        output_dir=output_dir,
+        staging_dir=staging_dir,
+        target_aspect=aspect,
+        prompt_model='review/model',
+        generate_image_fn=_generate,
+        brief_fn=_brief,
+    )
+
+    assert captured['aspect_ratio'] == aspect
+    assert captured['provider'] == 'magpie'
+    assert captured['model'] == DEFAULT_WORKBENCH_AI_MODEL
+    assert captured['prompt'] == _BRIEF
+    task_dir = captured['task_dir']
+    assert captured['brief_reference'] == task_dir / 'slot_2_full.jpg'
+    assert captured['reference_images'] == ['slot_2_full.jpg']
+    assert task_dir.parent == staging_dir
+    assert not task_dir.exists()
+
+    assert result.filename == filename
+    assert result.output_path == output_dir / filename
+    assert (result.width, result.height) == output_size
+    assert (result.raw_ai_width, result.raw_ai_height) == raw_size
+    assert result.aspect_ratio == aspect
+    assert result.generation_method is GenerationMethod.AI
+    assert result.ai_mode is AIMode.FULL_IMAGE
+    assert result.risk == RISK_FULL_IMAGE_TEXT_DISTORTION
+    _assert_full_image_jpeg(result.output_path, ai_png, output_size, ratio)
+
+    note = json.loads(result.generation_note)
+    assert note['generation_method'] == 'ai'
+    assert note['ai_mode'] == 'full_image'
+    assert note['prompt_style'] == 'auto'
+    assert note['aspect_ratio'] == aspect
+    assert note['raw_ai_size'] == list(raw_size)
+    assert note['output_size'] == list(output_size)
+    assert len(note['text_analysis']['block_densities']) == 16
+
+
+async def test_generate_ai_1_1_retries_when_output_duplicates_reference(
+    tmp_path: Path,
+):
+    source = _make_white_bg_product_bytes(size=1024)
+    fresh = _make_ai_render_bytes((1024, 1024))
+    prompts: list[str] = []
+
+    async def _generate(**kwargs):
+        prompts.append(kwargs['prompt'])
+        return source if len(prompts) == 1 else fresh
+
+    result = await generate_ai_3_4_image(
+        source,
+        'widget-006',
+        5,
+        output_dir=tmp_path / 'out',
+        target_aspect='1:1',
+        generate_image_fn=_generate,
+        brief_fn=_stub_brief,
+    )
+
+    assert len(prompts) == 2
+    assert prompts[0] != prompts[1]
+    assert result.output_path.is_file()
+
+
+async def test_generate_ai_1_1_rejects_output_still_copying_reference(
+    tmp_path: Path,
+):
+    source = _make_white_bg_product_bytes(size=1024)
+    calls = 0
+
+    async def _generate(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return source
+
+    with pytest.raises(AIGenerationError) as exc:
+        await generate_ai_3_4_image(
+            source,
+            'widget-006',
+            5,
+            output_dir=tmp_path / 'out',
+            target_aspect='1:1',
+            generate_image_fn=_generate,
+            brief_fn=_stub_brief,
+        )
+
+    assert calls == 2
+    assert exc.value.reason is AIGenerationFailureReason.AI_REFERENCE_DUPLICATE
+    assert not (tmp_path / 'out' / '1_widget-006_5_1x1_ai.jpg').exists()
+
+
+async def test_generate_ai_3_4_keeps_existing_duplicate_behavior(
+    tmp_path: Path,
+):
+    source = _make_white_bg_product_bytes(size=1024)
+    with Image.open(io.BytesIO(source)) as opened:
+        stretched = opened.convert('RGB').resize((1086, 1448))
+        rendered = _png_bytes(stretched)
+    calls = 0
+
+    async def _generate(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return rendered
+
+    result = await generate_ai_3_4_image(
+        source,
+        'widget-006',
+        1,
+        output_dir=tmp_path / 'out',
+        target_aspect='3:4',
+        generate_image_fn=_generate,
+        brief_fn=_stub_brief,
+    )
+
+    assert calls == 1
+    assert result.output_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ('error', 'expected_reason'),
     [
         (
             vision.VisionConfigError('magpie API key not configured'),
@@ -451,10 +406,7 @@ async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
             httpx.ReadTimeout('gateway timed out'),
             AIGenerationFailureReason.AI_TIMEOUT,
         ),
-        (
-            TimeoutError('timed out'),
-            AIGenerationFailureReason.AI_TIMEOUT,
-        ),
+        (TimeoutError('timed out'), AIGenerationFailureReason.AI_TIMEOUT),
         (
             RuntimeError('magpie generation failed: HTTP 502'),
             AIGenerationFailureReason.AI_HTTP_ERROR,
@@ -467,105 +419,86 @@ async def test_generate_ai_full_image_sends_full_source_and_marks_risk(
             vision.AspectRatioMismatch('returned 1024x1024, not 3:4'),
             AIGenerationFailureReason.AI_ASPECT_RATIO_MISMATCH,
         ),
-        (
-            _png_bytes(Image.new('RGB', (1024, 1024), (100, 120, 140))),
-            AIGenerationFailureReason.AI_ASPECT_RATIO_MISMATCH,
-        ),
-        (
-            _png_bytes(Image.new('RGB', (600, 800), (100, 120, 140))),
-            AIGenerationFailureReason.AI_OUTPUT_TOO_SMALL,
-        ),
-        (
-            b'not-a-valid-image-payload',
-            AIGenerationFailureReason.AI_OUTPUT_CORRUPT,
-        ),
-        (
-            b'',
-            AIGenerationFailureReason.AI_OUTPUT_CORRUPT,
-        ),
     ],
 )
 async def test_honest_typed_failures_write_no_candidate_file(
     tmp_path: Path,
-    error_or_bytes: Exception | bytes,
+    error: Exception,
     expected_reason: AIGenerationFailureReason,
 ):
     async def _stub(**_kwargs):
-        if isinstance(error_or_bytes, Exception):
-            raise error_or_bytes
-        return error_or_bytes
+        raise error
 
     out_dir = tmp_path / 'fail_out'
     with pytest.raises(AIGenerationError) as exc_info:
         await generate_ai_3_4_image(
             _make_white_bg_product_bytes(),
             'widget-006',
-            1,
             output_dir=out_dir,
             generate_image_fn=_stub,
+            brief_fn=_stub_brief,
         )
     assert exc_info.value.reason is expected_reason
-    assert not _path_exists(out_dir / '1_widget-006_1_ai.jpg')
-    assert not _path_exists(out_dir / '1_widget-006_1.jpg')
+    assert not (out_dir / '1_widget-006_1_ai.jpg').exists()
+    assert not (out_dir / '1_widget-006_1.jpg').exists()
 
 
-async def test_source_below_750_repo_guard_model_check_and_size_limit(
-    tmp_path: Path,
-):
-    white = _make_white_bg_product_bytes(size=800)
-
-    async def _ok_stub(**_kwargs):
-        return _make_ai_3_4_bytes(width=900, height=1200)
-
-    # Source smaller than 750x750 fails with SOURCE_TOO_SMALL.
-    with pytest.raises(AIGenerationError) as small_exc:
+async def test_generate_ai_rejects_source_below_200_px(tmp_path: Path):
+    assert MIN_AI_SOURCE_SIDE_PX == MODAL_MIN_SIDE_PX == 200
+    out_dir = tmp_path / 'out'
+    with pytest.raises(AIGenerationError) as exc:
         await generate_ai_3_4_image(
-            _make_white_bg_product_bytes(size=600),
+            _make_white_bg_product_bytes(size=199),
             'widget-006',
-            1,
-            output_dir=tmp_path / 'out_small',
-            generate_image_fn=_ok_stub,
+            output_dir=out_dir,
+            generate_image_fn=_stub_generate_3_4,
+            brief_fn=_unexpected_brief,
         )
-    assert small_exc.value.reason is AIGenerationFailureReason.SOURCE_TOO_SMALL
+    assert exc.value.reason is AIGenerationFailureReason.SOURCE_TOO_SMALL
+    assert (exc.value.width, exc.value.height) == (199, 199)
+    assert not out_dir.exists()
 
-    # Repo output_dir rejected.
-    with pytest.raises(AIGenerationError) as repo_exc:
+
+@pytest.mark.parametrize('directory', ['output_dir', 'staging_dir'])
+async def test_generate_ai_rejects_repo_paths(tmp_path: Path, directory: str):
+    dirs = {'output_dir': tmp_path / 'out', directory: _REPO_ROOT / 'app'}
+    with pytest.raises(AIGenerationError) as exc:
         await generate_ai_3_4_image(
-            white,
+            _make_white_bg_product_bytes(),
             'widget-006',
-            1,
-            output_dir=_REPO_ROOT / 'app' / 'main_3_4',
-            generate_image_fn=_ok_stub,
+            generate_image_fn=_stub_generate_3_4,
+            brief_fn=_unexpected_brief,
+            **dirs,
         )
-    assert (
-        repo_exc.value.reason
-        is AIGenerationFailureReason.OUTPUT_DIR_INSIDE_REPO
-    )
+    assert exc.value.reason is AIGenerationFailureReason.OUTPUT_DIR_INSIDE_REPO
 
-    # Kie catalog model rejected for Magpie.
-    with pytest.raises(AIGenerationError) as model_exc:
+
+async def test_generate_ai_rejects_kie_catalog_model(tmp_path: Path):
+    with pytest.raises(AIGenerationError) as exc:
         await generate_ai_3_4_image(
-            white,
+            _make_white_bg_product_bytes(),
             'widget-006',
-            1,
             output_dir=tmp_path / 'out',
             model='nano-banana-pro-2k',
-            generate_image_fn=_ok_stub,
+            generate_image_fn=_stub_generate_3_4,
+            brief_fn=_unexpected_brief,
         )
-    assert model_exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
+    assert exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
 
-    # Output size cap enforced honestly.
-    with pytest.raises(AIGenerationError) as cap_exc:
+
+async def test_generate_ai_enforces_output_size_cap(tmp_path: Path):
+    out_dir = tmp_path / 'out'
+    with pytest.raises(AIGenerationError) as exc:
         await generate_ai_3_4_image(
-            white,
+            _make_white_bg_product_bytes(),
             'widget-006',
-            1,
-            output_dir=tmp_path / 'out_cap',
+            output_dir=out_dir,
             max_bytes=128,
-            generate_image_fn=_ok_stub,
+            generate_image_fn=_stub_generate_3_4,
+            brief_fn=_stub_brief,
         )
-    assert cap_exc.value.reason is AIGenerationFailureReason.AI_OUTPUT_TOO_LARGE
-    assert not _path_exists(tmp_path / 'out_cap' / '1_widget-006_1_ai.jpg')
+    assert exc.value.reason is AIGenerationFailureReason.AI_OUTPUT_TOO_LARGE
+    assert not (out_dir / '1_widget-006_1_ai.jpg').exists()
 
 
 def test_filename_uniqueness_and_module_line_limit_hygiene():
@@ -594,13 +527,162 @@ def test_filename_uniqueness_and_module_line_limit_hygiene():
 
 
 def test_generate_request_carries_prompt_style_into_options():
-    body = GenerateRequest(generation_method='ai', prompt_style='scene')
+    body = GenerateRequest(
+        generation_method='ai',
+        target_aspect='1:1',
+        prompt_style='auto',
+        prompt_model='review/model',
+    )
     kwargs = extract_generation_request_kwargs(body)
     opts = build_slot_options(**kwargs)
 
-    assert kwargs['prompt_style'] == 'scene'
-    assert opts is not None
-    assert str(opts.prompt_style) == 'scene'
+    assert kwargs['prompt_style'] == 'auto'
+    assert opts.prompt_style is PromptStyle.AUTO
+    assert opts.target_aspect == '1:1'
+    assert opts.prompt_model == 'review/model'
+
+
+def test_requested_model_for_slot_prefers_slot_override():
+    opts = build_slot_options(
+        ai_model=' gptfree-pool/gpt-image-2.6 ',
+        ai_models={'2': ' nano:gemini-nano-banana-2.1 '},
+    )
+    assert requested_model_for_slot(2, opts) == 'nano:gemini-nano-banana-2.1'
+    assert requested_model_for_slot(1, opts) == 'gptfree-pool/gpt-image-2.6'
+    assert requested_model_for_slot(1, None) is None
+
+
+class _CapturedPost:
+    status_code = 200
+
+    def __init__(self, url: str, headers: dict, body: dict):
+        self.url, self.headers, self.body = url, headers, body
+
+    def json(self):
+        return {
+            'data': [
+                {
+                    'b64_json': base64.b64encode(
+                        _make_ai_render_bytes()
+                    ).decode(),
+                }
+            ]
+        }
+
+
+class _CapturingClient:
+    """Stands in for httpx.AsyncClient: records the request, never dials out."""
+
+    def __init__(self):
+        self.calls: list[_CapturedPost] = []
+
+    async def post(self, url, headers=None, json=None):
+        call = _CapturedPost(url, dict(headers or {}), dict(json or {}))
+        self.calls.append(call)
+        return call
+
+
+async def test_magpie_loopback_base_needs_no_key(tmp_path, monkeypatch):
+    model = 'gptfree-pool/gpt-image-2'
+    vision.save_vision_config(
+        extra={
+            'magpie_base_url': 'http://127.0.0.1:12345/v1',
+        }
+    )
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    client = _CapturingClient()
+
+    png = await vision.generate_image(
+        prompt='make a 3:4 main image',
+        model=model,
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+        client=client,
+    )
+
+    assert png.startswith(b'\x89PNG')
+    call = client.calls[0]
+    assert call.url == 'http://127.0.0.1:12345/v1/images/generations'
+    assert 'Authorization' not in call.headers
+    assert call.body['model'] == model
+    assert call.body['aspect_ratio'] == '3:4'
+
+
+async def test_custom_gateway_prefix_uses_its_url_and_key(tmp_path):
+    vision.save_vision_config(
+        extra={
+            'magpie_base_url': 'https://gateway.example',
+            'magpie_api_key': 'default-key',
+            'image_providers': [
+                {
+                    'id': 'local',
+                    'name': 'Local Magpie',
+                    'base_url': 'http://127.0.0.1:34251',
+                    'api_key': 'local-key',
+                }
+            ],
+        }
+    )
+    client = _CapturingClient()
+
+    await vision.generate_image(
+        prompt='make a 3:4 main image',
+        model='local:gptfree-pool/gpt-image-2',
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+        client=client,
+    )
+
+    call = client.calls[0]
+    assert call.url == 'http://127.0.0.1:34251/v1/images/generations'
+    assert call.headers['Authorization'] == 'Bearer local-key'
+    assert call.body['model'] == 'gptfree-pool/gpt-image-2'
+
+
+async def test_missing_gateway_model_stops_before_sending(tmp_path):
+    vision.save_vision_config(magpie_base_url='https://gateway.example')
+    client = _CapturingClient()
+
+    with pytest.raises(vision.VisionConfigError, match='missing'):
+        await vision.generate_image(
+            prompt='x',
+            model='missing:vendor/model',
+            reference_images=[],
+            task_dir=tmp_path,
+            aspect_ratio='3:4',
+            provider='magpie',
+            client=client,
+        )
+    assert client.calls == []
+
+
+async def test_unprefixed_model_keeps_the_default_gateway(tmp_path):
+    vision.save_vision_config(
+        extra={
+            'magpie_base_url': 'https://gateway.example',
+            'magpie_api_key': 'default-key',
+        }
+    )
+    client = _CapturingClient()
+
+    await vision.generate_image(
+        prompt='x',
+        model='gptfree-pool/gpt-image-2',
+        reference_images=[],
+        task_dir=tmp_path,
+        aspect_ratio='3:4',
+        provider='magpie',
+        client=client,
+    )
+
+    assert (
+        client.calls[0].url == 'https://gateway.example/v1/images/generations'
+    )
+    assert client.calls[0].body['model'] == 'gptfree-pool/gpt-image-2'
 
 
 async def test_ratio_noncompliant_codex_model_refused_before_any_api_call(
@@ -611,7 +693,7 @@ async def test_ratio_noncompliant_codex_model_refused_before_any_api_call(
     async def _stub(**_kwargs):
         nonlocal called
         called = True
-        return _make_ai_3_4_bytes()
+        return _make_ai_render_bytes()
 
     with pytest.raises(AIGenerationError) as exc:
         await generate_ai_3_4_image(
@@ -621,6 +703,7 @@ async def test_ratio_noncompliant_codex_model_refused_before_any_api_call(
             output_dir=tmp_path / 'out',
             model='codex/gpt-image-2',
             generate_image_fn=_stub,
+            brief_fn=_unexpected_brief,
         )
     assert exc.value.reason is AIGenerationFailureReason.INVALID_REQUEST
     assert '1536x1024' in str(exc.value.detail)
@@ -629,6 +712,9 @@ async def test_ratio_noncompliant_codex_model_refused_before_any_api_call(
 
 def test_workbench_generation_models_exclude_ratio_noncompliant_codex():
     ids = generation_model_ids()
+    assert RATIO_NONCOMPLIANT_GENERATION_MODELS == frozenset({
+        'codex/gpt-image-2'
+    })
     assert 'codex/gpt-image-2' not in ids
     assert 'gptfree-pool/gpt-image-2.6' in ids
     assert 'gptfree-pool/gpt-image-2.6-flare' in ids
@@ -639,10 +725,11 @@ def test_workbench_generation_models_exclude_ratio_noncompliant_codex():
 
 async def test_nano_prefixed_model_routes_to_nano_provider(tmp_path):
     captured: dict = {}
+    ai_png = _make_ai_render_bytes()
 
     async def _stub(**kwargs):
         captured.update(kwargs)
-        return _make_ai_3_4_bytes()
+        return ai_png
 
     res = await generate_ai_3_4_image(
         _make_white_bg_product_bytes(),
@@ -651,19 +738,22 @@ async def test_nano_prefixed_model_routes_to_nano_provider(tmp_path):
         output_dir=tmp_path / 'out',
         model='nano:gemini-nano-banana-2.1',
         generate_image_fn=_stub,
+        brief_fn=_stub_brief,
     )
     assert captured['provider'] == 'nano'
     assert captured['model'] == 'gemini-nano-banana-2.1'
     assert res.model_used == 'gemini-nano-banana-2.1'
-    assert res.output_path.is_file()
+    assert res.output_path == tmp_path / 'out' / '1_widget-006_1_ai.jpg'
+    _assert_full_image_jpeg(res.output_path, ai_png, (1086, 1448), 0.75)
 
 
 async def test_birdsun_prefixed_model_routes_to_birdsun_provider(tmp_path):
     captured: dict = {}
+    ai_png = _make_ai_render_bytes()
 
     async def _stub(**kwargs):
         captured.update(kwargs)
-        return _make_ai_3_4_bytes()
+        return ai_png
 
     res = await generate_ai_3_4_image(
         _make_white_bg_product_bytes(),
@@ -672,8 +762,10 @@ async def test_birdsun_prefixed_model_routes_to_birdsun_provider(tmp_path):
         output_dir=tmp_path / 'out',
         model='birdsun:gpt-image-2.5-sunburst',
         generate_image_fn=_stub,
+        brief_fn=_stub_brief,
     )
     assert captured['provider'] == 'birdsun'
     assert captured['model'] == 'gpt-image-2.5-sunburst'
     assert res.model_used == 'gpt-image-2.5-sunburst'
-    assert res.output_path.is_file()
+    assert res.output_path == tmp_path / 'out' / '1_widget-006_1_ai.jpg'
+    _assert_full_image_jpeg(res.output_path, ai_png, (1086, 1448), 0.75)
