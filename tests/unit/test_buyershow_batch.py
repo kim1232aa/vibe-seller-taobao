@@ -53,6 +53,8 @@ async def test_batch_semaphore_bounds_concurrency_and_preserves_order(
     root = tmp_path / 'buyershow'
     active = 0
     max_active = 0
+    expected_peak = 3
+    peak_reached = asyncio.Event()
 
     async def _fake_rev(_path: Path, *, review_model=None):
         return {
@@ -72,6 +74,11 @@ async def test_batch_semaphore_bounds_concurrency_and_preserves_order(
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
+        # Hold the slot until its peers arrive, so overlap does not depend
+        # on how long each task's preparation takes.
+        if active >= expected_peak:
+            peak_reached.set()
+        await asyncio.wait_for(peak_reached.wait(), timeout=5)
         await asyncio.sleep(0.03)
         active -= 1
         return _png_bytes(540, 960), ai_model or 'test-gen'
@@ -97,6 +104,8 @@ async def test_batch_semaphore_bounds_concurrency_and_preserves_order(
     # Sequential concurrency=1 keeps max_active == 1
     active = 0
     max_active = 0
+    expected_peak = 1
+    peak_reached.clear()
     task_ids_seq = await _seed_color_and_tasks(svc, 3)
     res_seq = await svc.batch_generate(
         task_ids=task_ids_seq, mode='single', concurrency=1
