@@ -34,7 +34,6 @@ from app.main_3_4.slot_state import (
     SlotOccupancy,
     plan_generation_slots,
 )
-from app.main_3_4.slot_utils import generate_slot_from_bytes
 from app.main_3_4.state import (
     AIOutcome,
     HumanDecision,
@@ -106,6 +105,9 @@ async def test_generate_ai_square_and_portrait_passes_all_references_and_aspect_
             return _jpeg_bytes(1024, 1024, (120, 150, 200))
         return _jpeg_bytes(1086, 1448, (120, 200, 150))
 
+    async def fake_brief(*_args, **_kwargs):
+        return 'Recompose the product into the requested aspect ratio.'
+
     sq = await generate_ai_3_4_image(
         refs[0],
         '100000000123',
@@ -116,10 +118,11 @@ async def test_generate_ai_square_and_portrait_passes_all_references_and_aspect_
         extra_reference_bytes=refs[1:],
         target_aspect='1:1',
         generate_image_fn=fake_gen,
+        brief_fn=fake_brief,
     )
     assert len(calls[0]['reference_images']) == 4
     assert calls[0]['aspect_ratio'] == '1:1'
-    assert (sq.width, sq.height, sq.aspect_ratio) == (1440, 1440, '1:1')
+    assert (sq.width, sq.height, sq.aspect_ratio) == (1024, 1024, '1:1')
     assert sq.filename == '1_100000000123_5_1x1_ai.jpg'
     assert sq.output_path.is_file()
 
@@ -133,10 +136,11 @@ async def test_generate_ai_square_and_portrait_passes_all_references_and_aspect_
         extra_reference_bytes=refs[1:],
         target_aspect='3:4',
         generate_image_fn=fake_gen,
+        brief_fn=fake_brief,
     )
     assert len(calls[1]['reference_images']) == 4
     assert calls[1]['aspect_ratio'] == '3:4'
-    assert (pt.width, pt.height, pt.aspect_ratio) == (1440, 1920, '3:4')
+    assert (pt.width, pt.height, pt.aspect_ratio) == (1086, 1448, '3:4')
     assert pt.filename == '1_100000000123_5_ai.jpg'
 
     async def wrong_ratio_gen(**_kwargs):
@@ -152,6 +156,7 @@ async def test_generate_ai_square_and_portrait_passes_all_references_and_aspect_
             extra_reference_bytes=refs[1:],
             target_aspect='1:1',
             generate_image_fn=wrong_ratio_gen,
+            brief_fn=fake_brief,
         )
     assert (
         exc.value.reason is AIGenerationFailureReason.AI_ASPECT_RATIO_MISMATCH
@@ -159,8 +164,8 @@ async def test_generate_ai_square_and_portrait_passes_all_references_and_aspect_
 
 
 @pytest.mark.parametrize(('aspect', 'raw_size', 'final_size'), [
-    ('1:1', (1024, 1024), (1440, 1440)),
-    ('3:4', (1086, 1448), (1440, 1920)),
+    ('1:1', (1024, 1024), (1024, 1024)),
+    ('3:4', (1086, 1448), (1086, 1448)),
 ])
 async def test_workbench_sends_ordered_references_to_magpie_image_edits(
     tmp_path, monkeypatch, aspect, raw_size, final_size
@@ -174,6 +179,13 @@ async def test_workbench_sends_ordered_references_to_magpie_image_edits(
 
     def respond(request):
         requests.append(request)
+        if request.url.path == '/v1/chat/completions':
+            return httpx.Response(200, json={
+                'choices': [{'message': {'content': (
+                    'Recompose the product into the requested aspect ratio.'
+                )}}],
+                'usage': {'prompt_tokens': 1200},
+            })
         return httpx.Response(200, json={'data': [{
             'b64_json': base64.b64encode(_jpeg_bytes(*raw_size, colors[0])).decode(),
         }]})
@@ -185,15 +197,14 @@ async def test_workbench_sends_ordered_references_to_magpie_image_edits(
             ai_mode='full_image', client=client,
         )
 
-    request, = requests
-    assert request.url.path == '/v1/images/edits'
+    request = next(r for r in requests if r.url.path == '/v1/images/edits')
     body = json.loads(request.content)
     assert body['size'] == aspect
-    assert body['resolution'] == '1K'
+    assert body['resolution'] == '2K'
     assert body['prompt'].startswith(
-        'Generate at 1024x1024 resolution. Use a 1:1 canvas.'
+        'Generate at 1440x1440 resolution. Use a 1:1 canvas.'
         if aspect == '1:1'
-        else 'Generate at 1024x1365 resolution. Use a 3:4 canvas.'
+        else 'Generate at 1440x1920 resolution. Use a 3:4 canvas.'
     )
     assert len(body['images']) == len(colors)
     for entry, color in zip(body['images'], colors, strict=True):
@@ -206,22 +217,21 @@ async def test_workbench_sends_ordered_references_to_magpie_image_edits(
         assert image.size == final_size
 
 
-@pytest.mark.parametrize('method', ['ai', 'extend'])
-async def test_regenerating_preserves_the_previous_candidate_file(tmp_path, method):
+async def test_regenerating_preserves_the_previous_candidate_file(tmp_path):
     out = tmp_path / 'out'
     primary = _jpeg_bytes(900, 900, (180, 70, 60))
     replacement = _jpeg_bytes(900, 900, (60, 180, 90))
 
     async def generate(source, color):
-        if method == 'extend':
-            return generate_slot_from_bytes(source, ITEM_1, 1, out, None)
-
         async def from_model(**_kwargs):
             return _jpeg_bytes(1086, 1448, color)
 
+        async def fake_brief(*_args, **_kwargs):
+            return 'Recompose the product into a 3:4 frame.'
+
         return await generate_ai_3_4_image(
             source, ITEM_1, output_dir=out, ai_mode='full_image',
-            generate_image_fn=from_model,
+            generate_image_fn=from_model, brief_fn=fake_brief,
         )
 
     old = await generate(primary, (180, 70, 60))
@@ -287,7 +297,7 @@ def test_square_generation_with_missing_source_requires_a_valid_reference():
 
 def test_check_image_bytes_validates_square_aspect():
     sq_ok = check_image_bytes(
-        _jpeg_bytes(1440, 1440, (100, 150, 200)),
+        _jpeg_bytes(800, 800, (100, 150, 200)),
         filename='1_100000000123_5_1x1_ai.jpg',
         expected_aspect=ImageAspect.SQUARE,
     )
@@ -295,7 +305,7 @@ def test_check_image_bytes_validates_square_aspect():
     assert sq_ok.aspect is ImageAspect.SQUARE
 
     pt_rejected = check_image_bytes(
-        _jpeg_bytes(1440, 1920, (100, 150, 200)),
+        _jpeg_bytes(750, 1000, (100, 150, 200)),
         filename='1_100000000123_5_1x1_ai.jpg',
         expected_aspect=ImageAspect.SQUARE,
     )
@@ -311,7 +321,7 @@ async def test_vision_reviewer_sends_all_reference_images(tmp_path: Path):
         p.write_bytes(_jpeg_bytes(800, 800, (50 * i + 20, 100, 150)))
         ref_paths.append(str(p))
     cand_path = tmp_path / 'cand.jpg'
-    cand_path.write_bytes(_jpeg_bytes(1440, 1440, (110, 130, 170)))
+    cand_path.write_bytes(_jpeg_bytes(800, 800, (110, 130, 170)))
 
     seen_bodies: list[dict] = []
 
@@ -399,7 +409,7 @@ async def test_http_writeback_writes_slot5_square_and_portrait_with_readback(
         for i in range(1, 5)
     ]
     base_portrait = [
-        {'url': f'//img.alicdn.com/imgextra/pt{i}.jpg', 'pix': '1440x1920'}
+        {'url': f'//img.alicdn.com/imgextra/pt{i}.jpg', 'pix': '750x1000'}
         for i in range(1, 5)
     ]
     state = {'square': list(base_square), 'portrait': list(base_portrait)}
@@ -436,7 +446,7 @@ async def test_http_writeback_writes_slot5_square_and_portrait_with_readback(
                         ),
                         'fileName': 'sq5.jpg' if is_sq else 'pt5.jpg',
                         'size': '120000',
-                        'pix': '1440x1440' if is_sq else '1440x1920',
+                        'pix': '800x800' if is_sq else '750x1000',
                     },
                 },
             )
@@ -544,7 +554,7 @@ async def test_http_writeback_writes_slot5_square_and_portrait_with_readback(
     assert published_columns[0]['images']['value'][4]['url'] == (
         'https://img.alicdn.com/imgextra/new_sq5.jpg'
     )
-    assert published_columns[0]['images']['value'][4]['pix'] == '1440x1440'
+    assert published_columns[0]['images']['value'][4]['pix'] == '800x800'
     assert published_columns[0]['threeToFourImages']['value'][4]['url'] == (
         'https://img.alicdn.com/imgextra/new_pt5.jpg'
     )
@@ -603,6 +613,13 @@ async def test_routes_slot5_square_and_portrait_multiref_coexist_in_db_and_plan(
     monkeypatch.setattr(vision, 'generate_image', fake_vision_generate)
     monkeypatch.setattr(
         vision, 'resolve_request_model', lambda _p, m: m or 'mock/model'
+    )
+
+    async def _stub_brief(*_args, **_kwargs):
+        return 'Recompose the product into the requested aspect ratio.'
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
     )
 
     pass_out = VisionReviewOutcome(

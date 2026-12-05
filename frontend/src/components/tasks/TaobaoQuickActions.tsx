@@ -25,7 +25,7 @@ export interface TaobaoQuickSkill {
   prompt: string
 }
 
-export const TAOBAO_QUICK_SKILLS: TaobaoQuickSkill[] = [
+const TAOBAO_QUICK_SKILLS: TaobaoQuickSkill[] = [
   {
     id: 'qianniu-store-health',
     category: 'ops',
@@ -65,7 +65,7 @@ export const TAOBAO_QUICK_SKILLS: TaobaoQuickSkill[] = [
     id: 'qianniu-sycm',
     category: 'data',
     title: '生意参谋数据采集',
-    desc: '运行已校准的 12 份淘宝采集配方，导出商品与流量明细',
+    desc: '按已校准配方采集自家店铺的商品和流量数据，导出明细',
     prompt: '请使用 qianniu-sycm 技能采集当前店铺生意参谋核心经营与商品排行数据，并整理成表格输出。',
   },
   {
@@ -87,6 +87,9 @@ export const TAOBAO_QUICK_SKILLS: TaobaoQuickSkill[] = [
 export interface TaobaoQuickActionsProps {
   store: Store
   onOpenMainImage: () => void
+  onOpenMaterialCenter?: () => void
+  onOpenBuyerShow?: () => void
+  onOpenVideoStudio?: () => void
   onOpenCollect: () => void
   onStartSkillTask: (prompt?: string) => void
 }
@@ -94,6 +97,9 @@ export interface TaobaoQuickActionsProps {
 export function TaobaoQuickActions({
   store,
   onOpenMainImage,
+  onOpenMaterialCenter,
+  onOpenBuyerShow,
+  onOpenVideoStudio,
   onOpenCollect,
   onStartSkillTask,
 }: TaobaoQuickActionsProps) {
@@ -101,6 +107,8 @@ export function TaobaoQuickActions({
   const [launchingBrowser, setLaunchingBrowser] = useState(false)
   const [browserMsg, setBrowserMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [sessionStatus, setSessionStatus] = useState<TaobaoSessionStatus | null>(null)
+  const [autofilling, setAutofilling] = useState(false)
+  const [autofillMsg, setAutofillMsg] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null)
 
   const loadSessionStatus = async (targetId: string) => {
     try {
@@ -136,6 +144,55 @@ export function TaobaoQuickActions({
       })
     } finally {
       setLaunchingBrowser(false)
+    }
+  }
+
+  // dsh 移植：只在用户点这个按钮时执行一次代填；验不过如实提示，不后台重放。
+  const handleAutofillLogin = async () => {
+    if (autofilling) return
+    setAutofilling(true)
+    setAutofillMsg(null)
+    try {
+      const res = await api.post(`/api/stores/${store.id}/autofill-login`, {})
+      const data = (res ?? {}) as {
+        status?: string
+        logged_in?: boolean
+        needsUser?: boolean
+        reason?: string
+      }
+      if (data.logged_in) {
+        setAutofillMsg({
+          type: 'ok',
+          text: data.reason || t('taobaoQuick.autofillOk', '已代填并登录成功。'),
+        })
+        void loadSessionStatus(store.id)
+      } else if (data.needsUser) {
+        setAutofillMsg({
+          type: 'warn',
+          text: t('taobaoQuick.autofillNeedsUser', '需人工接管：') + (data.reason || t('taobaoQuick.autofillNeedsUserFallback', '请在弹出的浏览器窗口里完成剩余登录步骤（滑块/短信/扫码）。')),
+        })
+      } else {
+        setAutofillMsg({
+          type: 'err',
+          text: t('taobaoQuick.autofillFailed', '代填未完成') + (data.reason ? `：${data.reason}` : ''),
+        })
+      }
+    } catch (err) {
+      const e = err as Error & { detail?: unknown; status?: number }
+      let text = e.message || t('taobaoQuick.autofillFailed', '代填未完成')
+      if (e.status === 409 && typeof e.detail === 'string') {
+        text = e.detail
+      } else if (e.status === 409) {
+        text = t('taobaoQuick.autofillBusy', '该店铺已在代填中，请稍后再试')
+      } else if (e.status === 400) {
+        text = t('taobaoQuick.autofillUnsupported', '该店铺没有淘宝/天猫/1688 卖家平台，无法代填')
+      } else if (e.detail && typeof e.detail === 'object') {
+        const d = e.detail as { reason?: string; message?: string }
+        text = d.reason || d.message || text
+      }
+      setAutofillMsg({ type: 'err', text })
+    } finally {
+      setAutofilling(false)
     }
   }
 
@@ -183,17 +240,35 @@ export function TaobaoQuickActions({
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              data-testid="quick-open-browser-btn"
-              onClick={handleOpenBrowser}
-              disabled={launchingBrowser}
-              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
-            >
-              {launchingBrowser
-                ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
-                : t('taobaoQuick.openBrowser', '打开店铺浏览器 / 登录千牛')}
-            </button>
+            <div className="flex flex-col items-end gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  data-testid="quick-open-browser-btn"
+                  onClick={handleOpenBrowser}
+                  disabled={launchingBrowser}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                >
+                  {launchingBrowser
+                    ? t('taobaoQuick.launchingBrowser', '正在启动浏览器…')
+                    : t('taobaoQuick.openBrowser', '打开店铺浏览器 / 登录千牛')}
+                </button>
+                <button
+                  type="button"
+                  data-testid="quick-autofill-login-btn"
+                  onClick={handleAutofillLogin}
+                  disabled={autofilling}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  {autofilling
+                    ? t('taobaoQuick.autofilling', '正在代填登录…')
+                    : t('taobaoQuick.autofillLogin', '自动填充登录')}
+                </button>
+              </div>
+              <p className="text-[11px] text-gray-400 max-w-[16rem] text-right">
+                {t('taobaoQuick.autofillHint', '只在你点击时填一次账号密码并提交；滑块/短信仍需你在窗口里手动完成。')}
+              </p>
+            </div>
           </div>
 
           {browserMsg && (
@@ -208,7 +283,22 @@ export function TaobaoQuickActions({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
+          {autofillMsg && (
+            <div
+              className={`mt-3 px-3 py-2 rounded-lg text-xs border ${
+                autofillMsg.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : autofillMsg.type === 'warn'
+                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+              data-testid="autofill-login-result"
+            >
+              {autofillMsg.text}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-4">
             <button
               type="button"
               onClick={onOpenMainImage}
@@ -217,6 +307,28 @@ export function TaobaoQuickActions({
               <div className="text-sm font-semibold text-gray-900">3:4 主图补齐工作台</div>
               <div className="text-xs text-gray-500 mt-1">盘点缺图商品、AI 生成与质检、人工看图并补到千牛</div>
             </button>
+            {onOpenMaterialCenter && (
+              <button
+                type="button"
+                onClick={onOpenMaterialCenter}
+                className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors"
+              >
+                <div className="text-sm font-semibold text-gray-900">商品素材中心工作台</div>
+                <div className="text-xs text-gray-500 mt-1">白底图、真透明 PNG 抠图、场景图与卖点文案生成</div>
+              </button>
+            )}
+            {onOpenBuyerShow && (
+              <button type="button" onClick={onOpenBuyerShow} className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors">
+                <div className="text-sm font-semibold text-gray-900">{t('taobaoQuick.buyerShowTitle', '买家秀工作台')}</div>
+                <div className="text-xs text-gray-500 mt-1">{t('taobaoQuick.buyerShowDescription', '上传参考图，生成买家秀；确认图片后可打包下载。')}</div>
+              </button>
+            )}
+            {onOpenVideoStudio && (
+              <button type="button" onClick={onOpenVideoStudio} className="text-left p-3.5 rounded-lg border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-colors">
+                <div className="text-sm font-semibold text-gray-900">{t('taobaoQuick.videoStudioTitle', '主图视频工作台')}</div>
+                <div className="text-xs text-gray-500 mt-1">{t('taobaoQuick.videoStudioDescription', '从商品图制作带配音和字幕的短视频，预览后再决定是否发布。')}</div>
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenCollect}
@@ -243,7 +355,7 @@ export function TaobaoQuickActions({
                 {t('taobaoQuick.skillsTitle', '千牛运营专家技能（点击一键预填任务）')}
               </h3>
               <p className="text-xs text-gray-500 mt-0.5">
-                {t('taobaoQuick.skillsSubtitle', '已内置千问运营套件与 12 份生意参谋采集配方，点击后可在弹窗中微调并选模型。')}
+                {t('taobaoQuick.skillsSubtitle', '选择运营任务后，可在弹窗里修改要求、选择模型。')}
               </p>
             </div>
           </div>

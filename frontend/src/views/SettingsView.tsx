@@ -4,9 +4,13 @@ import { api } from '../api'
 import { AccountPanel } from '../components/settings/AccountPanel'
 import { GeneralPanel } from '../components/settings/GeneralPanel'
 import { StoresPanel } from '../components/settings/StoresPanel'
+import { ChatGptPoolPanel } from '../components/settings/ChatGptPoolPanel'
 import { EmailAccountsPanel } from '../components/settings/EmailAccountsPanel'
 import { IntegrationsPanel } from '../components/settings/IntegrationsPanel'
-import { VisionPanel } from '../components/settings/VisionPanel'
+import { RequestLogsPanel } from '../components/settings/RequestLogsPanel'
+import { UnifiedGatewaysPanel } from '../components/settings/UnifiedGatewaysPanel'
+import { VideoApiPanel } from '../components/settings/VideoApiPanel'
+import { WorkbenchModelsPanel } from '../components/settings/WorkbenchModelsPanel'
 import { AiSetupGuide } from '../components/AiSetupGuide'
 import { useAiSetupGuide } from '../hooks/useAiSetupGuide'
 import { SETTINGS_TABS } from '../lib/route'
@@ -16,6 +20,8 @@ export type SettingsTab =
   | 'stores'
   | 'general'
   | 'aiAgent'
+  | 'requestLogs'
+  | 'chatgptPool'
   | 'email'
   | 'account'
   | 'integrations'
@@ -37,6 +43,7 @@ interface SettingsViewProps {
   setCurrentUser: React.Dispatch<React.SetStateAction<AuthUser | null>>
   setSelectedProfileId: (id: string) => void
   deleteProfile: (id: string) => void
+  onReloadProfiles?: () => void
   emailAccounts: EmailAccount[]
   loadEmailAccounts: () => void
   stores: Store[]
@@ -85,6 +92,7 @@ export function SettingsView({
   setCurrentUser,
   setSelectedProfileId,
   deleteProfile,
+  onReloadProfiles,
   emailAccounts,
   loadEmailAccounts,
   stores,
@@ -94,7 +102,9 @@ export function SettingsView({
   loadUsers,
 }: SettingsViewProps) {
   const { t } = useTranslation()
+  const isAdmin = currentUser?.role === 'admin'
   const [engines, setEngines] = useState<EnginesStatus>(DEFAULT_ENGINES)
+  const [modelsRefreshKey, setModelsRefreshKey] = useState(0)
 
   useEffect(() => {
     if (settingsTab !== 'aiAgent') return
@@ -128,20 +138,22 @@ export function SettingsView({
     <div className="flex-1 flex flex-col bg-gray-50 p-4 sm:p-6 overflow-y-auto">
       <h2 className="text-lg font-bold mb-4">{t('settings.title')}</h2>
       <div className="flex flex-wrap gap-x-2 gap-y-1 mb-4 border-b border-gray-200">
-        {SETTINGS_TABS.map(tab => (
-          <button
-            key={tab}
-            data-testid={`settings-tab-${tab}`}
-            onClick={() => setSettingsTab(tab)}
-            className={`px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors whitespace-nowrap flex-shrink-0 ${
-              settingsTab === tab
-                ? 'border-indigo-600 text-indigo-600'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
-          >
-            {t(`settings.tab_${tab}`)}
-          </button>
-        ))}
+        {SETTINGS_TABS.map(tab =>
+          tab !== 'requestLogs' || isAdmin ? (
+            <button
+              key={tab}
+              data-testid={`settings-tab-${tab}`}
+              onClick={() => setSettingsTab(tab)}
+              className={`px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors whitespace-nowrap flex-shrink-0 ${
+                settingsTab === tab
+                  ? 'border-indigo-600 text-indigo-600'
+                  : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
+            >
+              {t(`settings.tab_${tab}`)}
+            </button>
+          ) : null,
+        )}
       </div>
 
       {settingsTab === 'stores' ? (
@@ -348,8 +360,25 @@ export function SettingsView({
             </div>
           </div>
 
-          <VisionPanel isAdmin={currentUser?.role === 'admin'} />
+          <UnifiedGatewaysPanel
+            isAdmin={currentUser?.role === 'admin'}
+            onProfileSynced={onReloadProfiles}
+            onGatewaysSaved={() => setModelsRefreshKey(k => k + 1)}
+          />
+          <WorkbenchModelsPanel
+            key={modelsRefreshKey}
+            isAdmin={currentUser?.role === 'admin'}
+          />
+          <VideoApiPanel isAdmin={currentUser?.role === 'admin'} />
         </div>
+      ) : settingsTab === 'requestLogs' ? (
+        isAdmin && authRequired ? <RequestLogsPanel /> : (
+          <p className="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-700">
+            {t(isAdmin ? 'requestLogs.signInRequired' : 'requestLogs.adminOnly')}
+          </p>
+        )
+      ) : settingsTab === 'chatgptPool' ? (
+        <ChatGptPoolPanel isAdmin={currentUser?.role === 'admin'} />
       ) : settingsTab === 'integrations' ? (
         <IntegrationsPanel isAdmin={currentUser?.role === 'admin'} />
       ) : null}

@@ -15,6 +15,12 @@ knowledge files directly; **AI Chat** — treat the workspace assistant as a
 dictation pad: just tell it things and it writes them into the right file for
 you.
 
+Sidebar entries for built-in knowledge, built-in skills and project guides are
+ordered by the current store's operating platforms: mainland entries
+(Taobao / Tmall / Pinduoduo) come first, other official entries after them;
+with no store selected, mainland entries still rank first. That's display
+ordering only — the on-disk file ids and paths never change.
+
 ## Three layers of knowledge
 
 The sidebar sections (and the three directories on disk) are:
@@ -95,13 +101,27 @@ follow your proven procedure instead of rediscovering it every task.
 
 The skills panel has two tabs: **Built-in** and **My Skills**.
 
-**Built-in skills** ship and are maintained upstream, read-only: Amazon (ad
-tuning, listings, report exports, FBA inbound, invoices, image studio), Noon,
-Qianniu (Taobao / Tmall), review collection, browser automation, and more —
-that's why tasks work out of the box. Built-ins **sync from the official
-repo daily** by default (toggle: **Settings → General → Skills → Auto-sync
-official skills**; off pins the local copy, and you can still
-hit **Sync built-in skills** in the panel manually).
+**Built-in skills** ship and are maintained upstream, read-only, and work out
+of the box — that's why tasks work without extra onboarding. The list moves
+with releases; today it includes:
+
+- **Amazon** (ad tuning, listings, report exports, FBA inbound, invoices,
+  image studio) and **Noon** — for cross-border stores; ad tuning depends on a
+  per-store Amazon Ads authorization;
+- The **Qianniu** family (Taobao / Tmall): shared operations, store growth,
+  listing publish, ads & marketing, Sycm, main-image fill, material center,
+  buyer show, main-image video, marketing campaigns, and more;
+- Others: review collection, browser automation (`browser-harness`), save-skill.
+
+Built-ins **sync from the official repo daily** by default (toggle:
+**Settings → General → Skills → Auto-sync official skills**; off pins the
+local copy, and you can still hit **Sync built-in skills** in the panel
+manually).
+
+> There is no built-in Pinduoduo skill yet. The open-platform panel
+> (Settings → Integrations) only exposes read-only category and spec queries;
+> it does not support claims of bulk publish, price change or refunds.
+> After-sale / stock analysis runs on the desensitized tables the merchant uploads.
 
 **My Skills** splits into **Custom** (created by you or the assistant) and
 **Imported** (installed from a URL or an archive). Three ways to add your own:

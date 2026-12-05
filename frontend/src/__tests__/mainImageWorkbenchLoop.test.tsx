@@ -82,6 +82,12 @@ function makeListResponse(items: Main34Item[]): WorkbenchListResponse {
 describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M32)', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+    vi.spyOn(main34Api, 'getAiModels').mockResolvedValue({
+      generation_models: ['gptfree-pool/gpt-image-2.6'],
+      default_generation_model: 'gptfree-pool/gpt-image-2.6',
+      review_models: ['auto/gemini-4-hydrogen'],
+      default_review_model: 'auto/gemini-4-hydrogen',
+    })
   })
 
   afterEach(() => {
@@ -117,6 +123,7 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
       expect(screen.getByText('纯棉针织开衫外套')).toBeInTheDocument()
     })
 
+    await screen.findByRole('option', { name: 'Magpie / auto/gemini-4-hydrogen' })
     fireEvent.click(screen.getByTestId('action-generate-btn'))
 
     await waitFor(() => {
@@ -207,6 +214,7 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
     render(wrap(<MainImageWorkbench store={store} />))
     await waitFor(() => expect(screen.getByTestId('action-generate-btn')).toBeInTheDocument())
 
+    await screen.findByRole('option', { name: 'Magpie / auto/gemini-4-hydrogen' })
     fireEvent.click(screen.getByTestId('action-generate-btn'))
 
     await waitFor(() => {
@@ -263,6 +271,7 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
 
     render(wrap(<MainImageWorkbench store={store} />))
     await waitFor(() => expect(screen.getByRole('button', { name: '重新生成' })).toBeInTheDocument())
+    await screen.findByRole('option', { name: 'Magpie / auto/gemini-4-hydrogen' })
 
     const retryBtn = screen.getByRole('button', { name: '重新生成' })
     fireEvent.click(retryBtn)
@@ -360,6 +369,7 @@ describe('Main 3:4 Workbench Closed Generate -> AI Review -> Auto-Retry Loop (M3
 
     render(wrap(<MainImageWorkbench store={store} />))
     await waitFor(() => expect(screen.getByText('批量闭环测试款')).toBeInTheDocument())
+    await screen.findByRole('option', { name: 'Magpie / auto/gemini-4-hydrogen' })
 
     fireEvent.click(screen.getAllByRole('checkbox')[0])
     fireEvent.click(screen.getByRole('button', { name: '批量生成' }))

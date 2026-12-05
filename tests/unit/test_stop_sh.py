@@ -23,6 +23,7 @@ suite must not reproduce it). The recorder proves the reap still runs.
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -35,7 +36,13 @@ REPO = Path(__file__).resolve().parents[2]
 STOP_SH = REPO / 'stop.sh'
 STOP_LIB = REPO / 'scripts' / 'stop_lib.sh'
 
-pytestmark = pytest.mark.unit
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.skipif(
+        os.name == 'nt' or not shutil.which('lsof'),
+        reason='stop.sh process tests require POSIX signals and lsof',
+    ),
+]
 
 # The agent pattern reap_agents scans for machine-wide (kept in sync
 # with stop.sh; the D1 stub assertions key off it).
@@ -213,9 +220,9 @@ class _Scene:
         _kill(*self.procs)
 
 
-def _run_stop(*args, env=None, timeout=90):
+def _run_stop(posix_bash, *args, env=None, timeout=90):
     return subprocess.run(
-        ['bash', str(STOP_SH), *[str(a) for a in args]],
+        [posix_bash, str(STOP_SH), *[str(a) for a in args]],
         cwd=str(REPO),
         env=env or _child_env(),
         capture_output=True,
@@ -224,7 +231,7 @@ def _run_stop(*args, env=None, timeout=90):
     )
 
 
-def test_scoped_stops_server_and_its_children_only(tmp_path):
+def test_scoped_stops_server_and_its_children_only(tmp_path, posix_bash):
     scene = _Scene()
     try:
         port = _free_port()
@@ -238,7 +245,7 @@ def test_scoped_stops_server_and_its_children_only(tmp_path):
         time.sleep(0.2)
         assert client.poll() is None and decoy.poll() is None
 
-        result = _run_stop(port, '--scoped')
+        result = _run_stop(posix_bash, port, '--scoped')
         assert result.returncode == 0, result.stderr
 
         child_pid = int(child_file.read_text())
@@ -254,7 +261,7 @@ def test_scoped_stops_server_and_its_children_only(tmp_path):
         scene.close()
 
 
-def test_scoped_leaves_foreign_listener_and_client_alone():
+def test_scoped_leaves_foreign_listener_and_client_alone(posix_bash):
     scene = _Scene()
     try:
         port = _free_port()
@@ -263,7 +270,7 @@ def test_scoped_leaves_foreign_listener_and_client_alone():
         client = scene.add(_spawn_client(port))
         time.sleep(0.2)
 
-        result = _run_stop(port, '--scoped')
+        result = _run_stop(posix_bash, port, '--scoped')
         assert result.returncode == 0, result.stderr
 
         assert listener.poll() is None, 'foreign listener was killed'
@@ -272,7 +279,7 @@ def test_scoped_leaves_foreign_listener_and_client_alone():
         scene.close()
 
 
-def test_scoped_selection_picks_only_project_uvicorn(tmp_path):
+def test_scoped_selection_picks_only_project_uvicorn(tmp_path, posix_bash):
     scene = _Scene()
     port_file = _free_port()
     pid_file = REPO / f'.pids_{port_file}'
@@ -282,7 +289,7 @@ def test_scoped_selection_picks_only_project_uvicorn(tmp_path):
         scene.add(_spawn_foreign_listener(port_foreign))
         _wait_port_listening(port_foreign)
         scene.add(_spawn_client(port_foreign))
-        assert _select(port_foreign) == ''
+        assert _select(posix_bash, port_foreign) == ''
 
         # Our server listening on a port IS selected.
         port = _free_port()
@@ -291,24 +298,24 @@ def test_scoped_selection_picks_only_project_uvicorn(tmp_path):
             _spawn_uvicorn(_fake_server_script(tmp_path), port, child_file)
         )
         _wait_port_listening(port)
-        assert _select(port) == str(server.pid)
+        assert _select(posix_bash, port) == str(server.pid)
 
         # A .pids file entry counts only when the command line still
         # matches (a reused PID must never be signalled)...
         plain = scene.add(_spawn_agent_decoy())
         pid_file.write_text(f'{plain.pid}\n')
-        assert _select(port_file) == ''
+        assert _select(posix_bash, port_file) == ''
 
         # ...and a sleeping server-shaped PID from the file is picked.
         sleeping = scene.add(_spawn_sleeping_uvicorn())
         pid_file.write_text(f'{sleeping.pid}\n')
-        assert _select(port_file) == str(sleeping.pid)
+        assert _select(posix_bash, port_file) == str(sleeping.pid)
     finally:
         pid_file.unlink(missing_ok=True)
         scene.close()
 
 
-def test_default_path_is_unchanged(tmp_path):
+def test_default_path_is_unchanged(tmp_path, posix_bash):
     """D1: the non-scoped path still stops everyone on the port and
     still machine-reaps agents — proven with pgrep/pkill as recording
     no-ops, so the reap never signals anything real."""
@@ -334,7 +341,7 @@ def test_default_path_is_unchanged(tmp_path):
 
         env = _child_env()
         env['PATH'] = f'{stub_dir}{os.pathsep}{env.get("PATH", "")}'
-        result = _run_stop(port, env=env)
+        result = _run_stop(posix_bash, port, env=env)
         assert result.returncode == 0, result.stderr
 
         _wait_dead([listener, client])
@@ -349,11 +356,11 @@ def test_default_path_is_unchanged(tmp_path):
         scene.close()
 
 
-def _select(port: int) -> str:
+def _select(posix_bash: str, port: int) -> str:
     """Call the factored selection exactly as stop.sh --scoped does."""
     out = subprocess.run(
         [
-            'bash',
+            posix_bash,
             '-c',
             f'. "{STOP_LIB}"; scoped_server_pids_for_port {port}',
         ],

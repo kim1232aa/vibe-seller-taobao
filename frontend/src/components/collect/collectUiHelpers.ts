@@ -5,6 +5,8 @@ export const PLATFORM_LABELS: Record<string, { label: string; cls: string }> = {
   tmall: { label: '天猫', cls: 'bg-red-100 text-red-800' },
   '1688': { label: '1688', cls: 'bg-amber-100 text-amber-800' },
   douyin: { label: '抖音', cls: 'bg-slate-900 text-white' },
+  jd: { label: '京东', cls: 'bg-red-100 text-red-800' },
+  kuaishou: { label: '快手', cls: 'bg-orange-100 text-orange-800' },
 }
 
 export const PUBLISH_STATUS_LABELS: Record<string, { label: string; cls: string }> = {

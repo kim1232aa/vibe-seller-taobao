@@ -3,10 +3,14 @@
 Live observations from real store verification (2026-11):
 1. Official 3:4 slot hint (「3:4主图 ⓘ」):
    ``图片要求：宽高比为3:4，推荐尺寸1440x1920；至多可上传5张。``
-   (1:1 slot hint: ``比例为1:1，推荐尺寸1440x1440；至多可上传5张。``)
+   Official 1:1 slot hint (「1:1主图 ⓘ」):
+   ``比例为1:1，推荐尺寸1440x1440；至多可上传5张。``
+   Workbench generation targets align to ``1440x1920`` (3:4) and
+   ``1440x1440`` (1:1); platform minimum acceptable dimensions remain
+   ``750x1000`` (3:4) and ``750x750`` (1:1) for legacy/upload compatibility.
 2. Upload material modal verbatim rules:
    - ``确保主体清晰不变形，不过度P图``
-   - ``1440px*1440px 或 1440px*1920px, jpg/jpeg/png``
+   - ``素材格式：1440px*1440px 或 1440px*1920px, jpg/jpeg/png``
    - ``支持 JPG/BMP/GIF/HEIC/PNG/JPEG/WEBP，文件大小不超过20MB，尺寸不小于200px``
    - Prefix classification: ``1_xxx`` main, ``2_xxx`` white-bg,
      ``3_xxx`` transparent, ``4_xxx`` scene, ``5_xxx`` lifestyle.
@@ -48,9 +52,20 @@ VERIFIED_SELECTOR_IFRAME_INDEX_PATH = '/app/crs-qn/sucai-selector-ng/index'
 # 2026-11 proved the picker iframe actually loads from market.m.taobao.com.
 LEGACY_UPSTREAM_IFRAME_HOST = 'sucai.wangpu.taobao.com'
 
-RECOMMENDED_3_4_WIDTH = 1440
-RECOMMENDED_3_4_HEIGHT = 1920
-RECOMMENDED_1_1_SIZE = 1440
+# 1440x1920 / 1440x1440 是 2026-11 真店页面实测推荐值；
+# 750x1000 是平台最低可接受规格，保留供存量候选与审核下限校验使用。
+VERIFIED_RECOMMENDED_3_4_WIDTH = 1440
+VERIFIED_RECOMMENDED_3_4_HEIGHT = 1920
+VERIFIED_RECOMMENDED_1_1_SIZE = 1440
+MIN_ACCEPTABLE_3_4_WIDTH = 750
+MIN_ACCEPTABLE_3_4_HEIGHT = 1000
+MIN_ACCEPTABLE_1_1_SIZE = 750
+
+# 历史兼容别名（750x1000 / 800x800），仍由 app.main_3_4 对外导出。
+# 两个工作台的生成目标使用 VERIFIED_RECOMMENDED_*，下限使用 MIN_ACCEPTABLE_*。
+RECOMMENDED_3_4_WIDTH = MIN_ACCEPTABLE_3_4_WIDTH
+RECOMMENDED_3_4_HEIGHT = MIN_ACCEPTABLE_3_4_HEIGHT
+RECOMMENDED_1_1_SIZE = 800
 MAX_MAIN_3_4_SLOTS = 5
 VERIFIED_MODAL_MAX_BYTES = 20 * 1024 * 1024  # 20 MB stated in picker modal
 MODAL_MIN_SIDE_PX = 200
@@ -84,8 +99,12 @@ class AllSucaiRouteSpec:
     selector_iframe_path: str = VERIFIED_SELECTOR_IFRAME_PATH
     selector_iframe_index_path: str = VERIFIED_SELECTOR_IFRAME_INDEX_PATH
     legacy_upstream_iframe_host: str = LEGACY_UPSTREAM_IFRAME_HOST
-    recommended_width: int = RECOMMENDED_3_4_WIDTH
-    recommended_height: int = RECOMMENDED_3_4_HEIGHT
+    recommended_width: int = VERIFIED_RECOMMENDED_3_4_WIDTH
+    recommended_height: int = VERIFIED_RECOMMENDED_3_4_HEIGHT
+    recommended_1_1_size: int = VERIFIED_RECOMMENDED_1_1_SIZE
+    min_width: int = MIN_ACCEPTABLE_3_4_WIDTH
+    min_height: int = MIN_ACCEPTABLE_3_4_HEIGHT
+    min_1_1_size: int = MIN_ACCEPTABLE_1_1_SIZE
     max_slots: int = MAX_MAIN_3_4_SLOTS
     modal_max_bytes: int = VERIFIED_MODAL_MAX_BYTES
     require_card_body_click: bool = True

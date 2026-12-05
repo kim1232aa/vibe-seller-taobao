@@ -33,6 +33,16 @@ def state_match(value: Any, expect: str) -> dict[str, bool]:
     vis = bool(value.get('visible')) if isinstance(value, Mapping) else False
     if want in {'hidden', 'not-visible', 'absent', 'detached', 'not-present'}:
         return {'ok': (not found) or (not vis), 'blocked': False}
+    if want == 'disabled':
+        dis = (
+            bool(value.get('disabled')) if isinstance(value, Mapping) else False
+        )
+        return {'ok': found and dis, 'blocked': False}
+    if want == 'enabled':
+        dis = (
+            bool(value.get('disabled')) if isinstance(value, Mapping) else False
+        )
+        return {'ok': found and not dis, 'blocked': False}
     if want == 'attached':
         return {'ok': found, 'blocked': False}
     return {'ok': found and vis, 'blocked': False}
@@ -285,6 +295,8 @@ def build_rpa_result(
     final_url: str = '',
     window: Mapping[str, str] | None = None,
     steps: list[dict[str, Any]] | None = None,
+    preprocess: Mapping[str, Any] | None = None,
+    postprocess: Mapping[str, Any] | None = None,
 ) -> RpaResult:
     """Build an ``RpaResult`` with collected artifacts attached."""
     out_map = dict(outputs or {})
@@ -300,6 +312,8 @@ def build_rpa_result(
         final_url=final_url,
         window=dict(window or {}),
         steps=list(steps or []),
+        preprocess=dict(preprocess or {}),
+        postprocess=dict(postprocess or {}),
     )
 
 
@@ -490,7 +504,10 @@ def collect_artifacts(
 
 
 def artifact_status(result: RpaResult | Mapping[str, Any]) -> dict[str, Any]:
-    """Check whether a run produced any non-empty business artifact."""
+    """Check whether a run produced any usable business artifact."""
+    code = result.code if isinstance(result, RpaResult) else result.get('code')
+    if code in {'PDD_FONT_DECRYPT_FAILED', 'PROTECTED_DATA_UNSUPPORTED'}:
+        return {'ok': False, 'reason': 'protected_data'}
     arts = (
         result.artifacts
         if isinstance(result, RpaResult)

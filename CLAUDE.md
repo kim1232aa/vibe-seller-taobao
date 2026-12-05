@@ -7,7 +7,7 @@
 
 ## What & Why
 
-Team collaboration platform for e-commerce store automation. Users create browser-automation tasks organized by store, executed via browser-use CLI (Chrome/Ziniao) with real-time SSE streaming.
+This is a local AI store management assistant, primarily for domestic Taobao, Tmall and Pinduoduo merchants. The sidebar selects a store or workbench; the main pane opens directly to that store’s conversation. Keep Amazon and Noon workflows available for their own stores. Match suggestions and agent guidance to the selected marketplace (`frontend/src/lib/storeMarkets.ts`, `app/store_markets.py`). Pinduoduo supports read-only seller reports, an official-export import ledger, and authorized category and specification lookups. See `app/skills_v2/qianniu-collect/SKILL.md` when browsing, running, or importing seller reports. Qianniu continues to handle its own listing and image writeback workflows. Do not present one marketplace’s integration as another’s or change existing stores when changing defaults.
 
 ## Tech Stack
 
@@ -51,9 +51,10 @@ source .venv/bin/activate  # Activate venv first
 
 On Windows without WSL, use the same launch from `cmd` (these are what the
 desktop shortcuts point at): `scripts\start-windows.cmd [PORT] [--dev]`
-starts the server, waits for `/api/health`, then opens the browser — and
-just opens the UI when the port is already serving. `scripts\stop-windows.cmd
-[PORT]` stops only the process holding that port's LISTENING socket.
+starts the server, waits for `/api/health`, then opens the browser. It reuses
+an already healthy server from this checkout. `scripts\stop-windows.cmd [PORT]`
+stops the listener only when its command and working directory identify it as
+this checkout's server. Both commands report a port held by another app.
 
 Test/demo/e2e servers on a side port: stop with
 `./stop.sh <port> --scoped` (default `stop.sh` also kills everything
@@ -374,7 +375,8 @@ pytest --e2e tests/e2e        # E2E only (requires running server)
 - [docs/browser.md](docs/browser.md) — browser backends, Ziniao, WSL, CDP proxy
 - [docs/ziniao-concurrency.md](docs/ziniao-concurrency.md) — Ziniao WebDriver mechanism, multi-store concurrency, the "browsers kill each other" root cause + per-store-recovery fix
 - [docs/events.md](docs/events.md) — SSE event bus, event types, business events
-- [docs/vision.md](docs/vision.md) — AI product-image generation (kie.ai/Nano Banana): Settings→AI→Vision key, `vibe_seller_generate_image` MCP tool, the user confirm-gate flow, inline image display
+- [docs/vision.md](docs/vision.md) — AI product-image generation: Settings→AI→统一聚合网关池 (Magpie / 9Router / Birdsun / Gemini relays, auto model discovery, per-key health + 24h cooldown), legacy kie.ai/Nano Banana routes, `vibe_seller_generate_image` MCP tool, the user confirm-gate flow, inline image display
+- [docs/chatgpt-core-pool.md](docs/chatgpt-core-pool.md) — ChatGPT account pool (Settings→号池): import/refresh/edit/export/delete accounts, per-account proxy, copy/export via the admin reveal route, same-conversation buyer-show image route
 - [docs/windows-setup.md](docs/windows-setup.md) — Windows+WSL2 deployment: SSH bootstrap, WSL2 mirrored networking (MUST be Win 11 25H2/build 26200+ for external port access), `winchrome` native-Chrome backend, systemd service, Tailscale, auto-start, full troubleshooting cheatsheet
 - [docs/macos-setup.md](docs/macos-setup.md) — macOS deployment: `launchd` LaunchAgent for auto-start on login + crash-restart, the `EX_CONFIG`/TCC/PATH gotchas, deploy flow, troubleshooting cheatsheet
 - [docker/E2E_TESTING.md](docker/E2E_TESTING.md) — local E2E testing with Docker, iterative debugging

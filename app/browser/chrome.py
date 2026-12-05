@@ -362,119 +362,144 @@ class ChromeBackend(BrowserBackend):
             headless,
             proxy['server'] if proxy else 'none',
         )
-        last_exc: Exception | None = None
-        for attempt in range(1, _LAUNCH_ATTEMPTS + 1):
-            try:
-                self._context = (
-                    await self._pw.chromium.launch_persistent_context(
-                        user_data_dir=str(user_data_dir),
-                        **_launch_options(debug_port, headless, proxy),
-                    )
-                )
-                self._browser = self._context.browser
-                # Wait for CDP endpoint to be ready.
-                await self._wait_for_cdp(debug_port)
-                break
-            except Exception as exc:
-                last_exc = exc
-                logger.warning(
-                    'Chrome launch attempt %d/%d failed for store %s: %s',
-                    attempt,
-                    _LAUNCH_ATTEMPTS,
-                    store_slug,
-                    exc,
-                )
-                # Tear down anything that did come up so the next
-                # attempt starts from a clean slate.
-                if self._context is not None:
-                    try:
-                        await self._context.close()
-                    except Exception:
-                        logger.debug(
-                            'Cleanup of partial Chrome context failed',
-                            exc_info=True,
-                        )
-                    self._context = None
-                self._browser = None
-                if attempt == _LAUNCH_ATTEMPTS:
-                    # Give up — propagate the original error
-                    await self._pw.stop()
-                    self._pw = None
-                    raise
-                # Try a fresh debug port on each retry to avoid a
-                # collision in case the previous Chrome already
-                # bound the port before crashing.
-                debug_port = _free_port()
-                await asyncio.sleep(
-                    _LAUNCH_RETRY_BACKOFF * (2 ** (attempt - 1))
-                )
-        else:  # pragma: no cover  - loop always returns/raises above
-            raise last_exc  # type: ignore[misc]
-
-        # Stable per-store download directory, emptied of the previous
-        # session's files so "the newest match" and "the only match" are
-        # the same file. See app/browser/downloads.py.
-        dl_dir = await asyncio.to_thread(prepare_download_dir, store_slug)
-
-        # Start CDPMuxProxy: listens on proxy_port, connects
-        # upstream to Chrome's debug_port.  Same as Ziniao flow.
-        self._proxy = CDPMuxProxy(
-            listen_port=proxy_port,
-            target_port=debug_port,
-            target_host=LOCALHOST,
-            download_dir=str(dl_dir),
-        )
-        await self._proxy.start()
-
-        logger.info(
-            'CDPMuxProxy ready for Chrome store %s: %s:%d -> %s:%d',
-            store_slug,
-            LOCALHOST,
-            proxy_port,
-            LOCALHOST,
-            debug_port,
-        )
-
-        # Verify proxy connectivity.
-        test_url = f'http://{LOCALHOST}:{proxy_port}/json/version'
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    test_url,
-                    timeout=aiohttp.ClientTimeout(total=5),
-                ) as resp:
-                    data = await resp.json()
-                    if data.get('webSocketDebuggerUrl'):
-                        logger.debug('Chrome CDP proxy connectivity OK')
-                    else:
-                        logger.warning(
-                            'Chrome CDP proxy: unexpected response: %s',
-                            data,
+            last_exc: Exception | None = None
+            for attempt in range(1, _LAUNCH_ATTEMPTS + 1):
+                try:
+                    self._context = (
+                        await self._pw.chromium.launch_persistent_context(
+                            user_data_dir=str(user_data_dir),
+                            **_launch_options(debug_port, headless, proxy),
                         )
-        except Exception as e:
-            logger.warning('Chrome CDP proxy connectivity test failed: %s', e)
+                    )
+                    self._browser = self._context.browser
+                    # Wait for CDP endpoint to be ready.
+                    await self._wait_for_cdp(debug_port)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        'Chrome launch attempt %d/%d failed for store %s: %s',
+                        attempt,
+                        _LAUNCH_ATTEMPTS,
+                        store_slug,
+                        exc,
+                    )
+                    # Tear down anything that did come up so the next
+                    # attempt starts from a clean slate.
+                    if self._context is not None:
+                        try:
+                            await self._context.close()
+                        except Exception:
+                            logger.debug(
+                                'Cleanup of partial Chrome context failed',
+                                exc_info=True,
+                            )
+                        self._context = None
+                    self._browser = None
+                    if attempt == _LAUNCH_ATTEMPTS:
+                        # Give up — propagate the original error
+                        await self._pw.stop()
+                        self._pw = None
+                        raise
+                    # Try a fresh debug port on each retry to avoid a
+                    # collision in case the previous Chrome already
+                    # bound the port before crashing.
+                    debug_port = _free_port()
+                    await asyncio.sleep(
+                        _LAUNCH_RETRY_BACKOFF * (2 ** (attempt - 1))
+                    )
+            else:  # pragma: no cover  - loop always returns/raises above
+                raise last_exc  # type: ignore[misc]
 
-        # Extract PID from the browser (accessible via context.browser
-        # for persistent contexts, or directly if available).
-        pid = None
-        browser = self._context.browser if self._context else self._browser
-        if browser and hasattr(browser, 'process') and browser.process:
-            pid = browser.process.pid
+            # Stable per-store download directory, emptied of the previous
+            # session's files so "the newest match" and "the only match" are
+            # the same file. See app/browser/downloads.py.
+            dl_dir = await asyncio.to_thread(prepare_download_dir, store_slug)
 
-        # Restore Taobao-family session cookies the profile lost (a
-        # hard browser kill wipes session-level cookies like ``unb``
-        # even though the profile dir persists). Gap-fill only — never
-        # overwrites a newer live cookie. Vault failures are logged
-        # and swallowed: the browser works without a backup, the login
-        # just won't be revived by it. See app/browser/cookie_vault.py.
-        await restore_taobao_cookies(self._context, browser_config)
+            # Start CDPMuxProxy: listens on proxy_port, connects
+            # upstream to Chrome's debug_port.  Same as Ziniao flow.
+            self._proxy = CDPMuxProxy(
+                listen_port=proxy_port,
+                target_port=debug_port,
+                target_host=LOCALHOST,
+                download_dir=str(dl_dir),
+            )
+            try:
+                await self._proxy.start()
+            except OSError as exc:
+                msg = (
+                    f'CDP proxy 端口被占用，无法监听 '
+                    f'{LOCALHOST}:{proxy_port}: {exc}'
+                )
+                raise (
+                    OSError(exc.errno, msg)
+                    if exc.errno is not None
+                    else OSError(msg)
+                ) from exc
 
-        return BrowserSessionInfo(
-            cdp_port=debug_port,
-            pid=pid,
-            browser=browser,
-            context=self._context,
-        )
+            logger.info(
+                'CDPMuxProxy ready for Chrome store %s: %s:%d -> %s:%d',
+                store_slug,
+                LOCALHOST,
+                proxy_port,
+                LOCALHOST,
+                debug_port,
+            )
+
+            # Verify proxy connectivity.
+            test_url = f'http://{LOCALHOST}:{proxy_port}/json/version'
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        test_url,
+                        timeout=aiohttp.ClientTimeout(total=5),
+                    ) as resp:
+                        data = await resp.json()
+                        if data.get('webSocketDebuggerUrl'):
+                            logger.debug('Chrome CDP proxy connectivity OK')
+                        else:
+                            logger.warning(
+                                'Chrome CDP proxy: unexpected response: %s',
+                                data,
+                            )
+            except Exception as e:
+                logger.warning(
+                    'Chrome CDP proxy connectivity test failed: %s', e
+                )
+
+            # Extract PID from the browser (accessible via context.browser
+            # for persistent contexts, or directly if available).
+            pid = None
+            browser = self._context.browser if self._context else self._browser
+            if browser and hasattr(browser, 'process') and browser.process:
+                pid = browser.process.pid
+
+            # Restore Taobao-family session cookies the profile lost (a
+            # hard browser kill wipes session-level cookies like ``unb``
+            # even though the profile dir persists). Gap-fill only — never
+            # overwrites a newer live cookie. Vault failures are logged
+            # and swallowed: the browser works without a backup, the login
+            # just won't be revived by it. See app/browser/cookie_vault.py.
+            await restore_taobao_cookies(self._context, browser_config)
+
+            return BrowserSessionInfo(
+                cdp_port=debug_port,
+                pid=pid,
+                browser=browser,
+                context=self._context,
+            )
+        except BaseException:
+            self._last_browser_config = {}
+            try:
+                await asyncio.shield(self.stop())
+            except asyncio.CancelledError:
+                logger.warning('Chrome cleanup interrupted by second cancel')
+            except Exception as cleanup_exc:
+                logger.warning(
+                    'Chrome cleanup failed after start error: %s', cleanup_exc
+                )
+            raise
 
     def is_busy(self) -> bool:
         """True when a task/client is actively driving this browser."""
@@ -504,8 +529,18 @@ class ChromeBackend(BrowserBackend):
         # e.g. the aux browser — can call ``stop()`` to release the proxy,
         # context and Playwright driver instead of raising TypeError and
         # leaking a live Chromium.
-        await snapshot_taobao_cookies(self._context, self._last_browser_config)
-        self._last_browser_config = {}
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await snapshot_taobao_cookies(
+                self._context, self._last_browser_config
+            )
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as e:
+            logger.warning('Error snapshotting Taobao cookies: %s', e)
+        finally:
+            self._last_browser_config = {}
+
         try:
             if self._proxy:
                 if self._proxy.has_active_clients():
@@ -513,24 +548,39 @@ class ChromeBackend(BrowserBackend):
                         'CDPMuxProxy still has active clients — stopping anyway'
                     )
                 await self._proxy.stop()
-                self._proxy = None
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
         except Exception as e:
             logger.warning('Error stopping Chrome proxy: %s', e)
+        finally:
+            self._proxy = None
 
         try:
             if self._context:
                 await self._context.close()
-                self._context = None
-                self._browser = None
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
         except Exception as e:
             logger.warning('Error closing Chrome browser context: %s', e)
+        finally:
+            self._context = None
+            self._browser = None
 
         try:
             if self._pw:
                 await self._pw.stop()
-                self._pw = None
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
         except Exception as e:
             logger.warning('Error stopping Playwright: %s', e)
+        finally:
+            self._pw = None
+
+        if cancelled is not None:
+            raise cancelled
 
     @staticmethod
     async def _wait_for_cdp(port: int, timeout: float = 30.0) -> None:

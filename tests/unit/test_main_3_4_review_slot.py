@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import vision
+from app.main_3_4.ai_generator_prompts import AI_QC_CHECK_MAP
 from app.main_3_4.review import (
     VISION_CHECK_KEYS,
     AIReviewVerdict as AV,
     VisionReviewInput,
+    VisionReviewOutcome,
     parse_vision_response,
 )
 from app.main_3_4.state import WorkbenchItemStatus
@@ -89,24 +93,52 @@ def test_build_review_prompt_comparison_and_strict_ai_toggle():
         strict_text_check=False,
     )
     ext_prompt = build_review_prompt(ext_in, has_reference_image=True)
-    assert '图 1 是原图' in ext_prompt
-    assert '图 2 是根据图 1 生成的 3:4 候选图' in ext_prompt
-    # Consistency with the original is the first duty, in this order.
-    assert '审核第一要务是候选图与原图的一致性' in ext_prompt
-    assert '商品主体一致' in ext_prompt
-    assert '卖点一致' in ext_prompt
-    assert '没有新增' in ext_prompt
-    # Frame/background changes are explicitly not a difference.
-    assert '不算差异' in ext_prompt
-    # Pre-existing original text is never treated as an addition.
-    assert '原图本来就有的文字、水印和角标不算新增' in ext_prompt
-    assert 'added_elements' in ext_prompt
-    assert 'corrupted_original_text' in ext_prompt
-    assert 'subject_same' in ext_prompt
-    assert 'text_same' in ext_prompt
-    assert '额外严格核对' not in ext_prompt
-    for key in VISION_CHECK_KEYS:
+    single_prompt = build_review_prompt(ext_in, has_reference_image=False)
+
+    # Paired comparison branches differently from single-image review and
+    # binds slot/aspect + title metadata.
+    assert ext_prompt != single_prompt
+    assert 'Slot: #1 (3:4).' in ext_prompt
+    assert f'Title: {ext_in.title}' in ext_prompt
+
+    # Structured JSON schema keys and dataclass output fields replace brittle prose checks.
+    for field in (
+        'verdict',
+        'reasons',
+        'checks',
+        'added_elements',
+        'corrupted_original_text',
+    ):
+        assert field in VisionReviewOutcome.model_fields
+        assert field in ext_prompt
+    for key in (
+        'original_subject',
+        'candidate_subject',
+        'subject_same',
+        'original_text',
+        'candidate_text',
+        'text_same',
+    ):
         assert key in ext_prompt
+    # Consistency priority order: subject -> original/selling-point text -> added elements.
+    assert ext_prompt.index('original_subject') < ext_prompt.index(
+        'candidate_subject'
+    )
+    assert ext_prompt.index('original_text') < ext_prompt.index(
+        'candidate_text'
+    )
+    assert (
+        ext_prompt.index('subject_same')
+        < ext_prompt.index('text_same')
+        < ext_prompt.index('added_elements')
+    )
+    # Semantic exemption rules have no dedicated JSON/dataclass field in schema:
+    # 1) 1:1->3:4 aspect/background/margin shifts are not treated as differences.
+    # 2) Pre-existing text/watermarks/badges in the original are not additions.
+    assert '不算差异' in ext_prompt
+    assert '不算新增' in ext_prompt
+    for key in VISION_CHECK_KEYS:
+        assert ext_prompt.count(key) == 1
 
     # M37 AI candidate enables strict QC addendum without adding new check keys.
     ai_in = VisionReviewInput(
@@ -119,12 +151,30 @@ def test_build_review_prompt_comparison_and_strict_ai_toggle():
         strict_text_check=True,
     )
     ai_prompt = build_review_prompt(ai_in, has_reference_image=True)
-    assert '额外严格核对' in ai_prompt
-    assert '无乱码' in ai_prompt
-    assert '货对版与无变形' in ai_prompt
-    assert '无新增元素' in ai_prompt
-    assert '接缝' in ai_prompt
-    assert '不要新增 check key' in ai_prompt
+    assert ai_prompt != ext_prompt
+    ext_before_slot, ext_slot_tail = ext_prompt.split('Slot: #1 (3:4).', 1)
+    ai_before_slot, ai_slot_tail = ai_prompt.split('Slot: #1 (3:4).', 1)
+    assert ext_slot_tail == ai_slot_tail
+    assert ai_before_slot.startswith(ext_before_slot.strip())
+    strict_addendum = ai_before_slot[len(ext_before_slot.strip()) :].strip()
+    assert strict_addendum
+    mapped_qc_keys = {k for keys in AI_QC_CHECK_MAP.values() for k in keys}
+    assert mapped_qc_keys == set(VISION_CHECK_KEYS)
+    for key in mapped_qc_keys:
+        assert key in strict_addendum
+        assert ai_prompt.count(key) == 2
+
+    # Either generation_method='ai' or strict_text_check=True selects the strict branch.
+    ai_method_only = build_review_prompt(
+        ext_in.model_copy(update={'generation_method': 'ai'}),
+        has_reference_image=True,
+    )
+    strict_flag_only = build_review_prompt(
+        ext_in.model_copy(update={'strict_text_check': True}),
+        has_reference_image=True,
+    )
+    assert ai_method_only == ai_prompt
+    assert strict_flag_only == ai_prompt
 
 
 async def test_inspect_sends_two_images_original_first_then_candidate(tmp_path):
@@ -166,8 +216,25 @@ async def test_inspect_sends_two_images_original_first_then_candidate(tmp_path):
     assert img_parts[0] == orig_url
     assert img_parts[1].startswith('data:image/jpeg;base64,')
     text_part = next(p['text'] for p in content if p.get('type') == 'text')
-    assert '图 1 是原图' in text_part
-    assert '图 2 是根据图 1 生成的 3:4 候选图' in text_part
+    assert text_part == build_review_prompt(
+        vin, has_reference_image=True, reference_count=1
+    )
+    assert text_part != build_review_prompt(vin, has_reference_image=False)
+    for key in (
+        'verdict',
+        'original_subject',
+        'candidate_subject',
+        'subject_same',
+        'original_text',
+        'candidate_text',
+        'text_same',
+        'added_elements',
+        'corrupted_original_text',
+    ):
+        assert key in text_part
+    assert f'Slot: #{vin.slot_index} ({vin.target_aspect}).' in text_part
+    assert f'Title: {vin.title}' in text_part
+    assert all(text_part.count(k) == 1 for k in VISION_CHECK_KEYS)
 
 
 def test_parse_separates_added_elements_vs_corrupted_original_text():
@@ -299,6 +366,23 @@ async def test_endpoint_ai_review_reviews_every_slot_with_paired_reference(
         u: make_square_png(600, label=f'P{i}')
         for i, u in enumerate(urls, start=1)
     })
+
+    async def _stub_brief(*_args, **_kwargs):
+        return 'Recompose the product into a 3:4 frame.'
+
+    async def _stub_gen(**_kwargs):
+        img = Image.new('RGB', (1086, 1448), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([220, 300, 866, 1148], fill=(45, 110, 190))
+        draw.rectangle([280, 1200, 806, 1280], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
+    monkeypatch.setattr(vision, 'generate_image', _stub_gen)
     responses = [
         _chat(
             json.dumps(
@@ -320,6 +404,16 @@ async def test_endpoint_ai_review_reviews_every_slot_with_paired_reference(
     reviewer = MagpieVisionReviewer(
         api_key=_KEY, base_url=_BASE, client=fake_magpie
     )
+    dispatched: list[tuple[int | None, tuple[str, ...]]] = []
+    inspect = reviewer.inspect
+
+    async def _recording_inspect(review_input):
+        dispatched.append(
+            (review_input.slot_index, review_input.reference_images)
+        )
+        return await inspect(review_input)
+
+    monkeypatch.setattr(reviewer, 'inspect', _recording_inspect)
 
     with dep_overrides(
         get_source_fetcher=lambda: fetcher,
@@ -333,10 +427,14 @@ async def test_endpoint_ai_review_reviews_every_slot_with_paired_reference(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
             json={},
         )
-    assert ar.status_code == 200
+    assert ar.status_code == 200, ar.text
     body = ar.json()
-    assert len(fake_magpie.calls) == 3
-    for idx, call in enumerate(fake_magpie.calls):
+    assert [r['verdict'] for r in body['reviews']] == ['pass', 'pass', 'pass'], body
+    assert len(fake_magpie.calls) == 3, body
+    assert dispatched == [(i, (urls[i - 1],)) for i in (1, 2, 3)]
+    # Each request reads its candidate off-thread, so wire order can vary.
+    sent_references = []
+    for call in fake_magpie.calls:
         content = call['json']['messages'][0]['content']
         imgs = [
             p['image_url']['url']
@@ -344,8 +442,9 @@ async def test_endpoint_ai_review_reviews_every_slot_with_paired_reference(
             if p.get('type') == 'image_url'
         ]
         assert len(imgs) == 2
-        assert imgs[0] == urls[idx]
+        sent_references.append(imgs[0])
         assert imgs[1].startswith('data:image/jpeg;base64,')
+    assert sorted(sent_references) == urls
 
     assert [r['slot_index'] for r in body['reviews']] == [1, 2, 3]
     assert [r['verdict'] for r in body['reviews']] == ['pass', 'pass', 'pass']

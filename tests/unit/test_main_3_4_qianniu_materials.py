@@ -1197,7 +1197,8 @@ def test_ai_models_route_serves_the_server_catalogue(bound_client):
     assert res.headers['Cache-Control'] == 'no-store'
     body = res.json()
     assert body['generation_models'] == generation_model_ids()
-    assert 'codex/gpt-image-2' in body['generation_models']
+    # Measured to ignore the size parameter, so it is never offered.
+    assert 'codex/gpt-image-2' not in body['generation_models']
     assert body['review_models'] == review_model_ids()
     assert body['default_generation_model'] == default_generation_model()
     # The default must be one of the offered ids, or a picker cannot show it.

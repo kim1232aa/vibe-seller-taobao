@@ -5,6 +5,7 @@ from sqlalchemy import Boolean, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
+from app.store_markets import row_default_countries
 
 
 class Store(Base):
@@ -26,7 +27,7 @@ class Store(Base):
         Text, nullable=False, default='["taobao"]'
     )
     countries: Mapped[str] = mapped_column(
-        Text, nullable=False, default='["US"]'
+        Text, nullable=False, default=row_default_countries
     )
     platform_countries: Mapped[str] = mapped_column(
         Text, nullable=False, default='{}'

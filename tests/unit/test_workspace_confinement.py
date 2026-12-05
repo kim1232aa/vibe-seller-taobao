@@ -222,7 +222,7 @@ class TestReadStatsFirst:
         text = ('line of notes\n' * 40_000)[:400_000]
         assert len(text) > 256 * 1024
         target = ws_root / 'knowledge' / 'big.md'
-        target.write_text(text)
+        target.write_bytes(text.encode())
         result = await _read('knowledge/big.md')
         assert result['content'].startswith(text[:MAX_FILE_CHARS])
         assert result['truncated'] is True

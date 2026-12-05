@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import shutil
 import sys
 
 import psutil
@@ -77,6 +78,31 @@ def prepend_to_path(env: dict, *dirs: Path) -> None:
     current = env.get('PATH', '')
     prefix = os.pathsep.join(str(d) for d in dirs)
     env['PATH'] = f'{prefix}{os.pathsep}{current}' if current else prefix
+
+
+def find_posix_bash(path: str | None = None) -> str | None:
+    """Resolve Bash without choosing a native Windows WSL launcher."""
+    if not IS_WINDOWS:
+        return shutil.which('bash', path=path)
+    wsl_locations = {'system32', 'syswow64', 'sysnative', 'windowsapps'}
+    search_path = os.environ.get('PATH', '') if path is None else path
+    for entry in search_path.split(os.pathsep):
+        if not entry:
+            continue
+        directory = Path(entry.strip('"'))
+        if wsl_locations.intersection(part.lower() for part in directory.parts):
+            continue
+        try:
+            candidate = (directory / 'bash.exe').resolve()
+            if wsl_locations.intersection(
+                part.lower() for part in candidate.parts
+            ):
+                continue
+            if candidate.is_file():
+                return str(candidate)
+        except (OSError, RuntimeError):
+            continue
+    return None
 
 
 # -- Process management (psutil-based, cross-platform) ----------------

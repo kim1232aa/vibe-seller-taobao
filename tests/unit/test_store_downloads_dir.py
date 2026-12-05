@@ -103,3 +103,14 @@ class TestArchivingPreviousDownloads:
             assert archive_previous(dl) == dl
         finally:
             dl.chmod(0o700)
+
+    def test_persistent_material_center_dir_is_preserved(self, tmp_path):
+        dl = tmp_path / 'acme'
+        _touch(dl, 'report.csv', 'june')
+        mc_file = _touch(dl / 'material_center' / '100000000001', '2_white.jpg', 'img')
+
+        archive_previous(dl)
+
+        assert mc_file.is_file()
+        assert mc_file.read_text(encoding='utf-8') == 'img'
+        assert not (dl / 'report.csv').exists()

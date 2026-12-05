@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.main_3_4.review import (
     AIReviewResult,
@@ -54,7 +54,7 @@ class AIReviewRequest(BaseModel):
     slot_indices: list[int] | None = Field(default=None, min_length=1)
 
 
-AIModeLiteral = Literal['outpaint', 'full_image', 'crop_recomposite']
+AIModeLiteral = Literal['full_image']
 TargetAspectLiteral = Literal['3:4', '1:1']
 
 
@@ -63,14 +63,15 @@ class GenerateRequest(BaseModel):
     borrow_source_slot: int | None = None
     reference_slots: list[int] | None = None
     target_aspect: TargetAspectLiteral | None = None
-    generation_method: Literal['extend', 'ai'] | None = None
-    generation_methods: dict[str, Literal['extend', 'ai']] | None = None
+    generation_method: Literal['ai'] | None = None
+    generation_methods: dict[str, Literal['ai']] | None = None
     ai_mode: AIModeLiteral | None = None
     ai_modes: dict[str, AIModeLiteral] | None = None
     ai_model: SafeStr | None = None
-    prompt_style: Literal['extend', 'white', 'scene', 'auto'] | None = None
+    prompt_style: Literal['auto'] | None = None
     # Which model writes the brief when prompt_style is 'auto'.
     prompt_model: SafeStr | None = None
+    feedback: SafeStr | None = None
 
 
 class RetryRequest(BaseModel):
@@ -80,12 +81,14 @@ class RetryRequest(BaseModel):
     borrow_source_slot: int | None = None
     reference_slots: list[int] | None = None
     target_aspect: TargetAspectLiteral | None = None
-    generation_method: Literal['extend', 'ai'] | None = None
-    generation_methods: dict[str, Literal['extend', 'ai']] | None = None
+    generation_method: Literal['ai'] | None = None
+    generation_methods: dict[str, Literal['ai']] | None = None
     ai_mode: AIModeLiteral | None = None
     ai_modes: dict[str, AIModeLiteral] | None = None
     ai_model: SafeStr | None = None
-    prompt_style: Literal['extend', 'white', 'scene', 'auto'] | None = None
+    prompt_style: Literal['auto'] | None = None
+    prompt_model: SafeStr | None = None
+    feedback: SafeStr | None = None
 
 
 class HumanReviewRequest(BaseModel):
@@ -105,6 +108,10 @@ class WritebackRequestBody(BaseModel):
 class ReadbackRequestBody(BaseModel):
     candidate_id: SafeStr | None = None
     candidate_ids: list[SafeStr] | None = None
+
+
+class DirectWritebackRequestBody(ReadbackRequestBody):
+    model_config = ConfigDict(extra='forbid')
 
 
 class ReadbackUnlockRequestBody(BaseModel):
@@ -246,6 +253,7 @@ class WorkbenchItemOut(BaseModel):
     current_3_4_images: list[Any]
     slot_occupancy_known: bool = False
     shelf_status: str | None = None
+    video_status: str = 'unknown'
     status: str
     auto_retry_count: int
     max_auto_retries: int
@@ -344,6 +352,17 @@ class WritebackActionResponse(BaseModel):
     occupancy_note: str | None = None
     writeback: WritebackOut | None = None
     item: WorkbenchItemOut
+
+
+class DirectWritebackSkippedSlot(BaseModel):
+    slot_index: int
+    target_aspect: TargetAspectLiteral
+    candidate_id: str | None = None
+    reasons: tuple[str, ...]
+
+
+class DirectWritebackActionResponse(WritebackActionResponse):
+    skipped_slots: list[DirectWritebackSkippedSlot]
 
 
 class ReadbackUnlockResponse(BaseModel):

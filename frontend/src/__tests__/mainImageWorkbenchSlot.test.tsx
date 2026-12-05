@@ -211,7 +211,7 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
       '操作',
     ])
 
-    // 3:4 header tooltip matches official requirement verbatim
+    // 3:4 header tooltip matches the live-verified spec (1440x1920)
     const header34TipTrigger = within(headers[3]).getByRole('button')
     fireEvent.click(header34TipTrigger)
     expect(await screen.findByRole('tooltip')).toHaveTextContent(
@@ -529,9 +529,13 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(screen.getAllByText(/1_item-slot-901_1\.jpg/).length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText(/1_item-slot-901_2\.jpg/).length).toBeGreaterThanOrEqual(1)
 
-    // Manual fallback banner shows slot count to fill
     const fallbackBanner = screen.getByTestId('manual-fallback-banner')
-    expect(fallbackBanner).toHaveTextContent('本次需手动补齐 2 格')
+    expect(fallbackBanner).toHaveTextContent('可手动上传 2 格')
+    const open = vi.spyOn(main34Api, 'openChallenge').mockResolvedValue({ opened: true })
+    const write = vi.spyOn(main34Api, 'writeback')
+    fireEvent.click(within(fallbackBanner).getByRole('button', { name: '在本店浏览器完成验证' }))
+    await waitFor(() => expect(open).toHaveBeenCalledWith(store.id))
+    expect(write).not.toHaveBeenCalled()
     expect(within(fallbackBanner).getByText(/第 #1 格：1_item-slot-901_1\.jpg（对应第 1 张原图）/)).toBeInTheDocument()
   })
 
@@ -600,14 +604,14 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     // AI reject reason is displayed for slot #2
     expect(screen.getByText(/原有文字歪斜|文字糊了/)).toBeInTheDocument()
 
-    // Click 重做这一格 for slot #2 -> sends ONLY { slot_indices: [2] }
+    // Click 重做这一格 for slot #2 -> sends pure-AI options with slot_indices: [2]
     fireEvent.click(screen.getByTestId('retry-slot-btn-2'))
     await waitFor(() => {
       expect(retrySpy).toHaveBeenCalledWith('tb-slot', 'item-rej', {
         slot_indices: [2],
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
     })
 
@@ -713,22 +717,21 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(within(riskRow).getByTestId('slot-34-2-method')).toHaveTextContent('AI')
     expect(within(riskRow).getByTestId('slot-34-2-risk')).toHaveTextContent('文字多')
 
-    // 2. The AI selector is default & first, and defaults to preserving the original.
-    expect(screen.getByTestId('generation-method-select')).toHaveValue('ai')
-    expect(screen.getByTestId('ai-mode-select')).toHaveValue('outpaint')
-    expect(within(screen.getByTestId('prompt-style-group')).getAllByRole('button')).toHaveLength(3)
-    expect(screen.getByTestId('prompt-style-extend')).toBeInTheDocument()
-    expect(screen.getByTestId('prompt-style-white')).toBeInTheDocument()
-    expect(screen.getByTestId('prompt-style-scene')).toBeInTheDocument()
-    // 'auto' hands the brief to a vision model instead of a template.
-    expect(screen.getByTestId('prompt-style-auto')).toHaveTextContent('AI 自拟')
+    // 2. Toolbar removes extend/outpaint/template controls and always generates with pure AI + auto brief.
+    expect(screen.queryByTestId('generation-method-select')).toBeNull()
+    expect(screen.queryByTestId('ai-mode-select')).toBeNull()
+    expect(screen.queryByTestId('prompt-style-group')).toBeNull()
+    expect(screen.queryByTestId('prompt-style-auto')).toBeNull()
+    expect(screen.getByTestId('ai-model-select')).toBeInTheDocument()
+    expect(screen.getByTestId('review-model-select')).toBeInTheDocument()
+    expect(screen.getByTestId('refresh-models-btn')).toBeInTheDocument()
     const missingRow = screen.getByText('商品AI选择器测试').closest('tr')!
     fireEvent.click(within(missingRow).getByTestId('action-generate-btn'))
     await waitFor(() => {
       expect(genSpy).toHaveBeenCalledWith('tb-slot', 'item-ai-1', {
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
     })
 
@@ -764,7 +767,7 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(enDialog).toHaveTextContent('Original Text Altered')
   })
 
-  it('allows switching to extend generation and renders broken 404 qianniu slot as expired', async () => {
+  it('renders broken 404 qianniu slot as expired and dispatches pure AI generation', async () => {
     const store = makeStore({ id: 'tb-broken', name: 'TB Broken Store', platforms: ['taobao'] })
     const itemBroken = makeItem({
       id: 'item-broken-1',
@@ -821,12 +824,12 @@ describe('Main 3:4 Workbench Per-Slot Qianniu Alignment (M36)', () => {
     expect(within(row).getByTestId('slot-34-2-broken')).toHaveTextContent('图已失效')
     expect(within(row).getByTestId('slot-34-2')).toHaveTextContent('已失效')
 
-    fireEvent.change(screen.getByTestId('generation-method-select'), { target: { value: 'extend' } })
-    expect(screen.getByTestId('generation-method-select')).toHaveValue('extend')
     fireEvent.click(within(row).getByTestId('action-generate-btn'))
     await waitFor(() => {
       expect(genSpy).toHaveBeenCalledWith('tb-broken', 'item-broken-code', {
-        generation_method: 'extend',
+        generation_method: 'ai',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
     })
   })

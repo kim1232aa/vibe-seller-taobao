@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import time
 
@@ -35,7 +36,7 @@ from app.browser.ziniao_startup import (
     ZiniaoAccountConflictError,
     ensure_ziniao_for_account,
 )
-from app.config import AI_BOT_USER_ID, DEMO_MODE, WEB_BROWSER_SLUG
+from app.config import AI_BOT_USER_ID, DEMO_MODE, LOCALHOST, WEB_BROWSER_SLUG
 from app.database import async_session
 from app.env_options import Options
 from app.models.app_settings import AppSettings
@@ -56,6 +57,20 @@ logger = logging.getLogger(__name__)
 # "is the proxy alive?" probe would silently glue the demo agent into
 # whichever backend won the bind.
 _BASE_PROXY_PORT = 9322 if DEMO_MODE else 9222
+_MAX_PROXY_PORT_PROBES = 50
+
+
+def _is_port_available(port: int) -> bool:
+    """Return True if LOCALHOST:port accepts an exclusive TCP bind."""
+    if not 1 <= port <= 65535:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((LOCALHOST, port))
+            return True
+        except OSError:
+            return False
+
 
 # app_settings key holding the orchestrator web browser's proxy port,
 # so it survives server restarts (the store equivalent lives on
@@ -282,23 +297,42 @@ class BrowserManager(ExternalBrowserMixin):
     def _allocate_proxy_port(
         self, store_id: str, existing_port: int | None = None
     ) -> int:
-        """Get a unique proxy port for a store.
+        """Get a unique, bindable proxy port for a store.
 
         If the store already has a persisted proxy_port in the DB,
-        reuse it to survive server restarts.
+        reuse it when still free on LOCALHOST; otherwise probe ahead.
         """
-        if store_id in self._proxy_ports:
-            return self._proxy_ports[store_id]
-        if existing_port is not None:
+        used = {p for sid, p in self._proxy_ports.items() if sid != store_id}
+        cached = self._proxy_ports.get(store_id)
+        if cached is not None and (
+            store_id in self._active_sessions or _is_port_available(cached)
+        ):
+            return cached
+        self._proxy_ports.pop(store_id, None)
+        if (
+            existing_port is not None
+            and existing_port not in used
+            and _is_port_available(existing_port)
+        ):
             self._proxy_ports[store_id] = existing_port
             # Keep _next_proxy_port above any restored port
             if existing_port >= self._next_proxy_port:
                 self._next_proxy_port = existing_port + 1
             return existing_port
-        port = self._next_proxy_port
-        self._next_proxy_port += 1
-        self._proxy_ports[store_id] = port
-        return port
+        start = self._next_proxy_port
+        end = min(65536, start + _MAX_PROXY_PORT_PROBES)
+        candidates = [p for p in range(start, end) if p not in used]
+        for port in candidates:
+            if _is_port_available(port):
+                self._next_proxy_port = port + 1
+                self._proxy_ports[store_id] = port
+                return port
+        msg = (
+            f'next port {start} exceeds 65535'
+            if start >= 65536
+            else f'probed {len(candidates)} port(s) from {start}'
+        )
+        raise RuntimeError(f'No CDP proxy port free on {LOCALHOST} ({msg})')
 
     async def start_session(
         self, store: Store, db: AsyncSession
@@ -334,14 +368,47 @@ class BrowserManager(ExternalBrowserMixin):
         row = await db.get(AppSettings, 'browser_headless')
         return bool(row and row.value == 'true')
 
+    @staticmethod
+    async def _get_db_session(db: AsyncSession, store_id: str):
+        res = await db.execute(
+            select(BrowserSession).where(BrowserSession.store_id == store_id)
+        )
+        return res.scalar_one_or_none()
+
+    @staticmethod
+    async def _write_wrapper(
+        port: int, headless: bool, store: Store | None = None
+    ):
+        kw = {
+            'api_token': create_token(AI_BOT_USER_ID, 'ai_bot'),
+            'headless': headless,
+        }
+        if store is None:
+            await asyncio.to_thread(write_web_browser_use_wrapper, port, **kw)
+            return
+        await asyncio.to_thread(
+            write_browser_use_wrapper,
+            store.name,
+            store.browser_backend,
+            port,
+            store_id=store.id,
+            **kw,
+        )
+
+    async def _drop_stale_backend(self, store_id: str, label: str) -> None:
+        backend = self._backends.pop(store_id, None)
+        if backend is None:
+            return
+        try:
+            await backend.stop(BrowserSessionInfo())
+        except Exception as e:
+            logger.warning('Error stopping stale backend for %s: %s', label, e)
+
     async def _start_session_locked(
         self, store: Store, db: AsyncSession
     ) -> BrowserSession:
         # Check if session already exists and is running
-        result = await db.execute(
-            select(BrowserSession).where(BrowserSession.store_id == store.id)
-        )
-        session = result.scalar_one_or_none()
+        session = await self._get_db_session(db, store.id)
         if (
             session
             and session.status == 'running'
@@ -375,44 +442,21 @@ class BrowserManager(ExternalBrowserMixin):
                 # does a full restart.
                 self._active_sessions.pop(store.id, None)
                 self._ziniao_stores.pop(store.id, None)
-                if store.id in self._backends:
-                    try:
-                        await self._backends[store.id].stop(
-                            BrowserSessionInfo()
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            'Error stopping stale backend for %s: %s',
-                            store.name,
-                            e,
-                        )
-                    del self._backends[store.id]
+                await self._drop_stale_backend(store.id, store.name)
             else:
                 # CDP alive — just re-write wrapper
-                token = create_token(AI_BOT_USER_ID, 'ai_bot')
                 headless = await self._read_headless_setting(db)
-                await asyncio.to_thread(
-                    write_browser_use_wrapper,
-                    store.name,
-                    store.browser_backend,
-                    proxy_port,
-                    api_token=token,
-                    store_id=store.id,
-                    headless=headless,
-                )
+                await self._write_wrapper(proxy_port, headless, store)
                 return session
 
-        browser_config = (
-            json.loads(store.browser_config) if store.browser_config else {}
-        )
+        browser_config = json.loads(store.browser_config or '{}')
 
         # For ziniao stores with a linked account, inject creds
         if store.browser_backend == 'ziniao' and store.ziniao_account_id:
             self.refuse_other_ziniao_account(
                 store.ziniao_account_id, f'store "{store.name}"'
             )
-            account = await db.get(ZiniaoAccount, store.ziniao_account_id)
-            if account:
+            if account := await db.get(ZiniaoAccount, store.ziniao_account_id):
                 browser_config['company'] = account.company
                 browser_config['username'] = account.username
                 browser_config['password'] = decrypt_password(
@@ -448,11 +492,7 @@ class BrowserManager(ExternalBrowserMixin):
         # URLs) reads `headless` from this dict. Per-store override is
         # still respected — only inject if the store didn't set one.
         if 'headless' not in browser_config:
-            if os.environ.get('CI') == 'true':
-                browser_config['headless'] = True
-            else:
-                row = await db.get(AppSettings, 'browser_headless')
-                browser_config['headless'] = bool(row and row.value == 'true')
+            browser_config['headless'] = await self._read_headless_setting(db)
 
         browser_config['taobao_platforms'] = store_taobao_platforms(
             store.platforms
@@ -465,15 +505,8 @@ class BrowserManager(ExternalBrowserMixin):
         # else the agent's bare `browser-use` falls through PATH to the real
         # binary → the user's local Chrome. See docs/browser.md § Wrapper
         # safety.
-        token = create_token(AI_BOT_USER_ID, 'ai_bot')
-        await asyncio.to_thread(
-            write_browser_use_wrapper,
-            store.name,
-            store.browser_backend,
-            proxy_port,
-            api_token=token,
-            store_id=store.id,
-            headless=bool(browser_config.get('headless', False)),
+        await self._write_wrapper(
+            proxy_port, bool(browser_config.get('headless', False)), store
         )
 
         logger.info(
@@ -488,8 +521,9 @@ class BrowserManager(ExternalBrowserMixin):
             info = await start_backend_bounded(
                 backend, browser_config, store.name
             )
-        except RuntimeError:
+        except Exception:
             self._backends.pop(store.id, None)
+            self._proxy_ports.pop(store.id, None)
             raise
         self._active_sessions[store.id] = info
         self.detach_external_session(store.id)
@@ -504,24 +538,15 @@ class BrowserManager(ExternalBrowserMixin):
             self._ziniao_stores[store.id] = store.name
 
         now = datetime.now(UTC).isoformat()
-        if session:
-            session.cdp_port = info.cdp_port
-            session.chrome_pid = info.pid
-            session.proxy_port = proxy_port
-            session.status = 'running'
-            session.started_at = now
-            session.updated_at = now
-        else:
-            session = BrowserSession(
-                store_id=store.id,
-                cdp_port=info.cdp_port,
-                chrome_pid=info.pid,
-                proxy_port=proxy_port,
-                status='running',
-                started_at=now,
-                updated_at=now,
-            )
+        if not session:
+            session = BrowserSession(store_id=store.id)
             db.add(session)
+        session.cdp_port = info.cdp_port
+        session.chrome_pid = info.pid
+        session.proxy_port = proxy_port
+        session.status = 'running'
+        session.started_at = now
+        session.updated_at = now
 
         await db.commit()
         await db.refresh(session)
@@ -545,10 +570,8 @@ class BrowserManager(ExternalBrowserMixin):
         if ext_guard is not None:
             return ext_guard
         info = self._active_sessions.pop(store.id, None)
-        if info:
-            backend = self._backends.get(store.id)
-            if backend:
-                await backend.stop(info)
+        if info and (backend := self._backends.get(store.id)):
+            await backend.stop(info)
 
         # Clean up backend instance
         self._backends.pop(store.id, None)
@@ -564,11 +587,7 @@ class BrowserManager(ExternalBrowserMixin):
             remove_browser_use_wrapper, store.name, store.id
         )
 
-        result = await db.execute(
-            select(BrowserSession).where(BrowserSession.store_id == store.id)
-        )
-        session = result.scalar_one_or_none()
-        if session:
+        if session := await self._get_db_session(db, store.id):
             session.status = 'idle'
             session.cdp_port = None
             session.chrome_pid = None
@@ -589,29 +608,15 @@ class BrowserManager(ExternalBrowserMixin):
         """
         async with self._lock.hold('write_browser_config_for_store'):
             # Both backends need a proxy port for CDPMuxProxy.
-            result = await db.execute(
-                select(BrowserSession).where(
-                    BrowserSession.store_id == store.id
-                )
+            session = await self._get_db_session(db, store.id)
+            port = self._allocate_proxy_port(
+                store.id, session.proxy_port if session else None
             )
-            session = result.scalar_one_or_none()
-            existing_port = session.proxy_port if session else None
-            proxy_port = self._allocate_proxy_port(store.id, existing_port)
 
             # Generate a short-lived token so the wrapper's
             # auto-start curl can authenticate against the API.
-            token = create_token(AI_BOT_USER_ID, 'ai_bot')
             headless = await self._read_headless_setting(db)
-
-            await asyncio.to_thread(
-                write_browser_use_wrapper,
-                store.name,
-                store.browser_backend,
-                proxy_port,
-                api_token=token,
-                store_id=store.id,
-                headless=headless,
-            )
+            await self._write_wrapper(port, headless, store)
 
     async def _web_proxy_port(self, db: AsyncSession) -> int:
         """Allocate (and persist) the web browser's proxy port.
@@ -642,14 +647,8 @@ class BrowserManager(ExternalBrowserMixin):
         """
         async with self._lock.hold('write_web_browser_config'):
             proxy_port = await self._web_proxy_port(db)
-            token = create_token(AI_BOT_USER_ID, 'ai_bot')
             headless = await self._read_headless_setting(db)
-            await asyncio.to_thread(
-                write_web_browser_use_wrapper,
-                proxy_port,
-                api_token=token,
-                headless=headless,
-            )
+            await self._write_wrapper(proxy_port, headless)
 
     async def write_task_browser_config(
         self, store: Store | None, db: AsyncSession
@@ -683,17 +682,11 @@ class BrowserManager(ExternalBrowserMixin):
             ):
                 return  # already up
             # Tear down any stale backend before a fresh launch.
-            if WEB_BROWSER_SLUG in self._backends:
-                try:
-                    await self._backends[WEB_BROWSER_SLUG].stop(
-                        BrowserSessionInfo()
-                    )
-                except Exception as e:
-                    logger.warning('Error stopping stale web backend: %s', e)
-                del self._backends[WEB_BROWSER_SLUG]
-                self._active_sessions.pop(WEB_BROWSER_SLUG, None)
+            await self._drop_stale_backend(WEB_BROWSER_SLUG, 'web')
+            self._active_sessions.pop(WEB_BROWSER_SLUG, None)
 
             headless = await self._read_headless_setting(db)
+            await self._write_wrapper(proxy_port, headless)
             browser_config = {
                 'proxy_port': proxy_port,
                 'store_slug': WEB_BROWSER_SLUG,
@@ -701,7 +694,12 @@ class BrowserManager(ExternalBrowserMixin):
             }
             backend = self._get_backend(WEB_BROWSER_SLUG, 'chrome')
             logger.info('Starting orchestrator web browser (chrome)')
-            info = await backend.start(browser_config)
+            try:
+                info = await backend.start(browser_config)
+            except Exception:
+                self._backends.pop(WEB_BROWSER_SLUG, None)
+                self._proxy_ports.pop(WEB_BROWSER_SLUG, None)
+                raise
             self._active_sessions[WEB_BROWSER_SLUG] = info
 
     def refuse_other_ziniao_account(self, account_id: str, who: str) -> None:
@@ -778,8 +776,7 @@ class BrowserManager(ExternalBrowserMixin):
         return getattr(info, 'context', None) if info else None
 
     def get_cdp_port(self, store_id: str) -> int | None:
-        info = self._active_sessions.get(store_id)
-        if info is not None:
+        if info := self._active_sessions.get(store_id):
             return info.cdp_port
         return self._get_external_cdp_port(store_id)
 
@@ -790,8 +787,7 @@ class BrowserManager(ExternalBrowserMixin):
 
     async def open_keepalive_tab(self, store_id: str, url: str):
         """Open a keepalive probe tab on a running store backend."""
-        b = self._backends.get(store_id)
-        fn = getattr(b, 'open_keepalive_tab', None)
+        fn = getattr(self._backends.get(store_id), 'open_keepalive_tab', None)
         if store_id in self._active_sessions and callable(fn):
             return await fn(url)
         return None

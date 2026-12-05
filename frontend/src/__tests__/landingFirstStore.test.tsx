@@ -10,10 +10,21 @@
  * pin the jump, the replace semantics and the race.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { act, fireEvent, screen } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { bootApp } from '../test/appHarness'
 import { makeStore } from '../test/factories'
 import { resolveLanding } from '../lib/landing'
+
+// The sidebar is the assistant shell: stores live in the
+// #assistant-store <select> (no per-store button), the selected store
+// is marked on the select's value, and Sign Out sits inside the
+// account <details>. These helpers keep the old business assertions
+// (URL, no cross-store fetch, replace-not-push, race) on the new
+// controls.
+const storeSelect = () => screen.getByRole('combobox', { name: /current store/i }) as HTMLSelectElement
+const chooseStore = async (id: string) => {
+  await act(async () => { fireEvent.change(storeSelect(), { target: { value: id } }) })
+}
 
 vi.mock('../lib/telemetry', () => ({
   sendEvent: vi.fn(), lengthBucket: () => 'small', ageBucket: () => 'new',
@@ -38,11 +49,10 @@ describe('landing on "/"', () => {
     const crossStoreFetches = fetchMock.mock.calls
       .filter(([u]) => String(u).includes('store_id=__none__')).length
     expect(crossStoreFetches).toBe(0)
-    // Sidebar: store A carries the selection highlight, All Stores not.
-    expect(screen.getByRole('button', { name: /demo a/i }).className)
-      .toContain('bg-indigo-50')
-    expect(screen.getByRole('button', { name: /all stores/i }).className)
-      .not.toContain('bg-indigo-50')
+    // Sidebar: the store select holds store A; the home header is that
+    // store, not the All Stores list.
+    expect(storeSelect().value).toBe('store-a')
+    expect(screen.getByText(/current store · demo a/i)).toBeInTheDocument()
   })
 
   it('replaces "/" — Back does not return to it and bounce again', async () => {
@@ -82,11 +92,31 @@ describe('landing on "/"', () => {
         ? new Promise(res => { release = () => res(ok(STORES)) })
         : undefined),
     })
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /all stores/i })) })
+    // The store select still has no value (All Stores option exists, not chosen).
+    await chooseStore('')
     expect(router.state.location.pathname).toBe('/tasks')
     await act(async () => { release(); await new Promise(r => setTimeout(r, 0)) })
     // The late store list must not override the explicit nav.
     expect(router.state.location.pathname).toBe('/tasks')
+  })
+
+  it('on mobile, choosing a store consumes the drawer entry and Back returns to the previous store', async () => {
+    const matchMedia = window.matchMedia.bind(window)
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      ...matchMedia(media), matches: media === '(max-width: 767px)',
+    }))
+    window.history.pushState({}, '', '/stores/store-a')
+    await bootApp({ route: withStores, guideSeen: true })
+    const lenBefore = window.history.length
+    fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
+    await chooseStore('store-b')
+    await waitFor(() => expect(window.location.pathname).toBe('/stores/store-b'))
+    expect(window.history.length).toBe(lenBefore + 1)
+    expect(storeSelect().value).toBe('store-b')
+
+    window.history.back()
+    await waitFor(() => expect(window.location.pathname).toBe('/stores/store-a'))
+    expect(storeSelect().value).toBe('store-a')
   })
 
   it('a deep link to a settings tab stays there with stores present', async () => {
@@ -109,7 +139,9 @@ describe('landing on "/"', () => {
               : undefined,
     })
     expect(router.state.location.pathname).toBe('/stores/store-a')
-    await act(async () => { fireEvent.click(screen.getByTitle('Sign Out')) })
+    // Sign Out lives in the account <details> in the assistant footer.
+    await act(async () => { fireEvent.click(document.querySelector('summary.assistant-account')!) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /sign out/i })) })
     fireEvent.change(screen.getByPlaceholderText('Username or email'), { target: { value: 'admin' } })
     fireEvent.change(screen.getByPlaceholderText('Enter your password'), { target: { value: 'pw' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /sign in/i })) })
@@ -118,9 +150,7 @@ describe('landing on "/"', () => {
     // Not just the URL: the screen must agree — the store is selected
     // (the loadedScopeRef guard must not skip the re-selection after the
     // session was dropped, or the header stays on All Stores).
-    expect(screen.getByRole('button', { name: /demo a/i }).className)
-      .toContain('bg-indigo-50')
-    expect(screen.getByRole('heading', { name: 'Demo A' })).toBeInTheDocument()
+    expect(screen.getByText(/current store · demo a/i)).toBeInTheDocument()
   })
 })
 

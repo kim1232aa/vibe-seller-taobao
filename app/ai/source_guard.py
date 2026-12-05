@@ -23,6 +23,9 @@ query, so those files (``app.email.access.readable_mailbox_files``) read
 normally and every other mailbox's stays refused. Paths are compared as
 written, not resolved, so a symlinked skill copy that happens to point
 into the package still reads normally.
+
+Windows spells one path several ways (either slash, any case, Git Bash's
+``/c/...``), so all of them are matched there.
 """
 
 import os
@@ -39,7 +42,9 @@ SOURCE_DIRS = (_APP_DIR,) + (
 )
 PROTECTED_DIRS = SOURCE_DIRS + (DATA_DIR,)
 
-_HOME = str(Path.home())
+_HOME = Path.home().as_posix()
+_WINDOWS = os.sep == '\\'
+_PATH_FLAGS = re.IGNORECASE if _WINDOWS else 0
 
 # Running from a source checkout, the checkout ROOT is protected too, not
 # only its ``app``/``tests``: observed in CI, an agent read the checkout
@@ -58,24 +63,46 @@ _ROOT = (
 _VENV = _CHECKOUT / '.venv'
 
 
+# Windows takes either separator, doubled too in a quoted shell string.
+_SEP = r'[/\\]+' if _WINDOWS else '/'
+_END = r"""(?=$|[\s'";|&)]|""" + _SEP + ')'
+
+
+def _pattern(spelling: str) -> str:
+    return _SEP.join(re.escape(part) for part in spelling.split('/'))
+
+
 def _spellings(d: Path) -> tuple[str, ...]:
-    s = str(d)
-    return (s, '~' + s[len(_HOME) :]) if s.startswith(_HOME + os.sep) else (s,)
+    s = d.as_posix()
+    spellings = [s]
+    if s.startswith(_HOME + '/'):
+        spellings.append('~' + s[len(_HOME) :])
+    if _WINDOWS and d.drive.endswith(':'):
+        spellings.append(f'/{d.drive[0]}{s[2:]}')
+    return tuple(spellings)
 
 
 # A protected path in a shell command, ending at a path boundary — so
 # ``…/app`` is caught but ``…/apple`` is not.
 _PROTECTED_IN_CMD = re.compile(
     '(?:'
-    + '|'.join(re.escape(s) for d in PROTECTED_DIRS for s in _spellings(d))
-    + r""")(?=$|[/\s'";|&)])"""
+    + '|'.join(_pattern(s) for d in PROTECTED_DIRS for s in _spellings(d))
+    + ')'
+    + _END,
+    _PATH_FLAGS,
 )
 
 _ROOT_IN_CMD = (
     re.compile(
         '(?:'
-        + '|'.join(re.escape(s) for s in _spellings(_ROOT))
-        + r""")(?!/\.venv(?=$|[/\s'";|&)]))(?=$|[/\s'";|&)])"""
+        + '|'.join(_pattern(s) for s in _spellings(_ROOT))
+        + ')(?!'
+        + _SEP
+        + r'\.venv'
+        + _END
+        + ')'
+        + _END,
+        _PATH_FLAGS,
     )
     if _ROOT
     else None
@@ -98,9 +125,17 @@ _DENY = (
 )
 
 
+def _native(path: str) -> str:
+    p = os.path.expanduser(path)
+    if _WINDOWS:
+        p = re.sub(r'^[/\\]([a-zA-Z])(?=[/\\]|$)', r'\1:', p)
+    return os.path.normcase(os.path.normpath(p))
+
+
 def _under(path: str, dirs: tuple[Path, ...]) -> bool:
-    p = os.path.normpath(os.path.expanduser(path))
-    return any(p == str(d) or p.startswith(str(d) + os.sep) for d in dirs)
+    p = _native(path)
+    bases = (os.path.normcase(str(d)) for d in dirs)
+    return any(p == b or p.startswith(b + os.sep) for b in bases)
 
 
 def is_data_deny(reason: str) -> bool:
@@ -120,7 +155,12 @@ def _without(cmd: str, readable: tuple[str, ...]) -> str:
     """
     for path in readable:
         for spelling in _spellings(Path(path)):
-            cmd = re.sub(re.escape(spelling) + r'(?!/\.\.)', '<mailbox>', cmd)
+            cmd = re.sub(
+                _pattern(spelling) + '(?!' + _SEP + r'\.\.)',
+                '<mailbox>',
+                cmd,
+                flags=_PATH_FLAGS,
+            )
     return cmd
 
 

@@ -1,0 +1,21 @@
+"""Taobao 7-slot detail-page studio package."""
+
+from __future__ import annotations
+
+from app.detail_studio.spec import (
+    DETAIL_STAGE_DEFS,
+    DETAIL_STUDIO_ALLOWED_WIDTHS,
+    DETAIL_STUDIO_ASPECT_RATIOS,
+    DETAIL_STUDIO_DEFAULT_ASPECT,
+    DETAIL_STUDIO_DEFAULT_MAX_BYTES,
+    DETAIL_STUDIO_DEFAULT_WIDTH_PX,
+)
+
+__all__ = [
+    'DETAIL_STAGE_DEFS',
+    'DETAIL_STUDIO_ALLOWED_WIDTHS',
+    'DETAIL_STUDIO_ASPECT_RATIOS',
+    'DETAIL_STUDIO_DEFAULT_ASPECT',
+    'DETAIL_STUDIO_DEFAULT_MAX_BYTES',
+    'DETAIL_STUDIO_DEFAULT_WIDTH_PX',
+]

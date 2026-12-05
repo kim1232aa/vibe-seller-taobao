@@ -2,6 +2,10 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import enTranslation from './locales/en/translation.json';
 import zhTranslation from './locales/zh/translation.json';
+import enWorkbenches from './locales/en/seller-workbenches.json';
+import zhWorkbenches from './locales/zh/seller-workbenches.json';
+import enGallery from '../components/imageLibrary/i18n.en.json';
+import zhGallery from '../components/imageLibrary/i18n.zh.json';
 
 // Mainland-China OS time zones. `PRC` is what some Windows builds
 // report instead of Asia/Shanghai.
@@ -63,12 +67,8 @@ const getInitialLanguage = (): 'en' | 'zh' => {
 };
 
 const resources = {
-  en: {
-    translation: enTranslation,
-  },
-  zh: {
-    translation: zhTranslation,
-  },
+  en: { translation: { ...enTranslation, ...enWorkbenches, ...enGallery } },
+  zh: { translation: { ...zhTranslation, ...zhWorkbenches, ...zhGallery } },
 };
 
 i18n

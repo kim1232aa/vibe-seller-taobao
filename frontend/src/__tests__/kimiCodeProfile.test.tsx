@@ -6,7 +6,15 @@ import enTranslation from '../i18n/locales/en/translation.json'
 import zhTranslation from '../i18n/locales/zh/translation.json'
 
 vi.mock('../api', () => ({
-  api: { post: vi.fn(), get: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  // Panels on the AI tab load their own settings through api.get; the double
+  // must answer with a promise so those panels mount without crashing.
+  api: {
+    post: vi.fn(),
+    get: vi.fn().mockResolvedValue({}),
+    put: vi.fn(),
+    patch: vi.fn(),
+    del: vi.fn(),
+  },
   AUTH_EXPIRED_EVENT: 'auth:expired',
 }))
 

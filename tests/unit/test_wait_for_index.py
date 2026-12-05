@@ -6,6 +6,7 @@ grepped the simple page for the bare version, and the page already said
 """
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,6 +33,23 @@ REAL_031 = (
 )
 
 
+# Git Bash keeps curl under /mingw64 or /ucrt64.
+_PATH = '/usr/bin:/bin:/mingw64/bin:/ucrt64/bin'
+
+
+def _env(**values: str) -> dict[str, str]:
+    env = {'PATH': _PATH, **values}
+    if os.name == 'nt':  # Windows opens no socket without it
+        env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+    return env
+
+
+def _shell_dir(path: Path) -> str:
+    """A PATH entry the shell can split on ``:``."""
+    posix = path.as_posix()
+    return f'/{path.drive[0]}{posix[2:]}' if path.drive else posix
+
+
 def _wait(tmp_path, page, version='0.3.1'):
     index = tmp_path / 'index.html'
     index.write_text(f'<html><body>\n{page}</body></html>\n')
@@ -39,7 +57,7 @@ def _wait(tmp_path, page, version='0.3.1'):
     assert bash
     return subprocess.run(
         [bash, str(SCRIPT), index.as_uri(), version],
-        env={'PATH': '/usr/bin:/bin', 'WAIT_TRIES': '1'},
+        env=_env(WAIT_TRIES='1'),
         capture_output=True,
         text=True,
         timeout=30,
@@ -96,7 +114,7 @@ def _wait_http(server, version='0.3.1'):
             f'http://127.0.0.1:{server.server_address[1]}/simple/vibe-seller/',
             version,
         ],
-        env={'PATH': '/usr/bin:/bin', 'WAIT_TRIES': '1', 'NO_PROXY': '*'},
+        env=_env(WAIT_TRIES='1', NO_PROXY='*'),
         capture_output=True,
         text=True,
         timeout=30,
@@ -134,7 +152,7 @@ def _fake_uv(tmp_path, script: str) -> Path:
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     uv = bin_dir / 'uv'
-    uv.write_text('#!/bin/bash\n' + script)
+    uv.write_bytes(('#!/bin/bash\n' + script).encode())
     uv.chmod(0o755)
     return bin_dir
 
@@ -145,12 +163,12 @@ def _wait_with_uv(tmp_path, page, uv_script, tries, stable='2'):
     bin_dir = _fake_uv(tmp_path, uv_script)
     return subprocess.run(
         [shutil.which('bash'), str(SCRIPT), index.as_uri(), '0.3.1'],
-        env={
-            'PATH': f'{bin_dir}:/usr/bin:/bin',
-            'WAIT_TRIES': tries,
-            'WAIT_STABLE': stable,
-            'FAKE_STATE': str(tmp_path / 'state'),
-        },
+        env=_env(
+            PATH=f'{_shell_dir(bin_dir)}:{_PATH}',
+            WAIT_TRIES=tries,
+            WAIT_STABLE=stable,
+            FAKE_STATE=(tmp_path / 'state').as_posix(),
+        ),
         capture_output=True,
         text=True,
         timeout=60,

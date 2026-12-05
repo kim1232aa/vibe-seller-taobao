@@ -1,23 +1,34 @@
 import type React from 'react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { CandidateOut, Main34Item } from '../../types'
+import type { Main34Item } from '../../types'
+import { MAIN_34_REJECT_SUGGESTIONS, RejectSuggestionChips } from './rejectSuggestions'
 import {
   formatBytes,
   formatCandidateFilename,
+  formatGenerationNoteSummary,
   getCheckCategoryMeta,
   hasCandidateRisk,
   resolveItemSlots,
 } from './statusConfig'
 import { toInlinePreviewUrl } from './slotUploadHelpers'
+import { canApproveCandidate as canApprove, canOverrideCandidate as canOverrideAiReject, canRegenerateSlot, hasValidOverride, localizeReviewReason, needsAiReview, reviewProgress } from './workbenchGuidance'
 
 export interface HumanReviewModalProps {
   reviewItem: Main34Item
   initialSlotIndex?: number
   onClose: () => void
   onSubmit: (decision: 'approve' | 'reject', candidateIds: string[]) => Promise<void> | void
+  onOverrideAiReject?: (candidateIds: string[]) => Promise<void> | void
+  onResumeAiReview?: (item: Main34Item, candidateId: string) => Promise<void> | void
+  reviewError?: string
+  writebackBlocker?: string
   onWriteback?: (item: Main34Item) => void
-  onRetrySlot?: (item: Main34Item, slotIndex: number) => void
+  onRetrySlot?: (
+    item: Main34Item,
+    slotIndex: number,
+    options?: { feedback?: string },
+  ) => void
   onOpenLightbox?: (item: Main34Item, slotIndex: number) => void
   humanChecks: { check1: boolean; check2: boolean; check3: boolean }
   setHumanChecks: React.Dispatch<React.SetStateAction<{ check1: boolean; check2: boolean; check3: boolean }>>
@@ -26,17 +37,15 @@ export interface HumanReviewModalProps {
   submittingReview: boolean
 }
 
-function canApprove(candidate: CandidateOut): boolean {
-  const verdict = candidate.ai_review?.verdict
-  const aiGenerated = candidate.generation_method === 'ai' || (!candidate.generation_method && /_ai\.[^./]+$/i.test(candidate.image_path))
-  return aiGenerated ? verdict === 'pass' || verdict === 'needs_human' : verdict !== 'reject'
-}
-
 export function HumanReviewModal({
   reviewItem,
   initialSlotIndex,
   onClose,
   onSubmit,
+  onOverrideAiReject,
+  onResumeAiReview,
+  reviewError,
+  writebackBlocker,
   onWriteback,
   onRetrySlot,
   onOpenLightbox,
@@ -86,10 +95,18 @@ export function HumanReviewModal({
     ...squareSlots.map(s => s.squareCandidate!),
   ]
   const approvable = currentCandidates.filter(canApprove)
-  const remainingUnapprovedIds = approvable.filter(c => !c.human_review?.decision).map(c => c.candidate_id)
-  const selectableIds = approvable.filter(c => selectedCandIds.has(c.candidate_id)).map(c => c.candidate_id)
-  const canRecheck = reviewItem.status === 'pending_human_review' && currentCandidates.length > 0 &&
+  const overridableRejectedIds = currentCandidates
+    .filter(c => !canApprove(c) && canOverrideAiReject(c))
+    .map(c => c.candidate_id)
+  const canUseNormalReview = reviewItem.status === 'pending_human_review' || reviewItem.status === 'pending_writeback'
+  const remainingUnapprovedIds = canUseNormalReview ? approvable.filter(c => !c.human_review?.decision).map(c => c.candidate_id) : []
+  const selectableIds = canUseNormalReview ? approvable.filter(c => selectedCandIds.has(c.candidate_id) && !hasValidOverride(c)).map(c => c.candidate_id) : []
+  const canApproveAll = remainingUnapprovedIds.length > 0 || (Boolean(onOverrideAiReject) && overridableRejectedIds.length > 0)
+  const canRecheck = reviewItem.status === 'pending_human_review' && currentCandidates.some(c => !hasValidOverride(c)) &&
     currentCandidates.every(c => c.human_review?.decision === 'approve' && canApprove(c))
+  const hasReviewStatus = reviewItem.status === 'pending_human_review' || reviewItem.status === 'ai_rejected'
+  const progress = hasReviewStatus ? reviewProgress(reviewItem, t) : null
+  const canRetryActive = canRegenerateSlot(reviewItem) && Boolean(activeSlot.sourceUrl || activeSlot.referenceSlotIndex)
 
   const toggleCandidateSelect = (candidateId: string) => {
     setSelectedCandIds(prev => {
@@ -189,6 +206,9 @@ export function HumanReviewModal({
     activeSlot.width && activeSlot.height ? `${activeSlot.width}×${activeSlot.height}` : null
   const checks = aiReview?.vision?.checks ?? []
   const reasons = aiReview?.reasons?.length ? aiReview.reasons : aiReview?.vision?.reasons ?? []
+  const complianceIssues = (aiReview?.vision?.compliance_issues ?? [])
+    .map(issue => String(issue).trim())
+    .filter(Boolean)
 
   return (
     <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
@@ -225,7 +245,7 @@ export function HumanReviewModal({
           <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-800 text-[11px] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium">
               <span>ℹ</span>
-              <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐尺寸 1440×1920，至多上传 5 张；文件大小 ≤ 20MB，最小 750×1000')}</span>
+              <span>{t('mainImageWorkbench.humanReview.constraintOfficial', '官方规格：宽高比 3:4，推荐 1440×1920，最低 750×1000，至多上传 5 张；文件大小 ≤ 20MB')}</span>
             </div>
             {!isReadOnly && (isReadyToWriteback || remainingUnapprovedIds.length > 0) && (
               <span
@@ -244,6 +264,11 @@ export function HumanReviewModal({
               </span>
             )}
           </div>
+
+          {reviewError && <p role="alert" className="rounded border border-rose-200 bg-rose-50 p-2 text-rose-800">{reviewError}</p>}
+          {progress?.message && <p className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">{progress.message}</p>}
+          {!isReadOnly && !hasReviewStatus && !canUseNormalReview && <p className="text-amber-800">{t('mainImageWorkbench.guidance.reviewAfterState')}</p>}
+          {writebackBlocker && <p className="text-amber-800">{writebackBlocker}</p>}
 
           {/* Slot Switcher (#1 ~ #5) */}
           <div className="space-y-1.5">
@@ -268,14 +293,14 @@ export function HumanReviewModal({
                       <span className="font-semibold text-[11px] text-gray-800">
                         #{slot.slotIndex}
                       </span>
-                      {!isReadOnly && slot.state === 'candidate' && candId
-                        && slot.candidate && canApprove(slot.candidate) && (
+                      {canUseNormalReview && slot.state === 'candidate' && candId
+                        && slot.candidate && canApprove(slot.candidate) && !hasValidOverride(slot.candidate) && (
                         <input
                           type="checkbox"
                           data-testid={`review-slot-check-${slot.slotIndex}`}
                           checked={selectedCandIds.has(candId)}
                           onChange={() => toggleCandidateSelect(candId)}
-                          aria-label={`选择第 ${slot.slotIndex} 格`}
+                          aria-label={t('mainImageWorkbench.guidance.selectSlot', { index: slot.slotIndex })}
                           className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
                         />
                       )}
@@ -284,7 +309,8 @@ export function HumanReviewModal({
                       type="button"
                       data-testid={`review-slot-tab-${slot.slotIndex}`}
                       onClick={() => setActiveSlotIndex(slot.slotIndex)}
-                      className="w-full text-left space-y-1 focus:outline-none"
+                      aria-pressed={isActive}
+                      className="w-full text-left space-y-1 focus-visible:outline-2 focus-visible:outline-indigo-600"
                     >
                       <div className="w-full aspect-[3/4] rounded overflow-hidden border border-gray-200 bg-gray-100 flex items-center justify-center">
                         {slot.displayUrl ? (
@@ -326,6 +352,22 @@ export function HumanReviewModal({
                     <span>{cand.human_review?.decision === 'approve' ? t('mainImageWorkbench.table.slotApproved')
                       : cand.human_review?.decision === 'reject' ? t('mainImageWorkbench.table.slotRejected')
                       : slot.squareCandidate?.ai_review?.verdict === 'reject' ? t('mainImageWorkbench.table.slotAiReject') : null}</span>
+                    {hasReviewStatus && onResumeAiReview && needsAiReview(cand) && (
+                      <button type="button" disabled={submittingReview} onClick={() => void onResumeAiReview(reviewItem, cand.candidate_id)}
+                        className="block rounded border px-2 py-1 text-indigo-700 disabled:opacity-50">
+                        {t(submittingReview ? 'mainImageWorkbench.guidance.reviewingNow' : 'mainImageWorkbench.guidance.resumeAiReview')}
+                      </button>
+                    )}
+                    {!isReadOnly && onOverrideAiReject && slot.squareCandidate?.ai_review?.verdict === 'reject' && canOverrideAiReject(cand) && cand.human_review?.decision !== 'approve' && (
+                      <button
+                        type="button"
+                        disabled={submittingReview}
+                        onClick={() => void onOverrideAiReject([cand.candidate_id])}
+                        className="block px-2 py-0.5 text-[11px] font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {t('mainImageWorkbench.humanReview.overrideAiReject', '人工放行（忽略 AI 驳回）')}
+                      </button>
+                    )}
                   </div>
                 )
               })}
@@ -463,7 +505,18 @@ export function HumanReviewModal({
               {hasCandidateRisk(activeCandidate?.risk) && (
                 <div className="p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
                   {t('mainImageWorkbench.humanReview.riskWarning', {
-                    risk: activeCandidate!.risk,
+                    risk: activeCandidate!.risk!
+                      .split(',')
+                      .map(part => part.trim())
+                      .filter(part => part && part !== 'none')
+                      .map(part =>
+                        part === 'text_heavy'
+                          ? t('mainImageWorkbench.humanReview.riskTextHeavy', '文字多')
+                          : part === 'full_image_text_distortion'
+                            ? t('mainImageWorkbench.humanReview.riskFullImageText', '整图文字风险')
+                            : part,
+                      )
+                      .join('、'),
                     defaultValue: `风险提示：${activeCandidate!.risk}`,
                   })}
                 </div>
@@ -474,17 +527,34 @@ export function HumanReviewModal({
                   <span className="font-medium">
                     {t('mainImageWorkbench.humanReview.generationNoteLabel', '生成说明：')}
                   </span>
-                  {activeCandidate.generation_note}
+                  {formatGenerationNoteSummary(activeCandidate.generation_note)}
                 </div>
               )}
 
-              {/* Per-slot inline Approve / Reject */}
-              {!isReadOnly && activeCandidate && (
+              {/* Per-slot inline Approve / Override / Reject / Feedback-Redo */}
+              {!isReadOnly && activeCandidate && activeSlot.state === 'candidate' && (
                 <div className="flex items-center gap-2 pt-1 flex-wrap">
+                  {hasReviewStatus && onResumeAiReview && needsAiReview(activeCandidate) && (
+                    <button type="button" disabled={submittingReview} onClick={() => void onResumeAiReview(reviewItem, activeCandidate.candidate_id)}
+                      className="rounded border border-indigo-300 px-3 py-1.5 text-indigo-700 disabled:opacity-50">
+                      {t(submittingReview ? 'mainImageWorkbench.guidance.reviewingNow' : 'mainImageWorkbench.guidance.resumeAiReview')}
+                    </button>
+                  )}
+                  {onOverrideAiReject && verdict === 'reject' && !hasValidOverride(activeCandidate) && canOverrideAiReject(activeCandidate) && (
+                    <button
+                      type="button"
+                      data-testid="slot-override-ai-reject-btn"
+                      disabled={submittingReview}
+                      onClick={() => void onOverrideAiReject([activeCandidate.candidate_id])}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {t('mainImageWorkbench.humanReview.overrideAiReject', '人工放行（忽略 AI 驳回）')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="slot-approve-btn"
-                    disabled={submittingReview || !canApprove(activeCandidate)}
+                    disabled={submittingReview || !canUseNormalReview || !canApprove(activeCandidate) || hasValidOverride(activeCandidate)}
                     onClick={() => submitAndAdvance('approve', [activeCandidate.candidate_id])}
                     className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50"
                   >
@@ -493,23 +563,31 @@ export function HumanReviewModal({
                   <button
                     type="button"
                     data-testid="slot-reject-btn"
-                    disabled={submittingReview}
+                    disabled={submittingReview || reviewItem.status !== 'pending_human_review' || verdict === 'reject'}
                     onClick={() => submitAndAdvance('reject', [activeCandidate.candidate_id])}
                     className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
                   >
                     {t('mainImageWorkbench.humanReview.rejectThisSlot', '退回这张')}
                   </button>
-                  {activeSlot.isRejected && onRetrySlot && (
+                  {onRetrySlot && (
                     <button
                       type="button"
-                      disabled={submittingReview || !(activeSlot.sourceUrl || activeSlot.referenceSlotIndex)}
-                      onClick={() => onRetrySlot(reviewItem, activeSlotIndex)}
+                      data-testid="slot-feedback-retry-btn"
+                      disabled={submittingReview || !canRetryActive}
+                      onClick={() => onRetrySlot(reviewItem, activeSlotIndex, rejectNote.trim() ? { feedback: rejectNote.trim() } : undefined)}
                       className="px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-50"
                     >
-                      {t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
+                      {rejectNote.trim()
+                        ? t('mainImageWorkbench.actions.regenerateSlotWithFeedback', '按意见重做这一格')
+                        : t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
                     </button>
                   )}
                 </div>
+              )}
+              {!isReadOnly && activeCandidate && activeSlot.state === 'candidate' && onRetrySlot && !canRetryActive && (
+                <p className="text-amber-800">{t(canRegenerateSlot(reviewItem)
+                  ? 'mainImageWorkbench.guidance.redoNoReference'
+                  : 'mainImageWorkbench.guidance.editAfterState')}</p>
               )}
             </div>
           </div>
@@ -536,7 +614,9 @@ export function HumanReviewModal({
                     ? t('mainImageWorkbench.humanReview.aiReviewRejected', 'AI 审核：未通过')
                     : verdict === 'needs_human'
                       ? t('mainImageWorkbench.humanReview.aiReviewNeedsHuman', 'AI 审核：需要人工检查')
-                      : t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
+                      : activeCandidate && needsAiReview(activeCandidate)
+                        ? t('mainImageWorkbench.guidance.aiReviewMissingTitle')
+                        : t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
               </span>
             </div>
 
@@ -555,7 +635,7 @@ export function HumanReviewModal({
                         </span>
                       )}
                       <span>{t(`mainImageWorkbench.visionChecks.${chk.key}`, chk.key)}</span>
-                      {chk.reason && <span className="text-gray-600 text-[11px]">({chk.reason})</span>}
+                      {chk.reason && <span className="text-gray-600 text-[11px]">({localizeReviewReason(chk.reason, t)})</span>}
                     </li>
                   )
                 })}
@@ -563,12 +643,24 @@ export function HumanReviewModal({
             ) : reasons.length > 0 ? (
               <ul className="space-y-1 list-disc list-inside">
                 {reasons.map((r, idx) => (
-                  <li key={idx}>{r}</li>
+                  <li key={idx}>{localizeReviewReason(r, t)}</li>
                 ))}
               </ul>
-            ) : (
+            ) : complianceIssues.length === 0 ? (
               <div className="text-purple-700 italic text-[11px]">
-                {t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
+                {activeCandidate && needsAiReview(activeCandidate)
+                  ? t('mainImageWorkbench.guidance.resumeAiReviewHint')
+                  : t('mainImageWorkbench.humanReview.aiReviewEmpty', '未执行 AI 审核，需人工核对')}
+              </div>
+            ) : null}
+
+            {complianceIssues.length > 0 && (
+              <div
+                data-testid="ai-compliance-issues"
+                className="mt-2 p-2 rounded bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-medium break-words"
+              >
+                <span>{t('mainImageWorkbench.humanReview.complianceIssuesLabel', '合规/安全提示：')}</span>
+                <span>{complianceIssues.join('；')}</span>
               </div>
             )}
           </div>
@@ -609,11 +701,18 @@ export function HumanReviewModal({
 
           {/* Reject Feedback Note */}
           {!isReadOnly && (
-            <div>
-              <label className="block font-medium text-gray-700 mb-1">
+            <div className="space-y-1.5">
+              <label className="block font-medium text-gray-700">
                 {t('mainImageWorkbench.humanReview.rejectPromptTitle', '退回重做意见')}
               </label>
+              <RejectSuggestionChips
+                suggestions={MAIN_34_REJECT_SUGGESTIONS}
+                value={rejectNote}
+                onChange={setRejectNote}
+                testIdPrefix="human-review-reject-chip"
+              />
               <textarea
+                data-testid="human-review-reject-note"
                 value={rejectNote}
                 onChange={e => setRejectNote(e.target.value)}
                 placeholder={t('mainImageWorkbench.humanReview.rejectPlaceholder', '请写明需要调整的细节（如：背景过暗、商品边缘毛糙、文字有误）')}
@@ -631,7 +730,7 @@ export function HumanReviewModal({
                 <button
                   type="button"
                   onClick={() => submitAndAdvance('reject', selectableIds)}
-                  disabled={submittingReview || selectableIds.length === 0}
+                  disabled={submittingReview || reviewItem.status !== 'pending_human_review' || selectableIds.length === 0}
                   className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-300 rounded-lg hover:bg-rose-100 disabled:opacity-50"
                 >
                   {t('mainImageWorkbench.humanReview.rejectSelectedSlots', '退回所选')}
@@ -660,8 +759,15 @@ export function HumanReviewModal({
                 <button
                   type="button"
                   data-testid="approve-all-slots-btn"
-                  onClick={() => submitAndAdvance('approve', remainingUnapprovedIds)}
-                  disabled={submittingReview || remainingUnapprovedIds.length === 0}
+                  onClick={async () => {
+                    if (remainingUnapprovedIds.length > 0) {
+                      await submitAndAdvance('approve', remainingUnapprovedIds)
+                    }
+                    if (onOverrideAiReject && overridableRejectedIds.length > 0) {
+                      await onOverrideAiReject(overridableRejectedIds)
+                    }
+                  }}
+                  disabled={submittingReview || !canApproveAll}
                   className="px-4 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 shadow-sm"
                 >
                   {submittingReview
@@ -669,13 +775,13 @@ export function HumanReviewModal({
                     : t('mainImageWorkbench.humanReview.confirmAllSlots', '全部确认')}
                 </button>
                 {canRecheck && <button type="button" disabled={submittingReview}
-                  onClick={() => submitAndAdvance('approve', currentCandidates.map(c => c.candidate_id))}
+                  onClick={() => submitAndAdvance('approve', currentCandidates.filter(c => !hasValidOverride(c)).map(c => c.candidate_id))}
                   className="px-3 py-1.5 border rounded">{t('mainImageWorkbench.humanReview.recheckApproval')}</button>}
                 {isReadyToWriteback && onWriteback && (
                   <button
                     type="button"
                     data-testid="modal-writeback-btn"
-                    disabled={submittingReview}
+                    disabled={submittingReview || Boolean(writebackBlocker)}
                     onClick={() => {
                       onClose()
                       onWriteback(reviewItem)

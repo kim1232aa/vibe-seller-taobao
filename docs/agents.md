@@ -459,7 +459,7 @@ same REST route the web UI calls, so:
   too (the admin's Show/Copy goes through `POST /api/secrets/reveal`,
   which refuses tokens; see docs/api.md).
 - **Payloads mirror the UI's**, defaults included: a store create gets
-  `platforms=['taobao']`, `countries=['US']`; a Ziniao create defaults
+  `platforms=['taobao']`, `countries=['CN']`; a Ziniao create defaults
   `socket_port` to 16851; an email create auto-discovers IMAP when no
   host is given.
 - Some actions do real things to the world: `manage_email_account(send)`

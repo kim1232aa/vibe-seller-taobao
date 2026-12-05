@@ -32,6 +32,7 @@ from app.main_3_4.scan_transport import (
     load_scan_checkpoint,
     save_scan_checkpoint,
 )
+from app.material_center import qianniu_sync
 from app.models.base import Base
 from app.models.main_3_4 import Main34Item
 from app.models.user import User
@@ -157,6 +158,124 @@ async def _wait_for_job_done(
             return data
         await asyncio.sleep(0.02)
     raise AssertionError(f'Scan job {job_id} did not finish within {timeout}s')
+
+
+def _material_video_row(item_id: str, entries: list | None) -> dict:
+    material = []
+    if entries is not None:
+        video = {
+            'name': 'itemVideo',
+            'defaultValue': {'materialGroup': [{'list': entries}]},
+        }
+        material.append({'formVOList': [{'form': {'items': [video]}}]})
+    return {'itemId': item_id, 'material': material}
+
+
+@pytest.mark.parametrize(
+    ('endpoint', 'blocked_page'),
+    [('scan', None), ('scan-jobs', None), ('scan-jobs', 3)],
+)
+async def test_store_scan_updates_only_observed_video_status(
+    scan_job_env, ws_dir, monkeypatch, endpoint, blocked_page
+):
+    client, sessions = scan_job_env
+    missing_id, unread_id, present_id = (
+        '100000000001',
+        '100000000002',
+        '100000000003',
+    )
+    async with sessions() as db:
+        store_id = (await mk_store(db, name='acme-video-scan')).id
+        other_id = (await mk_store(db, name='acme-other-store')).id
+        db.add_all([
+            Main34Item(
+                store_id=store_id, item_id=unread_id, video_status='present'
+            ),
+            Main34Item(
+                store_id=other_id, item_id=missing_id, video_status='present'
+            ),
+        ])
+        await db.commit()
+
+    manager = object()
+    material_calls = []
+    material_rows = [
+        _material_video_row(missing_id, []),
+        _material_video_row(unread_id, None),
+        _material_video_row(present_id, [{'bizId': '9001'}]),
+    ]
+    expected = {
+        missing_id: 'missing',
+        unread_id: 'present',
+        present_id: 'unknown' if blocked_page else 'present',
+    }
+
+    async def material_query(store, browser_manager, query, data):
+        assert store.id == store_id
+        assert browser_manager is manager
+        assert query is qianniu_sync.MaterialQuery.MATERIALS
+        assert data['code'] == 'sellerMaterialDataListV2'
+        page = data['currentPage']
+        material_calls.append(page)
+        if page == blocked_page:
+            return {'error': 'human_required'}
+        return {
+            'status': 200,
+            'body': {
+                'currentPage': page,
+                'pageSize': 1,
+                'total': len(material_rows),
+                'dataSource': [material_rows[page - 1]],
+            },
+        }
+
+    monkeypatch.setattr(qianniu_sync, 'fetch_material_query', material_query)
+    rows = [_row(item_id, f'Item {item_id}') for item_id in expected]
+
+    def inventory_page(tab, page):
+        entries = [] if tab == 'in_stock_sucai' else rows
+        return _mtop_ok(entries, page=page, size=20, total=len(entries))
+
+    executor = _AsyncScriptedExecutor(inventory_page)
+    prefix = f'/api/stores/{store_id}/main-3-4'
+    with dep_overrides(
+        get_browser_manager=lambda: manager,
+        get_mtop_scan_transport=lambda: MtopScanTransport(executor=executor),
+    ):
+        response = await client.post(
+            f'{prefix}/{endpoint}', json={'mode': 'mtop'}
+        )
+        if endpoint == 'scan-jobs':
+            assert response.status_code == 202, response.text
+            job = await _wait_for_job_done(
+                client, store_id, response.json()['job_id']
+            )
+            assert job['status'] == 'completed', job
+        else:
+            assert response.status_code == 200, response.text
+            scan = response.json()
+            assert scan['ok']
+            assert {
+                item['item_id']: item['video_status'] for item in scan['items']
+            } == expected
+
+    response = await client.get(f'{prefix}/items')
+    assert response.status_code == 200, response.text
+    assert {
+        item['item_id']: (item['status'], item['video_status'])
+        for item in response.json()['items']
+    } == {
+        item_id: ('missing_3_4', status) for item_id, status in expected.items()
+    }
+    assert material_calls == [1, 2, 3]
+    async with sessions() as db:
+        same_item_other_store = await db.scalar(
+            select(Main34Item).where(
+                Main34Item.store_id == other_id,
+                Main34Item.item_id == missing_id,
+            )
+        )
+        assert same_item_other_store.video_status == 'present'
 
 
 async def test_scan_job_handles_more_than_50_pages_and_dedups_concurrent_clicks(

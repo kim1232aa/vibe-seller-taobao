@@ -38,6 +38,7 @@ import stat
 import tarfile
 import time
 
+from app.platform import IS_WINDOWS
 from app.skill_uploads import entry_name
 from app.workspace.skills_manager import (
     MAX_SKILL_FILE_BYTES,
@@ -146,7 +147,9 @@ def pack_skill_dir(path: str | os.PathLike) -> bytes:
                     raise PackError(f'cannot read {rel!r}: {exc}') from exc
                 total += len(data)
                 files[rel] = data
-                if st.st_mode & 0o111:
+                # NTFS keeps no exec bit: a shebang is what makes a
+                # script runnable once the skill lands on Mac/Linux.
+                if st.st_mode & 0o111 or (IS_WINDOWS and data[:2] == b'#!'):
                     executables.add(rel)
 
     _walk()

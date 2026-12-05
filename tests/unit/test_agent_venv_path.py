@@ -12,7 +12,6 @@ venv ``~/.vibe-seller/.venv`` (mirroring the workspace assistant).
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 
 import pytest
@@ -28,6 +27,28 @@ def _mkvenv(root: Path) -> Path:
     bin_dir = venv_bin_dir(root)
     bin_dir.mkdir(parents=True, exist_ok=True)
     return bin_dir
+
+
+def _assert_bash_resolution(posix_bash, env, directory, names):
+    result = subprocess.run(
+        [
+            posix_bash,
+            '-c',
+            'dir=$1; shift; for name do '
+            'resolved=$(command -v "$name") && '
+            '[[ "$resolved" -ef "$dir/$name" ]] || '
+            '{ echo "Unexpected command: $name ($resolved)" >&2; exit 1; }; '
+            'done',
+            'check-command-path',
+            directory.as_posix(),
+            *names,
+        ],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 class TestAgentVenvPath:
@@ -157,7 +178,7 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
         assert parts.index(guard_bin) < parts.index(str(shared_bin))
         assert parts.index(guard_bin) < parts.index(str(server_bin))
 
-    def test_guard_script_errors_not_silent(self, tmp_path):
+    def test_guard_script_errors_not_silent(self, tmp_path, posix_bash):
         vibe_home = tmp_path / 'vibe'
         _mkvenv(vibe_home / '.venv')
         apply_agent_venv_path(
@@ -168,7 +189,9 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
         )
         guard = vibe_home / 'bin' / '_guard' / 'browser-use'
         assert guard.is_file(), 'guard browser-use must be written'
-        r = subprocess.run(['bash', str(guard)], capture_output=True, text=True)
+        r = subprocess.run(
+            [posix_bash, str(guard)], capture_output=True, text=True
+        )
         assert r.returncode != 0, (
             'guard must EXIT NON-ZERO (error, not fallback)'
         )
@@ -207,7 +230,7 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
         'browser-harness-mcp',
     )
 
-    def test_alias_shims_resolve_to_guard_not_venv(self, tmp_path):
+    def test_alias_shims_resolve_to_guard_not_venv(self, tmp_path, posix_bash):
         """Every alias name must resolve to the guard shim under the PATH
         `apply_agent_venv_path` builds — never to the venv's real copy."""
         vibe_home = tmp_path / 'vibe'
@@ -222,11 +245,9 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
             env, store_slug='ghost', vibe_home=vibe_home, server_bin=server_bin
         )
         guard_dir = vibe_home / 'bin' / '_guard'
-        for name in self._ALIASES:
-            resolved = shutil.which(name, path=env['PATH'])
-            assert resolved == str(guard_dir / name), name
+        _assert_bash_resolution(posix_bash, env, guard_dir, self._ALIASES)
 
-    def test_alias_shims_error_loudly(self, tmp_path):
+    def test_alias_shims_error_loudly(self, tmp_path, posix_bash):
         vibe_home = tmp_path / 'vibe'
         server_bin = _mkvenv(tmp_path / 'server' / '.venv')
         env = {'PATH': str(server_bin)}
@@ -237,12 +258,14 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
             shim = vibe_home / 'bin' / '_guard' / name
             assert shim.is_file(), name
             r = subprocess.run(
-                ['bash', str(shim)], capture_output=True, text=True
+                [posix_bash, str(shim)], capture_output=True, text=True
             )
             assert r.returncode != 0, name
             assert 'browser-use' in r.stderr, name
 
-    def test_alias_shims_suffice_below_a_real_wrapper(self, tmp_path):
+    def test_alias_shims_suffice_below_a_real_wrapper(
+        self, tmp_path, posix_bash
+    ):
         """The wrapper dir carries only `browser-use`: with it present,
         aliases must fall through to the guard shims while `browser-use`
         still resolves to the wrapper. No per-wrapper alias copies needed."""
@@ -266,10 +289,30 @@ class TestBrowserUseGuardNeverFallsBackToLocalChrome:
             server_bin=server_bin,
         )
         guard_dir = vibe_home / 'bin' / '_guard'
-        for name in self._ALIASES:
-            resolved = shutil.which(name, path=env['PATH'])
-            assert resolved == str(guard_dir / name), name
-        assert shutil.which('browser-use', path=env['PATH']) == str(wrapper)
+        _assert_bash_resolution(posix_bash, env, guard_dir, self._ALIASES)
+        _assert_bash_resolution(posix_bash, env, store_bin, ('browser-use',))
+
+    @pytest.mark.skipif(os.name != 'nt', reason='requires native cmd.exe')
+    def test_cmd_stops_raw_alias_fallback(self, tmp_path):
+        vibe_home = tmp_path / 'vibe'
+        server_bin = _mkvenv(tmp_path / 'server' / '.venv')
+        (server_bin / 'bu.cmd').write_text('@exit /b 0\n', encoding='ascii')
+        env = {**os.environ, 'PATH': str(server_bin)}
+        apply_agent_venv_path(
+            env, 'ghost', vibe_home=vibe_home, server_bin=server_bin
+        )
+
+        result = subprocess.run(
+            [os.environ['COMSPEC'], '/d', '/c', 'bu'],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+        assert result.returncode == 1
+        assert 'managed browser-use' in result.stderr
 
     def test_preexisting_guard_dir_gains_alias_shims(self, tmp_path):
         """Header-checked idempotence: a guard dir written before the

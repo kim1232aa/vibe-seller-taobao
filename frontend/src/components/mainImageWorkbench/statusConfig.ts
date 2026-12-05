@@ -12,6 +12,17 @@ import type {
 export const DEFAULT_MANUAL_UPLOAD_URL =
   'https://myseller.taobao.com/home.htm/SellManage/all_sucai?current=1&pageSize=20'
 
+export function manualGateKind(code?: string | null) {
+  switch (code?.toLowerCase()) {
+    case 'slider_captcha':
+    case 'security_check_required': return 'verification'
+    case 'login_required':
+    case 'session_unavailable': return 'login'
+    case 'publish_confirmation_required': return 'publish'
+    default: return 'manual'
+  }
+}
+
 export const MAX_MAIN_SLOTS = 5
 
 export type SlotVisualState = 'empty' | 'filled' | 'unverified'
@@ -123,6 +134,12 @@ export interface ResolvedSlot {
   sizeBytes: number | null
 }
 
+export function hasValidOverride(candidate: CandidateOut) {
+  const review = candidate.human_review
+  return review?.decision === 'approve' && review.override_ai_reject === true &&
+    parseCandidateAiReview(candidate)?.deterministic?.ok !== false
+}
+
 function parseCandidateAiReview(cand: CandidateOut | null): AIReviewResult | null {
   if (!cand || !cand.ai_review || typeof cand.ai_review !== 'object') return null
   return cand.ai_review as AIReviewResult
@@ -141,6 +158,14 @@ function extractCandidateReasons(cand: CandidateOut | null, aiReview: AIReviewRe
   if (checkReasons.length > 0) return checkReasons
   const legacyReject = (cand?.ai_review as Record<string, unknown> | null)?.reject_reason
   return typeof legacyReject === 'string' && legacyReject.trim() ? [legacyReject.trim()] : []
+}
+
+export function extractCandidateRejectReason(cand: CandidateOut | null): string {
+  if (!cand) return ''
+  const humanNote = typeof cand.human_review?.note === 'string' ? cand.human_review.note.trim() : ''
+  if (humanNote) return humanNote
+  const aiReview = parseCandidateAiReview(cand)
+  return extractCandidateReasons(cand, aiReview).join('；')
 }
 
 const SLOT_FILENAME_RE = /^1_.+_([1-5])(?:_[A-Za-z0-9_]+)?\.(?:jpg|jpeg|png|webp)$/i
@@ -270,7 +295,7 @@ export function resolveItemSlots(item: Main34Item): ResolvedSlot[] {
       humanDecision,
       humanNote,
       isApproved: humanDecision === 'approve',
-      isRejected: humanDecision === 'reject' || aiVerdict === 'reject',
+      isRejected: humanDecision === 'reject' || (aiVerdict === 'reject' && Boolean(cand && !hasValidOverride(cand))),
       width,
       height,
       sizeBytes,
@@ -319,7 +344,7 @@ export function computeSlotSummary(item: Main34Item): SlotSummary {
       else if (s.humanDecision === 'reject') humanRejectedCount++
       if (s.aiVerdict === 'pass') aiPassedCount++
       else if (s.aiVerdict === 'needs_human') aiNeedsHumanCount++
-      else if (s.aiVerdict === 'reject') aiRejectedCount++
+      else if (s.aiVerdict === 'reject' && s.isRejected) aiRejectedCount++
     }
   }
 
@@ -394,6 +419,24 @@ export function getCheckCategoryMeta(key: string): { i18nKey: string; defaultLab
     return {
       i18nKey: 'mainImageWorkbench.checkCategory.noDistortion',
       defaultLabel: '无变形',
+    }
+  }
+  if (key === 'ad_law_compliant') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.adLaw',
+      defaultLabel: '广告法合规',
+    }
+  }
+  if (key === 'platform_rule_compliant') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.platformRule',
+      defaultLabel: '平台规则',
+    }
+  }
+  if (key === 'no_prohibited_hazardous') {
+    return {
+      i18nKey: 'mainImageWorkbench.checkCategory.safety',
+      defaultLabel: '违禁/危险品',
     }
   }
   return null
@@ -500,4 +543,41 @@ export const STATUS_DESCRIPTIONS: Record<WorkbenchItemStatus, StatusDescriptionM
 
 export function getStatusDescriptionMeta(status: string): StatusDescriptionMeta | null {
   return (STATUS_DESCRIPTIONS as Record<string, StatusDescriptionMeta | undefined>)[status] ?? null
+}
+
+/**
+ * Format ``candidate.generation_note`` JSON into concise, readable Chinese
+ * instead of showing raw ``block_densities`` arrays inside tooltips/modals.
+ */
+export function formatGenerationNoteSummary(note?: string | null): string | null {
+  const raw = (note || '').trim()
+  if (!raw) return null
+  if (!raw.startsWith('{')) return raw
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return raw
+    const parts: string[] = []
+    if (typeof parsed.model === 'string' && parsed.model.trim()) {
+      parts.push(`模型：${parsed.model.trim()}`)
+    }
+    if (typeof parsed.aspect_ratio === 'string' && parsed.aspect_ratio.trim()) {
+      parts.push(`比例：${parsed.aspect_ratio.trim()}`)
+    }
+    if (Array.isArray(parsed.output_size) && parsed.output_size.length === 2) {
+      parts.push(`输出：${parsed.output_size[0]}×${parsed.output_size[1]}`)
+    }
+    if (typeof parsed.revision_feedback === 'string' && parsed.revision_feedback.trim()) {
+      parts.push(`按意见修改：${parsed.revision_feedback.trim()}`)
+    }
+    if (typeof parsed.prompt === 'string' && parsed.prompt.trim()) {
+      parts.push(`提示词：${parsed.prompt.trim()}`)
+    }
+    const risk = typeof parsed.risk === 'string' ? parsed.risk : ''
+    if (risk.includes('text_heavy')) {
+      parts.push('原图文字较多，AI 已尽量保留原有文字')
+    }
+    return parts.length > 0 ? parts.join(' · ') : raw
+  } catch {
+    return raw
+  }
 }

@@ -133,16 +133,24 @@ async def _load_taobao_store(
 
 
 def get_vision_reviewer() -> VisionReviewer | None:
-    """Build ``MagpieVisionReviewer`` when Magpie key + https base exist."""
-    key = vision.get_magpie_api_key()
+    """Build ``MagpieVisionReviewer`` when Magpie or an image provider is configured."""
     base = vision.get_magpie_base_url()
-    if not key or not base:
-        return None
-    try:
-        validate_magpie_base_url(base)
-    except vision.VisionConfigError:
-        return None
-    return MagpieVisionReviewer()
+    if base:
+        try:
+            validate_magpie_base_url(base)
+            return MagpieVisionReviewer()
+        except vision.VisionConfigError:
+            return None
+    for provider in vision.get_image_providers():
+        pbase = (provider.get('base_url') or '').strip()
+        if not pbase:
+            continue
+        try:
+            validate_magpie_base_url(pbase)
+            return MagpieVisionReviewer()
+        except vision.VisionConfigError:
+            continue
+    return None
 
 
 async def get_writeback_contract(
@@ -165,6 +173,7 @@ async def get_writeback_contract(
 
     if request is not None and not request.url.path.endswith((
         '/writeback',
+        '/direct-writeback',
         '/readback',
     )):
         return WritebackContract()
@@ -338,27 +347,17 @@ async def default_approved_candidates_for_item(
     db: AsyncSession,
     item: Main34Item,
 ) -> list[Main34Candidate]:
-    """Resolve all human-approved candidates sorted by ``slot_index``.
-
-    Seam for M34's ``repo.approved_candidates_for_item(db, item)``: delegates
-    directly once M34 is merged. Before M34 merges, reads approved rows from DB
-    ordered by ``slot_index`` (column or ``1_<itemId>_<n>.<ext>`` filename),
-    and raises :class:`ApprovedCandidatesResolutionError` instead of silently
-    collapsing multiple approved candidates to a single image.
-    """
+    """Resolve human-approved candidates ordered by ``slot_index``."""
     m34_resolver = getattr(repo, 'approved_candidates_for_item', None)
     if callable(m34_resolver):
         return list(await m34_resolver(db, item))
 
-    rows = list(
-        (
-            await db.execute(
-                select(Main34Candidate)
-                .where(Main34Candidate.workbench_item_id == item.id)
-                .order_by(Main34Candidate.created_at.desc())
-            )
-        ).scalars()
+    stmt = (
+        select(Main34Candidate)
+        .where(Main34Candidate.workbench_item_id == item.id)
+        .order_by(Main34Candidate.created_at.desc())
     )
+    rows = list((await db.execute(stmt)).scalars())
     approved = [
         row
         for row in rows
@@ -498,35 +497,29 @@ def build_slot_targets(
     for slot_idx, cand in paired:
         aspect = candidate_target_aspect(cand)
         fname = safe_slot_filename(
-            item.item_id, slot_idx,
-            fallback_path=cand.image_path, target_aspect=aspect,
+            item.item_id,
+            slot_idx,
+            fallback_path=cand.image_path,
+            target_aspect=aspect,
         )
         src_idx, src_url = _resolve_source_index(cand, source_urls, slot_idx)
         dl_url = (
             f'/api/stores/{store_id}/main-3-4/candidates/'
             f'{cand.candidate_id}/download'
         )
+        shared: dict[str, Any] = {
+            'slot_index': slot_idx,
+            'candidate_id': cand.candidate_id,
+            'filename': fname,
+            'source_index': src_idx,
+            'source_image_url': src_url,
+            'target_aspect': aspect,
+        }
         targets.append(
-            WritebackSlotTarget(
-                slot_index=slot_idx,
-                candidate_id=cand.candidate_id,
-                image_path=cand.image_path,
-                filename=fname,
-                source_index=src_idx,
-                source_image_url=src_url,
-                target_aspect=aspect,
-            )
+            WritebackSlotTarget(image_path=cand.image_path, **shared)
         )
         manual_slots.append(
-            ManualFallbackSlotOut(
-                slot_index=slot_idx,
-                candidate_id=cand.candidate_id,
-                target_aspect=aspect,
-                filename=fname,
-                source_index=src_idx,
-                source_image_url=src_url,
-                download_url=dl_url,
-            )
+            ManualFallbackSlotOut(download_url=dl_url, **shared)
         )
     return tuple(targets), manual_slots
 
@@ -589,18 +582,10 @@ def snapshot_to_slot_occupancy_json(snapshot: QianniuItemSnapshot) -> str:
                 'width': img.width,
                 'height': img.height,
             }
+    empty = {'occupied': False, 'url': None, 'width': None, 'height': None}
     rows = [
-        by_slot.get(
-            slot_idx,
-            {
-                'slot_index': slot_idx,
-                'occupied': False,
-                'url': None,
-                'width': None,
-                'height': None,
-            },
-        )
-        for slot_idx in range(1, MAX_MAIN_3_4_SLOTS + 1)
+        by_slot.get(i, {'slot_index': i, **empty})
+        for i in range(1, MAX_MAIN_3_4_SLOTS + 1)
     ]
     return json.dumps(rows, ensure_ascii=False)
 
@@ -697,28 +682,21 @@ def serialize_after_snapshot(
         if outcome.after_snapshot is not None
         else {}
     )
-    if outcome.per_slot:
-        payload['per_slot'] = [
-            slot.model_dump(mode='json') for slot in outcome.per_slot
-        ]
-    if outcome.expected_slots:
-        payload['expected_slots'] = [
-            exp.model_dump(mode='json') for exp in outcome.expected_slots
-        ]
-    if outcome.write_mode:
-        payload['write_mode'] = outcome.write_mode
-    if outcome.write_mode_detail:
-        payload['write_mode_detail'] = outcome.write_mode_detail
-    if outcome.occupancy_note:
-        payload['occupancy_note'] = outcome.occupancy_note
-    if archive_link:
-        payload['archive_url'] = archive_link
-    if manual_slots:
-        payload['manual_slots'] = [
-            slot.model_dump(mode='json') for slot in manual_slots
-        ]
-    if candidate_ids:
-        payload['candidate_ids'] = list(candidate_ids)
+    for key, val in (
+        ('per_slot', [s.model_dump(mode='json') for s in outcome.per_slot]),
+        (
+            'expected_slots',
+            [e.model_dump(mode='json') for e in outcome.expected_slots],
+        ),
+        ('write_mode', outcome.write_mode),
+        ('write_mode_detail', outcome.write_mode_detail),
+        ('occupancy_note', outcome.occupancy_note),
+        ('archive_url', archive_link),
+        ('manual_slots', [s.model_dump(mode='json') for s in manual_slots]),
+        ('candidate_ids', list(candidate_ids)),
+    ):
+        if val:
+            payload[key] = val
     return json.dumps(payload, ensure_ascii=False)
 
 

@@ -73,6 +73,8 @@ class TestStoresRouter:
 
         assert response.status_code == 200
         assert response.json()['platforms'] == ['taobao']
+        assert response.json()['countries'] == ['CN']
+        assert response.json()['platform_countries'] == {'taobao': ['CN']}
 
     @pytest.mark.asyncio
     async def test_list_stores(

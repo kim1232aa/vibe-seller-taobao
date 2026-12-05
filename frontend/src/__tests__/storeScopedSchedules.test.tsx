@@ -8,9 +8,16 @@
  * parts of the URL (/stores/$storeId[/schedules[/$scheduleId]]): every
  * flip, click and leave stays in the browsed scope, and the store's
  * task list is not refetched on a sub-tab flip.
+ *
+ * The assistant shell replaced the store-button list with the
+ * #assistant-store <select>. Store switches go through that select;
+ * the 常规/定时 pair is hidden on the standalone tasks view
+ * (scheduleListOnly), so the flip is the sidebar Scheduled row and the
+ * New conversation row — both navigate through listTarget and keep the
+ * store. The old URL / no-refetch / no-global-scope assertions stay.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { act, fireEvent, screen, within } from '@testing-library/react'
+import { act, fireEvent, screen } from '@testing-library/react'
 import { bootApp } from '../test/appHarness'
 import { makeSchedule, makeStore } from '../test/factories'
 
@@ -32,13 +39,19 @@ const taskFetches = (fetchMock: ReturnType<typeof vi.fn>, storeId: string) =>
 async function click(name: RegExp) {
   await act(async () => { fireEvent.click(screen.getByRole('button', { name })) })
 }
-// The sidebar nav switcher also renders a 'Tasks' button; the sub-tab
-// pair is the control that also holds 'Scheduled'.
-const subTab = (name: RegExp) => within(
-  screen.getByRole('button', { name: /^scheduled$/i }).parentElement as HTMLElement,
-).getByRole('button', { name })
-async function clickSubTab(name: RegExp) {
-  await act(async () => { fireEvent.click(subTab(name)) })
+// Store scope is the assistant sidebar <select>, not a row of buttons.
+const storeSelect = () => screen.getByRole('combobox', { name: /current store/i }) as HTMLSelectElement
+async function chooseStore(id: string) {
+  await act(async () => { fireEvent.change(storeSelect(), { target: { value: id } }) })
+}
+// The sidebar also renders a 'Scheduled' row. In the tasks view the
+// sub-tab pair is hidden (standalone + scheduleListOnly), so flipping
+// 常规/定时 goes through the sidebar Scheduled row and the New
+// conversation row (listTarget keeps the store).
+const subTab = (name: RegExp) => {
+  const rows = screen.getAllByRole('button', { name })
+  if (rows.length !== 1) throw new Error(`expected one ${name} button, got ${rows.length}`)
+  return rows[0]
 }
 
 describe('sub-tab switches keep the store', () => {
@@ -47,13 +60,15 @@ describe('sub-tab switches keep the store', () => {
   it('inside a store, Scheduled/Tasks flip in place', async () => {
     window.history.pushState({}, '', '/stores/store-a')
     const { router, fetchMock } = await bootApp({ route })
-    await clickSubTab(/^scheduled$/i)
+    await act(async () => { fireEvent.click(subTab(/^scheduled$/i)) })
     expect(router.state.location.pathname).toBe('/stores/store-a/schedules')
-    expect(screen.getByRole('button', { name: /demo a/i }).className).toContain('bg-indigo-50')
+    expect(storeSelect().value).toBe('store-a')
     expect(screen.getByRole('heading', { name: 'Demo A' })).toBeInTheDocument()
     // A sub-tab flip must NOT reload the store's task list.
     expect(taskFetches(fetchMock, 'store-a')).toBe(1)
-    await clickSubTab(/^tasks$/i)
+    // Back to the onetime list: the new shell's "New conversation" is
+    // listTarget(store, false) — the same keep-the-store flip.
+    await click(/new conversation/i)
     expect(router.state.location.pathname).toBe('/stores/store-a')
     expect(taskFetches(fetchMock, 'store-a')).toBe(1)
   })
@@ -81,9 +96,9 @@ describe('sub-tab switches keep the store', () => {
   it('on Scheduled, sidebar clicks keep the sub-tab (store B, then All Stores)', async () => {
     window.history.pushState({}, '', '/stores/store-a/schedules')
     const { router } = await bootApp({ route })
-    await click(/demo b/i)
+    await chooseStore('store-b')
     expect(router.state.location.pathname).toBe('/stores/store-b/schedules')
-    await click(/all stores/i)
+    await chooseStore('')
     expect(router.state.location.pathname).toBe('/schedules')
   })
 
@@ -91,9 +106,9 @@ describe('sub-tab switches keep the store', () => {
     window.history.pushState({}, '', '/stores/store-a/schedules')
     const { router } = await bootApp({ route })
     expect(router.state.location.pathname).toBe('/stores/store-a/schedules')
-    expect(screen.getByRole('button', { name: /demo a/i }).className).toContain('bg-indigo-50')
+    expect(storeSelect().value).toBe('store-a')
     expect(screen.getByText('Weekly sync')).toBeInTheDocument()
-    expect(subTab(/^tasks$/i).className).not.toContain('bg-white')
-    expect(subTab(/^scheduled$/i).className).toContain('bg-white')
+    // Scheduled is the active sidebar row (the old pair's bg-white).
+    expect(subTab(/^scheduled$/i).className).toContain('active')
   })
 })

@@ -10,6 +10,7 @@ plugin can't crash boot, and (4) the live call sites
 """
 
 import importlib.metadata
+from pathlib import Path
 import types
 
 import pytest
@@ -160,7 +161,7 @@ def test_fake_plugin_adds_gate_backend_service(install_fake_plugin):
     assert 'ad_coverage' in ctx.gates
     assert ctx.browser_backends['fakebackend'] is _FakeBackend
     assert [n for n, _ in ctx.services] == ['fake_service']
-    assert any(str(p) == '/tmp/fake-skills' for p in ctx.skill_sources)
+    assert Path('/tmp/fake-skills') in map(Path, ctx.skill_sources)
 
 
 def test_load_order_is_deterministic():
@@ -190,8 +191,8 @@ def test_load_order_is_deterministic():
     # builtin first, then entry points alphabetical (alpha before zeta).
     assert names == ['builtin', 'alpha', 'zeta']
     # /tmp/a (alpha) registered before /tmp/b (zeta).
-    tail = [str(p) for p in ctx.skill_sources][-2:]
-    assert tail == ['/tmp/a', '/tmp/b']
+    tail = [Path(p) for p in ctx.skill_sources][-2:]
+    assert tail == [Path('/tmp/a'), Path('/tmp/b')]
 
 
 def test_bad_plugin_is_skipped_not_fatal():

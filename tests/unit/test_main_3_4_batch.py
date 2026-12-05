@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+import io
 import json
 from uuid import uuid4
 
 from httpx import ASGITransport, AsyncClient
+from PIL import Image, ImageDraw
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
@@ -17,16 +19,20 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app import vision
 from app.auth import create_token
 from app.database import get_db
 from app.events.bus import event_bus
 from app.main import app
+from app.main_3_4 import ai_generator
 from app.main_3_4.batch import BatchItem, BatchManager
+from app.main_3_4.batch_storage import save_batch
 from app.main_3_4.review import (
     AIReviewVerdict,
     VisionReviewOutcome,
 )
 from app.models.base import Base
+from app.models.main_3_4 import Main34Candidate
 from app.models.user import User
 from app.routers import main_3_4 as router_module, main_3_4_batch
 from tests.unit.test_main_3_4_wiring_helpers import (
@@ -34,6 +40,7 @@ from tests.unit.test_main_3_4_wiring_helpers import (
     ITEM_1,
     ITEM_2,
     ITEM_3,
+    FakeReviewer,
     dep_overrides,
     isolate_env_and_network as isolate_env_and_network,
     make_square_png,
@@ -43,6 +50,50 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+def make_ai_jpeg(
+    size: tuple[int, int], color: tuple[int, int, int] = (30, 110, 200)
+) -> bytes:
+    width, height = size
+    buf = io.BytesIO()
+    with Image.new('RGB', size, (248, 248, 248)) as image:
+        draw = ImageDraw.Draw(image)
+        draw.rectangle(
+            (width // 6, height // 6, 5 * width // 6, 5 * height // 6),
+            fill=color,
+        )
+        if width == height:
+            # A 1:1 render must not read as a copy of its square reference.
+            draw.rectangle((0, 0, width // 2, height // 8), fill=(20, 20, 20))
+        image.save(buf, format='JPEG')
+    return buf.getvalue()
+
+
+@pytest.fixture
+def stub_full_image_ai(monkeypatch):
+    def prompt_for(aspect):
+        return f'Compose a new {aspect} main image preserving the product.'
+
+    async def write_brief(_reference, *, target_aspect, **_kwargs):
+        return prompt_for(target_aspect)
+
+    def render_reference(reference, size):
+        with Image.open(reference) as image:
+            color = image.getpixel((image.width // 2, image.height // 2))
+        return make_ai_jpeg(size, color)
+
+    async def generate_image(
+        *, prompt, aspect_ratio, reference_images, task_dir, **_kwargs
+    ):
+        assert prompt == prompt_for(aspect_ratio)
+        size = {'3:4': (1440, 1920), '1:1': (1440, 1440)}[aspect_ratio]
+        return await asyncio.to_thread(
+            render_reference, task_dir / reference_images[0], size
+        )
+
+    monkeypatch.setattr(ai_generator, 'write_auto_brief', write_brief)
+    monkeypatch.setattr(vision, 'generate_image', generate_image)
 
 
 @pytest_asyncio.fixture
@@ -90,7 +141,7 @@ async def multi_conn_env(tmp_path, monkeypatch):
 
 
 async def test_batch_acknowledges_while_blocked_then_completes_from_server(
-    multi_conn_env, ws_dir
+    multi_conn_env, ws_dir, stub_full_image_ai
 ):
     api, db = multi_conn_env
     store = await mk_store(db)
@@ -201,7 +252,7 @@ async def test_batch_rejects_invalid_review_model_before_enqueue(
 
 
 async def test_batch_five_items_five_slots_progress_and_sse_events(
-    multi_conn_env, ws_dir
+    multi_conn_env, ws_dir, stub_full_image_ai
 ):
     api, db = multi_conn_env
     store = await mk_store(db, name='acme-5x5')
@@ -227,15 +278,14 @@ async def test_batch_five_items_five_slots_progress_and_sse_events(
 
     review_started = asyncio.Event()
     release_review = asyncio.Event()
-    reviewed_slots = 0
+    reviewing_items: set[str] = set()
 
     class Reviewer:
         supports_image_input = True
 
-        async def inspect(self, _review_input):
-            nonlocal reviewed_slots
-            reviewed_slots += 1
-            if reviewed_slots >= 5:
+        async def inspect(self, review_input):
+            reviewing_items.add(review_input.item_id)
+            if len(reviewing_items) == 5:
                 review_started.set()
             await release_review.wait()
             return VisionReviewOutcome(verdict=AIReviewVerdict.PASS)
@@ -266,8 +316,20 @@ async def test_batch_five_items_five_slots_progress_and_sse_events(
                 assert len(fetch_hits) >= 5
                 release_fetch.set()
 
-                await review_started.wait()
-                mid_rev = (await api.get(f'{base}/batch-jobs/{job_id}')).json()
+                review_waiter = asyncio.create_task(review_started.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (review_waiter, task),
+                        timeout=10,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    mid_rev = (
+                        await api.get(f'{base}/batch-jobs/{job_id}')
+                    ).json()
+                    assert review_waiter in done, mid_rev['items']
+                finally:
+                    review_waiter.cancel()
+                    await asyncio.gather(review_waiter, return_exceptions=True)
                 assert all(row['target_slots'] == 5 for row in mid_rev['items'])
                 assert (
                     sum(row['produced_slots'] for row in mid_rev['items']) == 25
@@ -301,7 +363,7 @@ async def test_batch_five_items_five_slots_progress_and_sse_events(
 
 
 async def test_batch_cancel_skips_queued_items_and_recovers_active_items(
-    multi_conn_env, monkeypatch, ws_dir
+    multi_conn_env, monkeypatch, ws_dir, stub_full_image_ai
 ):
     api, db = multi_conn_env
     store = await mk_store(db, name='acme-cancel')
@@ -330,8 +392,13 @@ async def test_batch_cancel_skips_queued_items_and_recovers_active_items(
         raise RuntimeError('sse bus unavailable')
 
     monkeypatch.setattr(event_bus, 'emit', fail_emit)
+
+    reviewer = FakeReviewer(VisionReviewOutcome(verdict=AIReviewVerdict.PASS))
+
     base = f'/api/stores/{store.id}/main-3-4'
-    with dep_overrides(get_source_fetcher=lambda: fetch):
+    with dep_overrides(
+        get_source_fetcher=lambda: fetch, get_vision_reviewer=lambda: reviewer
+    ):
         created = await api.post(
             f'{base}/batch-jobs',
             json={'item_ids': [it.id for it in items]},
@@ -374,7 +441,48 @@ async def test_batch_cancel_skips_queued_items_and_recovers_active_items(
         )
         assert requeued.status_code == 202
         manager = main_3_4_batch.get_batch_manager(api._transport.app)
-        await manager.tasks[requeued.json()['job_id']]
+        requeued_id = requeued.json()['job_id']
+        await manager.tasks[requeued_id]
+        recovered = (await api.get(f'{base}/batch-jobs/{requeued_id}')).json()
+        assert recovered['succeeded'] == 1, recovered['items']
+
+
+@pytest.mark.parametrize(
+    ('progress_status', 'expected'),
+    [
+        (main_3_4_batch.BatchItemStatus.GENERATING, 'pending_human_review'),
+        (main_3_4_batch.BatchItemStatus.INTERRUPTED, 'ai_reviewing'),
+    ],
+)
+async def test_cancelled_item_with_unreviewed_image_leaves_generating(
+    multi_conn_env, ws_dir, progress_status, expected
+):
+    _api, db = multi_conn_env
+    store = await mk_store(db)
+    item = await mk_item(db, store.id, item_id=ITEM_1, status='generating')
+    db.add(
+        Main34Candidate(
+            workbench_item_id=item.id,
+            store_id=store.id,
+            item_id=item.item_id,
+            slot_index=1,
+            image_path=str(ws_dir / 'candidate.jpg'),
+            prompt_version='v1',
+            model='pillow',
+            generation_method='ai',
+            reference_images='[]',
+        )
+    )
+    await db.commit()
+
+    await main_3_4_batch._recover_cancelled_item(
+        store.id,
+        BatchItem(id=item.id, item_id=item.item_id, status=progress_status),
+        'Cancelled by user',
+    )
+
+    await db.refresh(item)
+    assert item.status == expected
 
 
 def test_batch_manager_isolated_across_event_loops(tmp_path):
@@ -401,10 +509,8 @@ def test_batch_manager_isolated_across_event_loops(tmp_path):
 
 
 async def test_batch_restart_restores_snapshot_and_resumes_unfinished(
-    multi_conn_env, ws_dir
+    multi_conn_env, ws_dir, stub_full_image_ai
 ):
-    from app.main_3_4.batch_storage import save_batch  # noqa: PLC0415
-
     api, db = multi_conn_env
     store = await mk_store(db)
     finished = await mk_item(db, store.id, item_id=ITEM_1, status='done')
@@ -431,7 +537,13 @@ async def test_batch_restart_restores_snapshot_and_resumes_unfinished(
             }
             for it, status in [(finished, 'succeeded'), (pending, 'generating')]
         ],
-        options={'generation_method': 'extend'},
+        options={
+            'generation_method': 'extend',
+            'generation_methods': {'1': 'extend'},
+            'ai_mode': 'outpaint',
+            'ai_modes': {'1': 'outpaint'},
+            'prompt_style': 'extend',
+        },
     )
     manager = BatchManager(main_3_4_batch.async_session)
     api._transport.app.state.main_3_4_batches = manager
@@ -449,12 +561,21 @@ async def test_batch_restart_restores_snapshot_and_resumes_unfinished(
         hits.append(ref)
         return make_square_png()
 
-    with dep_overrides(get_source_fetcher=lambda: fetch):
+    reviewer = FakeReviewer(VisionReviewOutcome(verdict=AIReviewVerdict.PASS))
+
+    with dep_overrides(
+        get_source_fetcher=lambda: fetch, get_vision_reviewer=lambda: reviewer
+    ):
         response = await api.post(f'{base}/{job_id}/resume')
         assert response.status_code == 202, response.text
         resumed = response.json()
         assert [i['id'] for i in resumed['items']] == [pending.id]
         await manager.tasks[resumed['job_id']]
     assert hits == [url]
-    assert (await api.get(f'{base}/latest')).json()['status'] == 'completed'
+    latest = (await api.get(f'{base}/latest')).json()
+    assert latest['status'] == 'completed'
+    assert latest['succeeded'] == 1, latest['items']
+    assert latest['items'][0]['reviewed_slots'] == 1
+    await db.refresh(pending)
+    assert pending.status == 'pending_human_review'
     assert (await api.post(f'{base}/{job_id}/resume')).status_code == 409

@@ -12,21 +12,28 @@ asking you.** That comes first below; everything else follows.
 
 ## Creating a task
 
-The entry point is the **Tasks** page in the sidebar:
+The entry point is the assistant sidebar on the left: pick a store in the
+**Current store** dropdown at the top and the task is created under that store;
+keep the dropdown on **[All Stores](#two-scopes-where-you-create-a-task-decides-what-it-can-do)**
+to create a cross-store task. Then there are two ways in:
 
-1. **Pick the scope** — click a store in the left store list to create the task
-   under that store; stay on **[All Stores](#two-scopes-where-you-create-a-task-decides-what-it-can-do)**
-   (no store selected) to create a cross-store task;
-2. Click **New Task** and type what the AI should do — one box, the way you'd
-   brief a colleague (the title is generated for you), e.g.
-   “review the ads and pause every keyword above 30% ACOS” or “export the sales
-   report for the past 7 days”;
-3. Attach images or files if needed — drag files into the input, paste a
-   screenshot with Ctrl+V, or click to browse (any file type, up to 100 MB
-   each; images show a preview). Attachments land in the task's workspace where the agent can
-   read them directly;
-4. Submit. By default the task **starts executing right away** — there is no
-   separate run button.
+- Click **New conversation** in the sidebar (or the **New Task** button above
+  the task list) and type what the AI should do — one box, the way you'd
+  brief a colleague (the title is generated for you), e.g.
+  “review the ads and pause every keyword above 30% ACOS” or “export the sales
+  report for the past 7 days”;
+- Attach images or files if needed — drag files into the input, paste a
+  screenshot with Ctrl+V, or click **Add attachment**
+  (any file type, up to 100 MB each; images show a preview). Attachments land
+  in the task's workspace where the agent can read them directly;
+- Submit. By default the task **starts executing right away** — there is no
+  separate run button.
+
+The composer offers different example chips depending on the store's platforms:
+Taobao and Tmall offer main images, daily operations and stock. Pinduoduo
+shows refunds, stock analysis and selling-point drafts. Amazon has listing
+health, ads and stock. Noon has listing health, daily operations and stock.
+Select an example to fill the composer, then edit and send it.
 
 Which AI profile (model/provider) the task uses is switched in the task-detail
 footer; it follows your default profile unless you pick another one.
@@ -35,16 +42,16 @@ footer; it follows your default profile unless you pick another one.
 
 | | Task under a store | Task under **All Stores** |
 |---|---|---|
-| **Browser** | That store's Ziniao / Chrome profile — already logged in, straight into the seller center | A generic Chrome that can **only reach public web pages** (search, tracking/logistics sites); it cannot open any store's seller center |
+| **Browser** | That store's Ziniao, Yuehulian or Chrome profile — already logged in, straight into the seller center | A generic Chrome that can **only reach public web pages** (search, tracking/logistics sites); it cannot open any store's seller center |
 | **Memory** | Only that store's accumulated knowledge — never mixed with other stores | Cross-store shared knowledge |
 | **Execution mode** | **Auto** by default, switchable to **Review** | The same rule: your default decides, the footer switch overrides per task |
 | **Typical use** | Ad tuning, report exports, listings for one shop | "Check every store for inactive listings", cross-store summaries, looking things up on the public web |
 
-The app says the same thing: while you're in the All Stores list, it states that
-these tasks "have a general web browser for public pages (search,
-tracking/logistics) plus email and messaging — but not a specific store's
-backend", and tells you to click the store on the left first if you need the
-seller center. Cross-store tasks **can** read email and send messages to your
+The app says the same thing: while you're under **All Stores**, it states that
+these tasks "don't open any store's seller center. Use them for public web
+pages (search, shipment tracking), reading email, and sending WeCom messages.
+To work in a store's seller center, pick the store on the left first, then
+create a task." Cross-store tasks **can** read email and send messages to your
 group chat — neither needs a browser.
 
 ### How an All Stores task still gets into your stores: parent and sub-tasks
@@ -80,12 +87,12 @@ results. Schedules have the same two scopes — see
   approve.
 
 The **Auto / Review** switch sits in the **task-detail footer**, with a helper
-line ("Skip review, run immediately" / "Draft a plan, run after approval").
-Your default for new tasks is set in **Settings → General → Task Defaults →
-Default Execution Mode**. You can flip the switch after creating a task too;
-it changes only that task (not your default), from the next run (follow-ups
-included). The switch works for every task, an All Stores one included —
-execution mode depends on your choice, not on the scope.
+line next to it ("Skip review, run immediately" / "Draft a plan, run after
+approval"). Your default for new tasks is set in **Settings → General → Task
+Defaults → Default Execution Mode**. You can flip the switch after creating a
+task too; it changes only that task (not your default), from the next run
+(follow-ups included). The switch works for every task, an All Stores one
+included — execution mode depends on your choice, not on the scope.
 
 Sub-tasks are the exception by design: a sub-task the parent creates always
 carries one store, always runs on the parent's already-decided mode (Auto
@@ -133,10 +140,10 @@ asked.
 ## Messaging a running task
 
 You can send a message at any time. While the agent is mid-step the message is
-delivered when the current step finishes ("The agent is working — your message
-will be sent when the current step finishes"); while it's waiting for you, the
-message redirects it immediately ("The agent is waiting for you — your message
-will redirect it right away").
+delivered when the current step finishes ("The AI is working — your message
+will be sent after this step finishes"); while it's waiting for you, the
+message redirects it immediately ("The AI is waiting for your reply — your
+message takes effect right away").
 
 ## When the task is done
 
@@ -190,4 +197,4 @@ A task queues (status **Queued**) in exactly two situations: it needs the same
 Ziniao profile switched to a different country site (one profile, one country
 at a time), or a [schedule](schedules.md) runs with "Run stores one at a time"
 ticked. Separately, there's a machine-wide cap on how many agents work at once
-— **Settings → General → Max Concurrency** (default 2, up to 10).
+— **Settings → General → Concurrent tasks** (default 2, up to 10).

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from pathlib import Path
 import re
 
 from fastapi import HTTPException
 import httpx
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy import select
 
+from app import vision
 from app.main_3_4 import (
     repository as repo,
     scan_transport,
@@ -44,6 +47,31 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _stub_pure_ai_generation(monkeypatch):
+    async def _stub_brief(*_args, **_kwargs) -> str:
+        return (
+            'Recompose the product photo into a full-bleed 3:4 main image '
+            'while keeping the product and all existing copy intact.'
+        )
+
+    async def _stub_gen(**kwargs) -> bytes:
+        aspect = kwargs.get('aspect_ratio', '3:4')
+        w, h = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+        img = Image.new('RGB', (w, h), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([w // 5, h // 5, 4 * w // 5, 4 * h // 5], fill=(45, 110, 190))
+        draw.rectangle([w // 4, 4 * h // 5 + 20, 3 * w // 4, h - 40], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
+    monkeypatch.setattr(vision, 'generate_image', _stub_gen)
 
 
 async def test_scan_without_driver_returns_human_required_and_ok_false(

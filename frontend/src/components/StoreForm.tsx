@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
+import { marketCountries } from '../lib/storeMarkets'
+import { StoreMarketPicker } from './StoreMarketPicker'
 import type {
   ExternalBrowserMeta,
   ExternalBrowserOwnership,
@@ -139,7 +141,7 @@ export function StoreForm({
   const [extNotice, setExtNotice] = useState('')
 
   const storeId = initialValues?.id
-  const isTaobaoFamily = platforms.includes('taobao') || platforms.includes('tmall')
+  const canAttachBrowser = platforms.some(platform => ['taobao', 'tmall', 'pdd'].includes(platform))
 
   const parseExternalPort = (): number | null => {
     const trimmed = extPortInput.trim()
@@ -241,15 +243,10 @@ export function StoreForm({
     const bc: Record<string, string> = {}
     if (backend === 'chrome' && proxyServer.trim()) bc.proxy_server = proxyServer.trim()
     if (backend === 'chrome' && proxyBypass.trim()) bc.proxy_bypass = proxyBypass.trim()
-    const existingPc = initialValues?.platform_countries || {}
-    const platformCountries: Record<string, string[]> = {}
-    for (const p of platforms) {
-      if (existingPc[p]?.length) {
-        platformCountries[p] = existingPc[p]
-      } else {
-        platformCountries[p] = p === 'taobao' || p === 'tmall' ? ['CN'] : ['US']
-      }
-    }
+    const existingPc = { ...initialValues?.platform_countries }
+    const previous = initialValues?.platforms || []
+    if (previous.length === 1 && initialValues?.countries?.length && !existingPc[previous[0]]) existingPc[previous[0]] = initialValues.countries
+    const platformCountries = marketCountries(platforms, existingPc)
     const defaultCountries = Array.from(new Set(Object.values(platformCountries).flat()))
     onSubmit({
       name: name.trim(),
@@ -289,30 +286,7 @@ export function StoreForm({
         />
       </div>
 
-      <div>
-        <label className="block text-xs font-medium text-gray-600 mb-1">{t('settings.storePlatforms')}</label>
-        <div className="flex flex-wrap gap-2">
-          {(['amazon', 'noon', 'taobao', 'tmall'] as const).map(p => (
-            <button
-              key={p}
-              type="button"
-              onClick={() =>
-                setPlatforms(prev =>
-                  prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p]
-                )
-              }
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
-                platforms.includes(p)
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-white text-gray-600 border-gray-300 hover:border-indigo-400'
-              }`}
-            >
-              {t(`settings.platform_${p}`)}
-            </button>
-          ))}
-        </div>
-        <p className="text-[10px] text-gray-400 mt-1">{t('settings.storePlatformsHint')}</p>
-      </div>
+      <StoreMarketPicker value={platforms} toggle={p => setPlatforms(prev => prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p])} />
 
       {mode === 'edit' && (
         <div>
@@ -384,7 +358,7 @@ export function StoreForm({
         </div>
       )}
 
-      {mode === 'edit' && storeId && isTaobaoFamily && (
+      {mode === 'edit' && storeId && canAttachBrowser && (
         <div className="rounded-lg border border-gray-200 bg-gray-50 p-3 space-y-2.5">
           <div>
             <label

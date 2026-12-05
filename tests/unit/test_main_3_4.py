@@ -438,7 +438,7 @@ class TestWritebackGate:
     ):
         ew = writeback.execute_writeback
         assert 'text_matches_original' in review.VISION_CHECK_KEYS
-        assert review.TEXT_OVERLAY_POLICY == 'zero_edit_outpaint_first'
+        assert review.TEXT_OVERLAY_POLICY == 'ai_full_image_with_auto_brief'
         assert (
             qianniu_spec.candidate_filename('widget-006', 1)
             == '1_widget-006_1.jpg'

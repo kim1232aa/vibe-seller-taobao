@@ -1,4 +1,4 @@
-"""Taobao TOP client: category tree, category props/values, publish.
+"""Taobao TOP client: category, product/trade reads and legacy publish.
 
 Protocol verified at these official pages (2026-11):
 
@@ -45,6 +45,7 @@ from app.open_platform.base import (
     PublishResult,
     Transport,
 )
+from app.open_platform.read_methods import top_read_params
 from app.open_platform.signing import taobao_sign
 
 GW = 'https://gw.api.taobao.com/router/rest'
@@ -241,6 +242,49 @@ class TaobaoClient:
             )
             for row in rows
         ]
+
+    async def read_only(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> Mapping[str, Any]:
+        """Seller reads only; parameter availability is unverified live."""
+        biz = top_read_params(method, params)
+        if not self.credentials.session:
+            raise GatewayError(
+                self.platform,
+                'TOP 卖家只读查询需要 SessionKey，请先完成店铺授权',
+                code='missing_session',
+            )
+        if isinstance(biz.get('use_has_next'), bool):
+            biz['use_has_next'] = str(biz['use_has_next']).lower()
+        return await self.call(method, biz, now=now)
+
+    async def trades_sold_get(
+        self, *, now: datetime | None = None, **params: Any
+    ) -> Mapping[str, Any]:
+        """``taobao.trades.sold.get``; fields/filters are configurable."""
+        return await self.read_only('taobao.trades.sold.get', params, now=now)
+
+    async def items_onsale_get(
+        self, *, now: datetime | None = None, **params: Any
+    ) -> Mapping[str, Any]:
+        """``taobao.items.onsale.get``; unverified with live permissions."""
+        return await self.read_only('taobao.items.onsale.get', params, now=now)
+
+    async def items_listing_get(
+        self, *, now: datetime | None = None, **params: Any
+    ) -> Mapping[str, Any]:
+        """Legacy ``taobao.items.listing.get``; availability unverified."""
+        return await self.read_only('taobao.items.listing.get', params, now=now)
+
+    async def item_get(
+        self, *, now: datetime | None = None, **params: Any
+    ) -> Mapping[str, Any]:
+        """``taobao.item.get`` using explicit ``num_iid`` and ``fields``."""
+        return await self.read_only('taobao.item.get', params, now=now)
 
     # -- publish -------------------------------------------------
 

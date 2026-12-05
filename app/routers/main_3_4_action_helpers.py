@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
 from typing import Any
 
 from fastapi import HTTPException
@@ -23,7 +24,10 @@ from app.main_3_4.slot_utils import (
     effective_slot_index,
     extract_borrowed_sources_by_slot,
 )
-from app.models.main_3_4 import Main34Candidate, Main34Item
+from app.main_3_4.state import WorkbenchItemStatus, WritebackStatus
+from app.main_3_4.writeback import ReadbackStatus, WritebackOutcome
+from app.models.main_3_4 import Main34Candidate, Main34Item, Main34Writeback
+from app.taobao_publish.submit_contract import GateResolution
 
 
 def explicit_generate_slot_opts(
@@ -74,12 +78,11 @@ def merge_retry_plan(
 ) -> dict[str, Any]:
     if not target_slots:
         return {'target_slots': None}
-    overrides, counts = build_slot_retry_plan(
+    _overrides, counts = build_slot_retry_plan(
         all_cands, target_slots, increment_retry=increment_retry
     )
     opts: dict[str, Any] = {
         'target_slots': list(target_slots),
-        'slot_method_overrides': overrides or None,
         'slot_retry_counts': counts or None,
     }
     if borrow_source_slot is not None:
@@ -151,3 +154,105 @@ async def resolve_retry_target_slots(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return sorted(validated), True, inferred_aspect
+
+
+def idempotent_done_writeback(
+    item: Main34Item,
+    primary: Main34Candidate,
+    active: Sequence[Main34Candidate],
+    all_wbs: Sequence[Main34Writeback],
+    target_ids: Sequence[str],
+    *,
+    store_id: str,
+    manual_upload_url: str,
+    manual_slots: list[Any],
+    build_response_fn: Any,
+) -> Any | None:
+    """Return existing resolved response when DONE item repeats writeback."""
+    if item.status != WorkbenchItemStatus.DONE.value:
+        return None
+    target_set = set(target_ids)
+    matched = None
+    for wb in all_wbs:
+        if (
+            wb.status != WritebackStatus.DONE.value
+            or wb.gate_resolution != GateResolution.RESOLVED.value
+        ):
+            continue
+        snap = repo.parse_json_dict(wb.after_snapshot) or {}
+        wb_cids = snap.get('candidate_ids')
+        if isinstance(wb_cids, list) and target_set.issubset(
+            {str(x) for x in wb_cids}
+        ):
+            matched = wb
+            break
+        if len(target_ids) == 1 and wb.candidate_id == target_ids[0]:
+            matched = wb
+            break
+    if matched is None:
+        raise HTTPException(
+            status_code=409,
+            detail='该商品已在千牛完成补图，无需重复落位；请刷新列表查看最新状态。',
+        )
+    outcome = WritebackOutcome(
+        resolution=GateResolution.RESOLVED,
+        item_status=WorkbenchItemStatus.DONE,
+        writeback_status=WritebackStatus.DONE,
+        readback_status=ReadbackStatus.MATCHED,
+        auto_reupload_allowed=False,
+    )
+    item_out = repo.item_to_out(
+        item,
+        latest_candidate=primary,
+        candidates=active,
+        latest_writeback=matched,
+    )
+    return build_response_fn(
+        outcome,
+        store_id=store_id,
+        item_id=item.item_id,
+        primary_candidate=primary,
+        writeback=matched,
+        item_out=item_out,
+        manual_upload_url=manual_upload_url,
+        manual_slots=manual_slots,
+    )
+
+
+def build_unlock_writeback_record(
+    store_id: str,
+    item: Main34Item,
+    anchor_cand_id: str,
+    user: Any,
+    now: str,
+    note: str,
+    gate_code: str,
+) -> Main34Writeback:
+    """Create the audit ledger row for an explicit readback-mismatch unlock."""
+    return Main34Writeback(
+        workbench_item_id=item.id,
+        store_id=store_id,
+        item_id=item.item_id,
+        candidate_id=anchor_cand_id,
+        before_snapshot='{}',
+        after_snapshot=json.dumps(
+            {
+                'readback_unlock': {
+                    'unlocked_by': user.id,
+                    'unlocked_username': user.username,
+                    'unlocked_at': now,
+                    'note': note,
+                    'previous_status': item.status,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        status=WritebackStatus.PENDING_WRITEBACK.value,
+        gate_resolution=GateResolution.RESOLVED.value,
+        gate_code=gate_code,
+        manual_upload_url=None,
+        auto_reupload_allowed=False,
+        error=None,
+        created_at=now,
+        updated_at=now,
+    )

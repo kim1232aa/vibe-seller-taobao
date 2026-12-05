@@ -11,6 +11,7 @@ import {
   listTarget,
   scheduleTarget,
   taskTarget,
+  validateSellerToolSearch,
 } from '../lib/route'
 
 describe('parseNav — top-level view', () => {
@@ -26,6 +27,11 @@ describe('parseNav — top-level view', () => {
   it('maps /workspace and /settings', () => {
     expect(parseNav('/workspace').appView).toBe('workspace')
     expect(parseNav('/settings/ai').appView).toBe('settings')
+  })
+  it('keeps a bookmarked seller tool and its store when the page reloads', () => {
+    expect(parseNav('/stores/s1/tools/items')).toMatchObject({ storeId: 's1', sellerTool: 'items' })
+    expect(parseNav('/tools/library')).toMatchObject({ storeId: null, sellerTool: 'library' })
+    expect(parseNav('/tasks').sellerTool).toBeNull()
   })
   it('schedules stay under the tasks view, scheduled subtab', () => {
     expect(parseNav('/schedules').appView).toBe('tasks')
@@ -113,5 +119,21 @@ describe('settings slug ↔ tab id', () => {
   })
   it('defaults to the first tab, AI', () => {
     expect(parseNav('/settings').settingsTab).toBe('aiAgent')
+  })
+})
+
+
+describe('seller tool product handoff search', () => {
+  it('keeps valid item and project ids across reloads', () => {
+    expect(validateSellerToolSearch({ item: '100000000001', project: 'vs_bound123456' })).toEqual({
+      item: '100000000001', project: 'vs_bound123456',
+    })
+  })
+  it('keeps numeric product IDs from manually opened or bookmarked URLs', () => {
+    expect(validateSellerToolSearch({ item: 100000000001 })).toEqual({ item: '100000000001' })
+  })
+  it('discards malformed query values without crashing the workbench', () => {
+    expect(validateSellerToolSearch({ item: { id: 'unexpected' }, project: ['vs_demo'] })).toEqual({})
+    expect(validateSellerToolSearch({ item: ' ../wrong ', project: 'not/a/project' })).toEqual({})
   })
 })

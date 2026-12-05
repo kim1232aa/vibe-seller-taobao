@@ -15,10 +15,14 @@ import type { SettingsTab } from '../views/SettingsView'
 // to Integrations, where the API-key card now lives.
 const SLUG_TO_TAB: Record<string, SettingsTab> = {
   ai: 'aiAgent',
+  'request-logs': 'requestLogs',
+  'chatgpt-pool': 'chatgptPool',
   'api-tokens': 'integrations',
 }
 const TAB_TO_SLUG: Partial<Record<SettingsTab, string>> = {
   aiAgent: 'ai',
+  requestLogs: 'request-logs',
+  chatgptPool: 'chatgpt-pool',
 }
 
 export function settingsTabToSlug(tab: SettingsTab): string {
@@ -32,6 +36,8 @@ export function slugToSettingsTab(slug: string): SettingsTab {
 // /settings lands, so reordering the tabs moves the default with them.
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   'aiAgent',
+  'requestLogs',
+  'chatgptPool',
   'integrations',
   'email',
   'general',
@@ -42,6 +48,7 @@ export const DEFAULT_SETTINGS_SLUG = settingsTabToSlug(SETTINGS_TABS[0])
 
 export interface NavState {
   appView: AppView
+  sellerTool: string | null
   settingsTab: SettingsTab
   taskId: string | null
   storeId: string | null
@@ -64,6 +71,11 @@ export function listTarget(storeId: string | null, scheduled: boolean) {
       : { to: '/stores/$storeId' as const, params: { storeId } }
   }
   return { to: scheduled ? '/schedules' as const : '/tasks' as const }
+}
+export function sellerToolTarget(tool: string, storeId?: string | null) {
+  return storeId
+    ? { to: '/stores/$storeId/tools/$tool' as const, params: { storeId, tool } }
+    : { to: '/tools/$tool' as const, params: { tool } }
 }
 export function scheduleTarget(storeId: string | null, scheduleId: string | null) {
   if (!scheduleId) return listTarget(storeId, true)
@@ -97,6 +109,7 @@ export function parseNav(pathname: string): NavState {
     pathname.match(/^\/settings\/([^/]+)/)?.[1] || DEFAULT_SETTINGS_SLUG
   return {
     appView,
+    sellerTool: pathname.match(/^\/(?:stores\/[^/]+\/)?tools\/([^/]+)\/?$/)?.[1] ?? null,
     settingsTab: slugToSettingsTab(tabSlug),
     // Task and schedule paths come in a flat and a store-nested form
     // (/stores/$storeId/tasks|schedules/$id) — the nested form keeps the
@@ -108,4 +121,13 @@ export function parseNav(pathname: string): NavState {
     taskSubTab: SCHEDULE_LIST.test(pathname) ? 'scheduled' : 'onetime',
     landing: pathname === '/',
   }
+}
+
+export function validateSellerToolSearch(search: Record<string, unknown>): { item?: string; project?: string } {
+  const result: { item?: string; project?: string } = {}
+  const item = typeof search.item === 'number' && Number.isSafeInteger(search.item) && search.item > 0
+    ? String(search.item) : search.item
+  if (typeof item === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item)) result.item = item
+  if (typeof search.project === 'string' && /^vs_[A-Za-z0-9_-]{1,60}$/.test(search.project)) result.project = search.project
+  return result
 }

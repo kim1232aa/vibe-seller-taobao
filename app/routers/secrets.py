@@ -9,8 +9,12 @@ forms. One endpoint shape covers every secret-bearing resource:
 * ``chat_bot``        — ``webhook_url`` / ``secret``
 * ``email_account``   — ``password`` (decrypted)
 * ``ziniao_account``  — ``password`` (decrypted)
-* ``vision``          — ``kie_api_key`` / ``magpie_api_key``
+* ``vision``          — ``kie_api_key`` / ``magpie_api_key`` /
+  ``birdsun_api_keys`` / ``nano_banana_api_key``
 * ``dida365``         — ``client_secret``
+* ``chatgpt_core``    — ``api_key`` (the optional relay)
+* ``chatgpt_account`` — one pool account by ``token_id``:
+  ``access_token`` or ``export`` (its CPA JSON record)
 
 Body ``{resource, id, field}`` (``id`` unused for the singleton
 resources) → ``{resource, id, field, value}``.
@@ -41,6 +45,8 @@ no-store`` and flagged as a deliberate disclosure so the guard
 middleware lets it through untouched.
 """
 
+import asyncio
+import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -49,6 +55,9 @@ from fastapi.responses import JSONResponse
 from app.agent_mcp.redact import is_secret_key
 from app.ai.profiles import ProfileManager
 from app.auth import require_admin
+from app.chatgpt_core.accounts import anonymize_token
+from app.chatgpt_core.runtime import default_runtime
+from app.chatgpt_core_settings import get_relay_api_key
 from app.database import async_session
 from app.models.chat_bot import ChatBot
 from app.models.email_account import EmailAccount
@@ -57,7 +66,13 @@ from app.models.ziniao_account import ZiniaoAccount
 from app.rest_secret_guard import mark_secret_disclosure
 from app.routers.dida365_oauth import load_backend_config
 from app.utils.crypto import decrypt_password
-from app.vision import get_kie_api_key, get_magpie_api_key
+from app.vision import (
+    get_birdsun_api_keys,
+    get_kie_api_key,
+    get_magpie_api_key,
+    get_nano_banana_api_key,
+)
+from app.vision_gateways import KEY_SEP
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +132,8 @@ async def _reveal_vision_key(_resource_id: str, field: str):
     getters = {
         'kie_api_key': get_kie_api_key,
         'magpie_api_key': get_magpie_api_key,
+        'birdsun_api_keys': lambda: KEY_SEP.join(get_birdsun_api_keys()),
+        'nano_banana_api_key': get_nano_banana_api_key,
     }
     getter = getters.get(field)
     if getter is None:
@@ -131,6 +148,51 @@ async def _reveal_dida_secret(_resource_id: str, field: str):
     return decrypt_password(enc) if enc else None
 
 
+async def _reveal_chatgpt_core(_resource_id: str, field: str):
+    if field != 'api_key':
+        return None
+    return get_relay_api_key() or None
+
+
+_CPA_EXPORT_FIELDS = (
+    'id_token',
+    'access_token',
+    'refresh_token',
+    'account_id',
+    'last_refresh',
+    'email',
+    'type',
+    'expired',
+)
+
+
+def _chatgpt_account_record(token_id: str) -> dict | None:
+    runtime = default_runtime()
+    for account in runtime.accounts.list_accounts():
+        if anonymize_token(account.get('access_token')) == token_id:
+            return account
+    return None
+
+
+async def _reveal_chatgpt_account(resource_id: str, field: str):
+    """One pool account, for copy / export from the pool panel.
+
+    ``access_token`` is the bare token; ``export`` is the CPA JSON record
+    chatgpt2api exports (the same eight keys, ``type`` defaulting to
+    ``codex``), so an export round-trips through the importer.
+    """
+    if field not in {'access_token', 'export'}:
+        return None
+    account = await asyncio.to_thread(_chatgpt_account_record, resource_id)
+    if account is None:
+        return None
+    if field == 'access_token':
+        return account.get('access_token') or None
+    record = {key: account.get(key) or '' for key in _CPA_EXPORT_FIELDS}
+    record['type'] = account.get('export_type') or 'codex'
+    return json.dumps(record, ensure_ascii=False, indent=2)
+
+
 # resource name -> (needs an id, resolver). One shape for every
 # secret-bearing resource the server stores.
 REVEAL_RESOURCES: dict[str, tuple[bool, object]] = {
@@ -140,6 +202,8 @@ REVEAL_RESOURCES: dict[str, tuple[bool, object]] = {
     'ziniao_account': (True, _reveal_ziniao_password),
     'vision': (False, _reveal_vision_key),
     'dida365': (False, _reveal_dida_secret),
+    'chatgpt_core': (False, _reveal_chatgpt_core),
+    'chatgpt_account': (True, _reveal_chatgpt_account),
 }
 
 

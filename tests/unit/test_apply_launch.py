@@ -26,6 +26,10 @@ class TestApplyHandoff:
     def _unlocked(self, monkeypatch):
         """These test the handoff, not the lock (which has its own)."""
         monkeypatch.setattr(pu, 'apply_in_progress', lambda: None)
+        # Keep the handoff document hermetic: its uv path is only embedded as
+        # a string for the detached helper, so it must not depend on a real uv
+        # being discoverable on this machine's PATH.
+        monkeypatch.setattr(pu, 'uv_binary', lambda: 'uv-stub')
 
     def test_the_helper_is_copied_out_of_the_package(
         self, bundle_home, tmp_path, monkeypatch
@@ -211,6 +215,12 @@ class TestServerPort:
     `--port` — which is every test instance, `start.sh` on a busy port,
     and the Windows CI legs.
     """
+
+    @pytest.fixture(autouse=True)
+    def _stub_uv_binary(self, monkeypatch):
+        # apply_args embeds the uv path as a plain string for the detached
+        # helper; stub it so these port tests never need a real uv on PATH.
+        monkeypatch.setattr(pu, 'uv_binary', lambda: 'uv-stub')
 
     def test_the_live_listener_wins_over_the_default(self, monkeypatch):
         monkeypatch.setattr(al, 'listening_ports', lambda: [7791])

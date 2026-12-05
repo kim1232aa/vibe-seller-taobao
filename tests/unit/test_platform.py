@@ -100,25 +100,27 @@ class TestAgentVenvPython:
 
 
 class TestPrependToPath:
-    def test_prepends_single_dir(self):
+    def test_prepends_single_dir(self, tmp_path):
+        directory = tmp_path / 'a'
         env = {'PATH': '/usr/bin'}
-        plat.prepend_to_path(env, Path('/a'))
-        parts = env['PATH'].split(plat.os.pathsep)
-        assert parts[0] == '/a'
-        assert parts[-1] == '/usr/bin'
+        plat.prepend_to_path(env, directory)
+        assert env['PATH'].split(os.pathsep) == [str(directory), '/usr/bin']
 
-    def test_prepends_multiple_dirs(self):
+    def test_prepends_multiple_dirs(self, tmp_path):
+        first, second = tmp_path / 'a', tmp_path / 'b'
         env = {'PATH': '/usr/bin'}
-        plat.prepend_to_path(env, Path('/a'), Path('/b'))
-        parts = env['PATH'].split(plat.os.pathsep)
-        assert parts[0] == '/a'
-        assert parts[1] == '/b'
-        assert parts[2] == '/usr/bin'
+        plat.prepend_to_path(env, first, second)
+        assert env['PATH'].split(os.pathsep) == [
+            str(first),
+            str(second),
+            '/usr/bin',
+        ]
 
-    def test_empty_path(self):
+    def test_empty_path(self, tmp_path):
+        directory = tmp_path / 'a'
         env = {}
-        plat.prepend_to_path(env, Path('/a'))
-        assert env['PATH'] == '/a'
+        plat.prepend_to_path(env, directory)
+        assert env['PATH'] == str(directory)
 
 
 # -- Process management -----------------------------------------------
@@ -223,6 +225,16 @@ class TestFindPidListeningOnPort:
         s.close()
         assert plat.find_pid_listening_on_port(port) is None
 
+    def test_established_connection_without_listener_does_not_own_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            client = socket.create_connection(('127.0.0.1', port), timeout=2)
+            connection, _ = listener.accept()
+        with client, connection:
+            assert plat.find_pid_listening_on_port(port) is None
+
 
 # -- File permissions -------------------------------------------------
 
@@ -232,12 +244,18 @@ class TestSafeChmod:
         monkeypatch.setattr(plat, 'IS_WINDOWS', False)
         f = tmp_path / 'test.txt'
         f.touch()
-        plat.safe_chmod(f, 0o600)
-        assert f.stat().st_mode & 0o777 == 0o600
+        if os.name == 'nt':
+            with patch.object(plat.os, 'chmod', wraps=os.chmod) as chmod:
+                plat.safe_chmod(f, 0o600)
+                chmod.assert_called_once_with(str(f), 0o600)
+        else:
+            plat.safe_chmod(f, 0o600)
+            assert f.stat().st_mode & 0o777 == 0o600
 
     def test_windows_noop(self, monkeypatch, tmp_path):
         monkeypatch.setattr(plat, 'IS_WINDOWS', True)
         f = tmp_path / 'test.txt'
         f.touch()
-        plat.safe_chmod(f, 0o600)
-        # The key test is that no exception is raised.
+        with patch.object(plat.os, 'chmod', wraps=os.chmod) as chmod:
+            plat.safe_chmod(f, 0o600)
+            chmod.assert_not_called()

@@ -20,8 +20,12 @@ INSTALL_SH = REPO_ROOT / 'install.sh'
 # crucially npm/node — so the script runs as if on a fresh machine.
 _INFRA_TOOLS = ('dirname', 'grep', 'uname', 'sed', 'awk', 'cut', 'cat', 'tr')
 
+# install.sh is the macOS/Linux installer; these need symlinks and its paths.
+_POSIX_HOST = pytest.mark.skipif(os.name == 'nt', reason='POSIX host')
+
 
 @pytest.mark.unit
+@_POSIX_HOST
 def test_check_only_survives_missing_npm(tmp_path):
     """`install.sh --check-only` must not abort with 127 when npm is absent.
 
@@ -110,6 +114,7 @@ def _run_print_path(tmp_path, extra_bin_files=()):
 
 
 @pytest.mark.unit
+@_POSIX_HOST
 def test_print_path_makes_local_uv_resolvable(tmp_path):
     """`--print-path` must emit a PATH on which a ~/.local/bin uv resolves.
 
@@ -811,6 +816,7 @@ def _install_node_no_brew(tmp_path, **env):
 
 
 @pytest.mark.unit
+@_POSIX_HOST
 def test_macos_without_homebrew_installs_node_tarball(tmp_path):
     result, calls = _install_node_no_brew(tmp_path)
     assert result.returncode == 0, result.stderr

@@ -131,6 +131,8 @@ WEB_BROWSER_SLUG = '_web'
 # browser-use's random /tmp dirs with a stable path).
 DOWNLOADS_DIR = VIBE_SELLER_DIR / 'downloads'
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+MATERIAL_CENTER_DIR = VIBE_SELLER_DIR / 'material_center'
+MATERIAL_CENTER_DIR.mkdir(parents=True, exist_ok=True)
 
 # browser-harness (browser-use 0.13) daemon runtime + tmp dirs.
 #

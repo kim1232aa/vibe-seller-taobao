@@ -156,7 +156,10 @@ def test_mark_at_starts_a_window_at_a_moment(console):
         f'{console.base}/campaign/{CAMPAIGN_B}', timeout=5
     ) as r:
         assert r.status == 200
-    moment = time.time()
+    # Windows' clock ticks every ~15 ms: wait out the hit's own tick.
+    hit = time.time()
+    while (moment := time.time()) <= hit:
+        time.sleep(0.001)
     since = console.mark_at(moment)
     assert not console.fetched_campaign(CAMPAIGN_B, since=since)
     with urllib.request.urlopen(

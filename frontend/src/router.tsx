@@ -31,7 +31,7 @@ import {
   redirect,
 } from '@tanstack/react-router'
 import App from './App'
-import { DEFAULT_SETTINGS_SLUG } from './lib/route'
+import { DEFAULT_SETTINGS_SLUG, validateSellerToolSearch } from './lib/route'
 
 const rootRoute = createRootRoute({ component: App })
 
@@ -128,6 +128,8 @@ const routeTree = rootRoute.addChildren([
   workspaceRoute,
   settingsIndexRoute,
   settingsTabRoute,
+  createRoute({ getParentRoute: () => rootRoute, path: 'tools/$tool', validateSearch: validateSellerToolSearch }),
+  createRoute({ getParentRoute: () => rootRoute, path: 'stores/$storeId/tools/$tool', validateSearch: validateSellerToolSearch }),
 ])
 
 export const router = createRouter({ routeTree })

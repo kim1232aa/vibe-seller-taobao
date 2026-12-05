@@ -235,7 +235,14 @@ async def _recover_cancelled_item(
                 ):
                     return
                 cands = await repo.list_candidates(db, item.id)
-                next_status = _recovered_snapshot(item, cands)
+                # A user cancel hands unreviewed images to the person; a
+                # shutdown leaves them for the review worker at next boot.
+                next_status = _recovered_snapshot(
+                    item,
+                    cands,
+                    resume_ai_review=progress.status
+                    is BatchItemStatus.INTERRUPTED,
+                )
                 if next_status is None:
                     return
                 item.status = next_status.value
@@ -614,7 +621,24 @@ async def resume_batch_job(
     ):
         raise HTTPException(409, 'Only the latest interrupted batch can resume')
     refs = [i.id for i in pending]
-    body = BatchRequest.model_validate({**old.options, 'item_ids': refs})
+    options = dict(old.options)
+    # Legacy interrupted batches may still carry removed 'extend'/'outpaint'
+    # strategies; coerce them to the current pure-AI contract instead of a 422.
+    if options.get('generation_method') is not None:
+        options['generation_method'] = 'ai'
+    if options.get('ai_mode') is not None:
+        options['ai_mode'] = 'full_image'
+    if options.get('prompt_style') is not None:
+        options['prompt_style'] = 'auto'
+    if options.get('generation_methods'):
+        options['generation_methods'] = {
+            k: 'ai' for k in options['generation_methods']
+        }
+    if options.get('ai_modes'):
+        options['ai_modes'] = {
+            k: 'full_image' for k in options['ai_modes']
+        }
+    body = BatchRequest.model_validate({**options, 'item_ids': refs})
     reviewer = reviewer_for_model(reviewer, body.review_model)
     items = await _resolve_items(
         db,

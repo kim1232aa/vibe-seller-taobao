@@ -2,7 +2,8 @@
 
 Each adapter talks only to the official gateway and takes an injected
 :class:`~app.open_platform.base.Transport`, so tests (and the publish
-UI) can run without a socket.  Nothing here is wired into a router yet.
+UI) can run without a socket. The read-only settings router is defined
+in ``app.routers.open_platform``; publishing is not exposed there.
 """
 
 from __future__ import annotations

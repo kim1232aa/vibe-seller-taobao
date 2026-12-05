@@ -7,7 +7,7 @@ import { initReactI18next } from 'react-i18next'
 import zhTranslation from '../i18n/locales/zh/translation.json'
 import enTranslation from '../i18n/locales/en/translation.json'
 import { CollectItemPane } from '../components/collect/CollectItemPane'
-import { collectApi, publishApi, type PublishListingOptions } from '../api'
+import { api, collectApi, publishApi, type PublishListingOptions } from '../api'
 import { makeStore } from '../test/factories'
 import type { CollectedItemDetail, CollectedItemSummary } from '../types'
 
@@ -151,6 +151,76 @@ describe('CollectItemPane with persisted records & store publish status', () => 
 
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('opens and retries the blocked product collection through its own handle', async () => {
+    vi.spyOn(collectApi, 'listRecords').mockResolvedValue({ total: 0, limit: 50, offset: 0, items: [] })
+    vi.spyOn(collectApi, 'getRecord').mockResolvedValue(sampleDetail)
+    const post = vi.spyOn(api, 'post')
+      .mockResolvedValueOnce({
+        ok: false, access_status: 'verification_required', human_required: true,
+        human_action_hint: '商品页等待人工处理', takeover_id: 'item-demo',
+      })
+      .mockResolvedValueOnce({ focused: true })
+      .mockResolvedValueOnce({ record_id: 'rec-1' })
+    const onCollected = vi.fn()
+    render(wrap(<CollectItemPane stores={[store1]} selectedStore={store1} onCollected={onCollected} />))
+    fireEvent.change(screen.getAllByPlaceholderText('粘贴淘宝/天猫/1688/抖音链接或 ID')[0], {
+      target: { value: '100000000099' },
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: '开始采集' })[0])
+    expect(await screen.findByText('商品页等待人工处理')).toBeInTheDocument()
+    expect(post).toHaveBeenNthCalledWith(1, '/api/collect/item', {
+      url: '100000000099', store_id: 'store-1', human_takeover: true,
+    }, expect.any(Object))
+    expect(onCollected).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '打开验证页' }))
+    await waitFor(() => expect(post).toHaveBeenNthCalledWith(2, '/api/collect/takeovers/item-demo/human-page'))
+    fireEvent.click(screen.getByRole('button', { name: '重试本次采集' }))
+    await waitFor(() => expect(post).toHaveBeenNthCalledWith(3, '/api/collect/takeovers/item-demo/retry', undefined, expect.any(Object)))
+    expect(onCollected).toHaveBeenCalledWith('rec-1')
+    expect(screen.queryByRole('button', { name: '打开验证页' })).toBeNull()
+  })
+
+  it('keeps the category review with its item and store and requires a fresh preview after adoption', async () => {
+    vi.spyOn(collectApi, 'listRecords').mockResolvedValue({ total: 1, limit: 50, offset: 0, items: [sampleSummary] })
+    vi.spyOn(collectApi, 'getRecord').mockResolvedValue(sampleDetail)
+    const preview = vi.spyOn(publishApi, 'preview').mockImplementation(async body => {
+      const config = body.fix_config?.categoryFallback as { selected_cat_id?: string } | undefined
+      return {
+        collected_item_id: sampleDetail.id, store_id: body.store_id, store_name: '',
+        target_platform: 'taobao', endpoint_mode: 'v2', passed_filters: true,
+        filter_reasons: [], dropped_sku_paths: [], applied_fixes: [], fix_warnings: [],
+        payload: {}, validation: { ok: true, errors: [], warnings: [] },
+        goods_state: config ? { categoryFallback: {
+          applied: !!config.selected_cat_id, suggested: !config.selected_cat_id, authorized: false,
+          rule: config.selected_cat_id ? 'confirmed' : 'suggest', replacement_cat_id: '1001',
+          replacement_cat_name: '棉织品', original_cat_id: '2001', matched_keywords: ['纯棉'], unverified: [],
+        } } : {},
+      }
+    })
+    const execute = vi.spyOn(publishApi, 'execute')
+    render(wrap(<CollectItemPane stores={[store1, store2]} selectedStore={store1} />))
+    fireEvent.click(await screen.findByText(sampleDetail.title!))
+    fireEvent.click(await screen.findByRole('button', { name: '发布到店铺' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /启用类目核对/ }))
+    fireEvent.change(screen.getByRole('textbox', { name: /授权白名单/ }), { target: { value: '1001,棉织品,1,,纯棉' } })
+    const check = () => fireEvent.click(screen.getByRole('button', { name: /预检 &/ }))
+    const submit = () => screen.getByRole('button', { name: /提交发布到选中的/ })
+    check()
+    fireEvent.click(await screen.findByRole('button', { name: /采纳此类目/ }))
+    expect(submit()).toBeDisabled()
+    check()
+    await waitFor(() => expect(submit()).toBeEnabled())
+    expect(preview.mock.lastCall?.[0].fix_config?.categoryFallback).toMatchObject({ selected_cat_id: '1001' })
+    fireEvent.click(screen.getByRole('checkbox', { name: /天猫二店/ }))
+    expect(submit()).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox', { name: /淘宝一店/ }))
+    expect(screen.getByRole('checkbox', { name: /启用类目核对/ })).not.toBeChecked()
+    check()
+    await waitFor(() => expect(preview.mock.lastCall?.[0].store_id).toBe(store2.id))
+    expect(preview.mock.lastCall?.[0].fix_config).not.toHaveProperty('categoryFallback')
+    expect(execute).not.toHaveBeenCalled()
   })
 
   it('lists persisted collect records, shows published stores, previews and executes publish', async () => {

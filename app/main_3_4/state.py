@@ -6,7 +6,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
+from app.config import AI_BOT_ROLE
+
 DEFAULT_MAX_AUTO_RETRIES = 2
+HUMAN_DIRECT_SOURCE = 'human_direct'
 
 
 class WorkbenchItemStatus(StrEnum):
@@ -397,6 +400,41 @@ def apply_human_review(
     if decision == HumanDecision.APPROVE:
         return transition(evaluated, WorkbenchItemStatus.PENDING_WRITEBACK)
     return transition(evaluated, WorkbenchItemStatus.HUMAN_REJECTED)
+
+
+def approve_human_direct_writeback(
+    snapshot: ItemStateSnapshot,
+    *,
+    operator: str,
+    role: str,
+    source: str,
+    validated_candidate_ids: Sequence[str],
+) -> ItemStateSnapshot:
+    """Authorize this operator's preflighted writeback, not future requests."""
+    if (
+        source != HUMAN_DIRECT_SOURCE
+        or not role
+        or role == AI_BOT_ROLE
+        or not operator.strip()
+    ):
+        raise StateTransitionError('Direct writeback requires a human operator')
+    if not validated_candidate_ids:
+        raise StateTransitionError('Direct writeback requires validated images')
+    if snapshot.status in (
+        WorkbenchItemStatus.WRITING,
+        WorkbenchItemStatus.PENDING_PUBLISH,
+        WorkbenchItemStatus.READBACK_CHECKING,
+        WorkbenchItemStatus.READBACK_FAILED,
+    ):
+        raise StateTransitionError(
+            f'Cannot start direct writeback from {snapshot.status.value}'
+        )
+    return replace(
+        snapshot,
+        status=WorkbenchItemStatus.PENDING_WRITEBACK,
+        human_decision=HumanDecision.APPROVE,
+        readback_outcome=None,
+    )
 
 
 def begin_writeback(snapshot: ItemStateSnapshot) -> ItemStateSnapshot:

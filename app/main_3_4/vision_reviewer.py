@@ -17,15 +17,24 @@ from typing import Any
 
 import httpx
 
-from app import vision
+from app import vision, vision_gateways, vision_magpie
+from app.main_3_4.compliance_rules import (
+    COMPLEMENTARY_DEDUPLICATION_PROMPT as COMPLEMENTARY_DEDUPLICATION_PROMPT,
+    COMPLEMENTARY_JSON_SCHEMA_PROMPT,
+    COMPLEMENTARY_STRICT_QC_ADDENDUM,
+    COMPLIANCE_RULES_PROMPT,
+    build_complementary_review_lead,
+)
 from app.main_3_4.concurrency import make_loop_semaphore
 from app.main_3_4.review import (
+    COMPLIANCE_CHECK_KEYS,
     VISION_CHECK_KEYS,
     AIReviewVerdict,
     VisionReviewInput,
     VisionReviewOutcome,
     parse_vision_response,
 )
+from app.main_3_4.sight_check import check_model_sees
 
 # 2026-11-24 magpie /v1/chat/completions on a real 3:4 main image:
 # blind auto/deepseek-v4.1-flash prompt_tokens=127; real vision
@@ -38,6 +47,8 @@ KNOWN_NON_VISION_MODELS = frozenset({
     # 2026-11-26 probe on a real pair: replied "我是一个仅支持文本的模型"
     'auto/gpt-6.1-sol',
     'auto/gpt-6.1-terra',
+    # Probe observed ~460 prompt tokens and hallucinated differences.
+    'auto/gemini-4-argon',
 })
 # Reviewer ids that passed a 3-pair probe on 2026-11-26 (kept product
 # passed, dropped selling point rejected, mismatched pair rejected). The
@@ -53,7 +64,6 @@ VERIFIED_REVIEW_MODEL_IDS: tuple[str, ...] = (
     'auto/deepseek-v4-pro',
     'auto/minimax-m3.1-flash',
     'auto/doubao-seed-2.1-pro',
-    'auto/step-5-preview',
 )
 DEFAULT_REVIEW_MODEL = VERIFIED_REVIEW_MODEL_IDS[0]
 KNOWN_IDENTITY_PREFIXES: tuple[str, ...] = (
@@ -102,9 +112,14 @@ _JSON_SCHEMA_PROMPT = (
     'added_elements (string array of text, badges, stickers, or items ADDED '
     'in the candidate that did not exist in the original; [] if none), '
     'corrupted_original_text (string array of original text distorted, '
-    'garbled, or damaged in the candidate; [] if none), reasons (string '
-    'array), checks (booleans for '
+    'garbled, or damaged in the candidate; [] if none), '
+    'compliance_issues (string array of any PRC Advertising Law '
+    'extreme/false/medical efficacy claims, Taobao platform rule violations, '
+    'or prohibited/hazardous items visible in the candidate image; '
+    '[] if compliant), reasons (string array), checks (booleans for '
     + ', '.join(VISION_CHECK_KEYS)
+    + '; extra compliance booleans: '
+    + ', '.join(COMPLIANCE_CHECK_KEYS)
     + '). If you cannot see the image(s), do not invent contents.'
 )
 
@@ -143,10 +158,15 @@ _AI_STRICT_QC_ADDENDUM = (
     '2）货对版与无变形（对应 same_product、appearance_consistent、subject_intact、'
     'no_artifacts）：商品本体是否被改形、变色、换款、拉伸或明显缩小；'
     '3）无新增元素（对应 no_extra_items、no_prohibited_overlay）：是否新增了原图不存在的'
-    '卖点文案、角标、价格、促销语、品牌或物体；'
-    '4）接缝与色差检查：若采用原图上下文字带贴回，中间 AI 区域与上下边带衔接处是否存在'
-    '明显接缝、断层、色差或重影（如有问题请写入 reasons 文本，不要新增 check key）。'
+    '卖点文案、角标、价格、促销语、品牌或物体。'
 )
+
+
+def _is_complementary_review(
+    review_input: VisionReviewInput, *, reference_count: int
+) -> bool:
+    target_aspect = (review_input.target_aspect or '3:4').strip()
+    return reference_count > 1 or target_aspect == '1:1'
 
 
 def build_review_prompt(
@@ -157,35 +177,30 @@ def build_review_prompt(
 ) -> str:
     """Assemble the single authoritative review prompt for extend & AI slots."""
     target_aspect = (review_input.target_aspect or '3:4').strip()
+    is_complementary = has_reference_image and _is_complementary_review(
+        review_input, reference_count=reference_count
+    )
     if not has_reference_image:
         lead = _SINGLE_IMAGE_PROMPT
-    elif reference_count > 1 or target_aspect == '1:1':
-        ref_desc = (
-            f'前 {reference_count} 张图是原商品的 1:1 参考主图，最后一张（第 {reference_count + 1} 张）'
-            if reference_count > 1
-            else '图 1 是原图（1:1 原主图），图 2 '
-        )
-        lead = (
-            f'{ref_desc}是根据参考图新生成的 {target_aspect} 候选图。'
-            '审核第一要务是候选图与原参考图商品的一致性，按以下顺序判断：'
-            '1）商品主体一致：候选图里的商品必须还是参考图那一款商品，'
-            '款式、颜色、材质、图案、核心特征一致；改用互补新角度/构图属于正常，'
-            '但主体缺失、被替换、款式或颜色改变，判 reject。'
-            '2）文字与卖点一致：保留的原有文字、标签、角标必须清晰无乱码；'
-            '出现缺笔、畸变或乱码，判 reject。'
-            '3）没有新增：候选图不得出现参考图没有的促销语、价格、品牌或无关物体；'
-            '有新增判 reject。'
-            '先分别写出参考图和候选图各自的商品主体与文字，再比对给结论。'
-            '一致且无新增、无乱码判 pass；确实看不清判 needs_human。'
-        )
+    elif is_complementary:
+        lead = build_complementary_review_lead(reference_count, target_aspect)
     else:
         lead = _PAIR_COMPARE_PROMPT
     is_strict = bool(review_input.strict_text_check) or (
         (review_input.generation_method or '').strip().lower() == 'ai'
     )
-    parts = [lead, _JSON_SCHEMA_PROMPT]
-    if is_strict:
-        parts.append(_AI_STRICT_QC_ADDENDUM)
+    schema_prompt = (
+        COMPLEMENTARY_JSON_SCHEMA_PROMPT
+        if is_complementary
+        else _JSON_SCHEMA_PROMPT
+    )
+    parts = [lead, COMPLIANCE_RULES_PROMPT, schema_prompt]
+    if is_strict and not (is_complementary and target_aspect == '1:1'):
+        parts.append(
+            COMPLEMENTARY_STRICT_QC_ADDENDUM
+            if is_complementary
+            else _AI_STRICT_QC_ADDENDUM
+        )
     if review_input.slot_index is not None:
         parts.append(f'Slot: #{review_input.slot_index} ({target_aspect}).')
     parts.append(f'Title: {review_input.title}')
@@ -196,7 +211,8 @@ require_https_base_url = vision.validate_magpie_base_url
 
 
 def _reject_non_vision(model_id: str) -> None:
-    if model_id in KNOWN_NON_VISION_MODELS:
+    _, bare = vision_gateways.split_gateway_model(model_id)
+    if model_id in KNOWN_NON_VISION_MODELS or bare in KNOWN_NON_VISION_MODELS:
         raise vision.VisionConfigError(
             f'review model {model_id!r} is a known non-vision id and '
             'cannot inspect pixels'
@@ -225,7 +241,9 @@ def _resolve_review_model(explicit: str | None) -> str:
     cfg = vision.load_vision_config().get('review_model')
     if isinstance(cfg, str) and cfg.strip():
         return cfg.strip()
-    return DEFAULT_REVIEW_MODEL
+    from app.main_3_4.model_registry import default_review  # noqa: PLC0415
+
+    return default_review()
 
 
 def _observation_text(value: Any) -> bool:
@@ -265,12 +283,22 @@ _CONSISTENCY_FALSE_REASONS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _consistency_violations(parsed: Mapping[str, Any]) -> tuple[str, ...]:
+def _consistency_violations(
+    parsed: Mapping[str, Any], *, complementary: bool = False
+) -> tuple[str, ...]:
     """Keys the model set to false that rule out a PASS."""
     out: list[str] = []
     for key, reason in _CONSISTENCY_FALSE_REASONS:
+        if complementary and key == 'text_same':
+            continue
         if parsed.get(key) is False:
             out.append(reason)
+    if complementary and _observation_text(
+        parsed.get('corrupted_original_text')
+        if parsed.get('corrupted_original_text') is not None
+        else parsed.get('original_text_damaged')
+    ):
+        out.append('original_text_damaged')
     return tuple(out)
 
 
@@ -282,6 +310,32 @@ def _has_rejection_evidence(parsed: Mapping[str, Any]) -> bool:
     if raw_verdict.strip().lower() != AIReviewVerdict.REJECT.value:
         return False
     return _observation_text(parsed.get('reasons'))
+
+
+def _has_compliance_evidence(parsed: Mapping[str, Any]) -> bool:
+    """Compliance findings are grounded observations, not blind output."""
+    if _observation_text(parsed.get('compliance_issues')):
+        return True
+    raw_checks = parsed.get('checks')
+    if isinstance(raw_checks, Mapping):
+        for key, value in raw_checks.items():
+            if key not in COMPLIANCE_CHECK_KEYS:
+                continue
+            if value is False or (
+                isinstance(value, Mapping) and value.get('passed') is False
+            ):
+                return True
+    elif isinstance(raw_checks, Sequence) and not isinstance(
+        raw_checks, str | bytes
+    ):
+        for entry in raw_checks:
+            if (
+                isinstance(entry, Mapping)
+                and entry.get('key') in COMPLIANCE_CHECK_KEYS
+                and entry.get('passed') is False
+            ):
+                return True
+    return False
 
 
 def _message_content(payload: Mapping[str, Any]) -> str | None:
@@ -508,28 +562,79 @@ class MagpieVisionReviewer:
             return self._base_url
         return vision.get_magpie_base_url()
 
+    def _resolve_gateway(
+        self, model: str
+    ) -> tuple[str | None, list[str], str]:
+        provider_id, inner_model = vision_gateways.split_gateway_model(model)
+        if provider_id:
+            if self._base_url is not None:
+                return (
+                    self._base_url,
+                    vision_gateways.split_gateway_keys(self._key()),
+                    inner_model,
+                )
+            providers = vision.get_image_providers()
+            provider = next(
+                (p for p in providers if p['id'] == provider_id), None
+            )
+            if provider is None or not inner_model:
+                return None, [], inner_model
+            raw_key = (
+                self._api_key
+                if self._api_key is not None
+                else provider.get('api_key')
+            )
+            return (
+                vision.validate_magpie_base_url(
+                    provider.get('base_url') or None, allow_empty=True
+                )
+                or None,
+                vision_gateways.split_gateway_keys(raw_key),
+                inner_model,
+            )
+        base = self._base()
+        if base:
+            base = vision.validate_magpie_base_url(base, allow_empty=True) or None
+        return base, vision_gateways.split_gateway_keys(self._key()), inner_model
+
     async def _post(
-        self, url: str, headers: dict[str, str], body: dict[str, Any]
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        *,
+        trust_env: bool = True,
     ) -> Any:
         if self._client is not None:
             return await self._client.post(url, headers=headers, json=body)
         factory = self._client_factory or httpx.AsyncClient
-        async with factory(timeout=_REQUEST_TIMEOUT_S) as client:
+        if self._client_factory is not None:
+            async with factory(timeout=_REQUEST_TIMEOUT_S) as client:
+                return await client.post(url, headers=headers, json=body)
+        async with factory(
+            timeout=_REQUEST_TIMEOUT_S, trust_env=trust_env
+        ) as client:
             return await client.post(url, headers=headers, json=body)
 
     async def inspect(self, review_input: VisionReviewInput) -> Any:
         """POST original + candidate image; never map a blind reply to PASS."""
         model = _resolve_review_model(self._model)
+        if not model:
+            return _needs_human('missing_review_model')
         _reject_non_vision(model)
         self.model = model
-        base = self._base()
-        if base:
-            base = require_https_base_url(base)
-        key = self._key()
-        if not key:
-            return _needs_human('missing_api_key', model=model)
+        base, keys, gateway_model = self._resolve_gateway(model)
         if not base:
             return _needs_human('missing_base_url', model=model)
+        base = require_https_base_url(base)
+        is_loopback = vision.magpie_is_loopback(base)
+        if not keys and not is_loopback:
+            return _needs_human('missing_api_key', model=model)
+        if self._client is None and self._client_factory is None:
+            sight = await check_model_sees(
+                model, base=base, keys=keys, gateway_model=gateway_model)
+            if sight.sees is False:
+                return _needs_human(f'model_cannot_see_images:{sight.answer}', model=model)
         image_url = await _as_image_url(review_input.candidate_image_path)
         if not image_url:
             return _needs_human('image_not_found', model=model)
@@ -538,11 +643,8 @@ class MagpieVisionReviewer:
         )
         if not ref_urls and review_input.reference_images:
             # References were named but none could be read (unreachable CDN,
-            # http://, missing file). That is the silent downgrade this guard
-            # exists for: a review with no original cannot judge consistency,
-            # so it goes to a person with the reason instead of comparing
-            # against nothing. A caller that passes NO reference has chosen
-            # the single-image path deliberately and keeps it.
+            # http://, missing file): defer to a person instead of comparing
+            # against nothing. No references keeps the single-image path.
             return _needs_human('reference_image_unavailable', model=model)
         prompt_text = build_review_prompt(
             review_input,
@@ -563,37 +665,44 @@ class MagpieVisionReviewer:
             'image_url': {'url': image_url},
         })
         body = {
-            'model': model,
-            'messages': [
-                {
-                    'role': 'user',
-                    'content': content_parts,
-                }
-            ],
+            'model': gateway_model,
+            'messages': [{'role': 'user', 'content': content_parts}],
         }
-        headers = {
-            'Authorization': f'Bearer {key}',
-            'User-Agent': MAGPIE_USER_AGENT,
-        }
-        try:
+
+        async def _send_once(active_key: str | None) -> Any:
+            headers = {'User-Agent': MAGPIE_USER_AGENT}
+            if active_key:
+                headers['Authorization'] = f'Bearer {active_key}'
             async with get_review_semaphore():
-                resp = await asyncio.wait_for(
-                    self._post(f'{base}/v1/chat/completions', headers, body),
+                return await asyncio.wait_for(
+                    self._post(
+                        f'{base}/v1/chat/completions',
+                        headers,
+                        body,
+                        trust_env=not is_loopback,
+                    ),
                     timeout=REVIEW_DEADLINE_S,
                 )
-        except TimeoutError:
-            # wait_for's own deadline: httpx's per-phase timeout resets on
-            # every byte, so a trickling gateway could otherwise hold the
-            # slot in "ai_reviewing" indefinitely.
-            return _needs_human('timeout', model=model)
-        except httpx.TimeoutException:
+
+        try:
+            resp = await vision_magpie.run_http_with_gateway_keys(
+                keys=keys, base_url=base, send_once=_send_once
+            )
+        except vision_magpie.AllGatewayKeysInCooldown:
+            return _needs_human('all_keys_in_cooldown', model=model)
+        except (TimeoutError, httpx.TimeoutException):
             return _needs_human('timeout', model=model)
         except httpx.RequestError as exc:
             return _needs_human(f'http_error:{type(exc).__name__}', model=model)
-        return self._outcome_from_response(resp, model=model)
+        complementary = bool(ref_urls) and _is_complementary_review(
+            review_input, reference_count=len(ref_urls)
+        )
+        return self._outcome_from_response(
+            resp, model=model, complementary=complementary
+        )
 
     def _outcome_from_response(
-        self, resp: Any, *, model: str
+        self, resp: Any, *, model: str, complementary: bool = False
     ) -> VisionReviewOutcome:
         status = getattr(resp, 'status_code', None)
         if isinstance(status, int) and status != 200:
@@ -626,14 +735,23 @@ class MagpieVisionReviewer:
         # proceed on reasons alone once ingest tokens already cleared
         # the threshold. blind_empty_json is only for no usable signal.
         positive = _has_positive_observation(parsed)
-        if not positive and not _has_rejection_evidence(parsed):
+        compliance_evidence = _has_compliance_evidence(parsed)
+        if (
+            not positive
+            and not compliance_evidence
+            and not _has_rejection_evidence(parsed)
+        ):
             return _needs_human(
                 'blind_empty_json',
                 model=model,
                 raw_output=content,
             )
         parsed_out = parse_vision_response(parsed, model=model)
-        if parsed_out.verdict is AIReviewVerdict.PASS and not positive:
+        if (
+            parsed_out.verdict is AIReviewVerdict.PASS
+            and not positive
+            and not compliance_evidence
+        ):
             return _needs_human(
                 'blind_empty_json',
                 model=model,
@@ -642,7 +760,7 @@ class MagpieVisionReviewer:
         # What the model described beats what it concluded: a product or
         # selling point it reported as changed is a rejection even when it
         # still wrote PASS, and never a deferral to a human.
-        violations = _consistency_violations(parsed)
+        violations = _consistency_violations(parsed, complementary=complementary)
         if violations and parsed_out.verdict is not AIReviewVerdict.REJECT:
             return VisionReviewOutcome(
                 verdict=AIReviewVerdict.REJECT,
@@ -650,6 +768,7 @@ class MagpieVisionReviewer:
                 checks=parsed_out.checks,
                 added_elements=parsed_out.added_elements,
                 corrupted_original_text=parsed_out.corrupted_original_text,
+                compliance_issues=parsed_out.compliance_issues,
                 model=parsed_out.model or model,
                 raw_output=content,
             )
@@ -663,6 +782,7 @@ class MagpieVisionReviewer:
                 checks=parsed_out.checks,
                 added_elements=parsed_out.added_elements,
                 corrupted_original_text=parsed_out.corrupted_original_text,
+                compliance_issues=parsed_out.compliance_issues,
                 model=parsed_out.model or model,
                 raw_output=content,
             )
@@ -672,6 +792,7 @@ class MagpieVisionReviewer:
             checks=parsed_out.checks,
             added_elements=parsed_out.added_elements,
             corrupted_original_text=parsed_out.corrupted_original_text,
+            compliance_issues=parsed_out.compliance_issues,
             model=parsed_out.model or model,
             raw_output=content,
         )

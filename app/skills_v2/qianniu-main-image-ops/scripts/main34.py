@@ -9,9 +9,8 @@ surface over them.
 Usage
 -----
     main34.py list             [--store S] [--status ST] [--q TEXT] [--limit N]
-    main34.py gen              ITEM [--store S] [--slots 1,2] [--style ...]
-                                    [--method ai|extend] [--model M]
-                                    [--ai-mode outpaint|full_image]
+    main34.py gen              ITEM [--store S] [--slots 1,2] [--model M]
+                                    [--prompt-model M]
     main34.py review           ITEM [--store S] [--slots 1,2] [--model ...]
                                     [--no-auto-retry]
     main34.py reset            ITEM [--store S]
@@ -209,14 +208,10 @@ def cmd_list(args) -> int:
 def cmd_gen(args) -> int:
     store = _resolve_store(args.base, args.store)
     body: dict = {}
-    if args.method:
-        body['generation_method'] = args.method
-    if args.style:
-        body['prompt_style'] = args.style
     if args.model:
         body['ai_model'] = args.model
-    if args.ai_mode:
-        body['ai_mode'] = args.ai_mode
+    if getattr(args, 'prompt_model', None):
+        body['prompt_model'] = args.prompt_model
     slots = _parse_slots(args.slots)
     if slots:
         path = _item_path(store['id'], args.item, 'retry')
@@ -533,10 +528,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument('item')
     p_gen.add_argument('--store')
     p_gen.add_argument('--slots', help='e.g. 1 or 1,3 (subset => retry)')
-    p_gen.add_argument('--style', choices=('extend', 'white', 'scene', 'auto'))
-    p_gen.add_argument('--method', choices=('ai', 'extend'))
-    p_gen.add_argument('--ai-mode', choices=('outpaint', 'full_image'))
     p_gen.add_argument('--model')
+    p_gen.add_argument('--prompt-model')
     p_gen.set_defaults(func=cmd_gen)
 
     p_rev = subs.add_parser('review', help='run AI review (all or given slots)')

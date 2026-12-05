@@ -13,7 +13,12 @@ from app.models.main_3_4 import (
     Main34Item,
     Main34Writeback,
 )
+from app.models.material_center import (
+    MaterialCenterCandidate,
+    MaterialCenterItem,
+)
 from app.models.report_declaration import ReportRunDeclaration
+from app.models.request_log import RequestLog
 from app.models.schedule import Schedule
 from app.models.schedule_state import ScheduleState
 from app.models.screenshot import Screenshot
@@ -33,6 +38,7 @@ _all_models = [
     AppSettings,
     AdTaskDeclaration,
     ReportRunDeclaration,
+    RequestLog,
     ApiToken,
     User,
     Store,
@@ -55,6 +61,8 @@ _all_models = [
     Main34Item,
     Main34Candidate,
     Main34Writeback,
+    MaterialCenterItem,
+    MaterialCenterCandidate,
     CollectedItem,
     PublishRecord,
     CustomMcpServer,

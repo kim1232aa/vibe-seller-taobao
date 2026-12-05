@@ -75,7 +75,8 @@ class TestManageStore:
         # Create mirrors the UI's payload: platforms/countries come
         # from the schema defaults, not from the caller.
         assert store['platforms'] == ['taobao']
-        assert store['countries'] == ['US']
+        assert store['countries'] == ['CN']
+        assert store['platform_countries'] == {'taobao': ['CN']}
         store_id = store['id']
 
         listed, _ = await call_tool(

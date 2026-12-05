@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import type { Main34Item, PerSlotReadbackResult } from '../../types'
 import { resolveItemSlots } from './statusConfig'
+import { localizeReviewReason } from './workbenchGuidance'
 
 function formatSnapshot(snap?: Record<string, unknown> | string | null): string {
   if (!snap) return ''
@@ -50,12 +51,12 @@ export function ReasonModal({
       <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-4 space-y-3">
         <h3 className="font-semibold text-gray-900 text-sm">{t('mainImageWorkbench.actions.viewReason', '查看原因')}</h3>
         <div className="p-3 bg-rose-50 text-rose-800 rounded-lg border border-rose-200 text-xs break-words space-y-1.5">
-          <div>{itemReason || t('common.none', '无')}</div>
+          <div>{itemReason ? localizeReviewReason(itemReason, t) : t('common.none', '无')}</div>
           {slotReasons.length > 0 && (
             <ul className="list-disc list-inside space-y-0.5 text-[11px] pt-1 border-t border-rose-200/70">
               {slotReasons.map(sr => (
                 <li key={sr.slotIndex}>
-                  #{sr.slotIndex}: {sr.reason}
+                  #{sr.slotIndex}: {localizeReviewReason(sr.reason, t)}
                 </li>
               ))}
             </ul>

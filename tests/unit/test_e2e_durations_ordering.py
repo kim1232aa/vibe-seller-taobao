@@ -91,8 +91,10 @@ _STARTS = os.environ.get('R8_STARTS')
 
 def _started(name: str) -> None:
     if _STARTS:
-        with open(_STARTS, 'a', encoding='utf-8') as handle:
-            worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+        worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+        # One file per worker: Windows appends are not atomic across
+        # processes, so a shared file loses lines.
+        with open(_STARTS + '.' + worker, 'a', encoding='utf-8') as handle:
             handle.write(
                 f'{{time.monotonic():.4f}} {{worker}} {{name}}' + chr(10)
             )
@@ -166,8 +168,9 @@ def _env(tmp_path: Path, durations: Path | None, root: Path) -> dict[str, str]:
         env['E2E_DURATIONS_FILE'] = str(durations)
     else:
         env.pop('E2E_DURATIONS_FILE', None)
-    for name in ('collected.txt', 'starts.txt'):
-        (tmp_path / name).write_text('', encoding='utf-8')
+    (tmp_path / 'collected.txt').write_text('', encoding='utf-8')
+    for stale in tmp_path.glob('starts.txt.*'):
+        stale.unlink()
     return env
 
 
@@ -213,7 +216,9 @@ def _first_on_each_worker(tmp_path: Path) -> set[str]:
     """
     first: dict[str, tuple[float, str]] = {}
     for line in (
-        (tmp_path / 'starts.txt').read_text(encoding='utf-8').splitlines()
+        line
+        for path in tmp_path.glob('starts.txt.*')
+        for line in path.read_text(encoding='utf-8').splitlines()
     ):
         if not line.strip():
             continue

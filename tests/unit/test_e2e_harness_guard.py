@@ -32,6 +32,8 @@ import importlib
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -425,7 +427,7 @@ def _start_sh_build_block() -> str:
     return m.group(0)
 
 
-def _builds(tmp_path: Path, env: dict) -> bool:
+def _builds(posix_bash: str, tmp_path: Path, env: dict) -> bool:
     """Run the block against a fake checkout; did it call ``pnpm build``?"""
     (tmp_path / 'frontend' / 'node_modules').mkdir(parents=True)
     (tmp_path / 'frontend' / 'package.json').write_text('{}')
@@ -433,23 +435,28 @@ def _builds(tmp_path: Path, env: dict) -> bool:
     fake_bin = tmp_path / 'bin'
     fake_bin.mkdir()
     pnpm = fake_bin / 'pnpm'
-    pnpm.write_text(f'#!/bin/sh\necho "$@" >> {calls}\n')
+    pnpm.write_text(
+        '#!/bin/sh\necho "$@" >> "$SCRIPT_DIR/pnpm.calls"\n', newline='\n'
+    )
     pnpm.chmod(0o755)
     subprocess.run(
-        ['bash', '-c', _start_sh_build_block()],
-        env={
-            'PATH': f'{fake_bin}:/usr/bin:/bin',
-            'SCRIPT_DIR': str(tmp_path),
-            **env,
-        },
+        [
+            posix_bash,
+            '-c',
+            'export PATH="$PWD/bin:/usr/bin:/bin" SCRIPT_DIR="$PWD"\n'
+            + _start_sh_build_block(),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, 'VIBE_SKIP_FRONTEND_BUILD': '', **env},
         check=True,
         capture_output=True,
+        timeout=20,
     )
     return calls.exists() and 'build' in calls.read_text()
 
 
 def test_an_owned_server_never_rebuilds_the_shared_frontend(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, posix_bash
 ):
     """A test's own server must not empty the frontend the shared one serves.
 
@@ -458,8 +465,10 @@ def test_an_owned_server_never_rebuilds_the_shared_frontend(
     server on the same checkout and a UI test on another worker loaded
     ``/`` from the shared server inside that window — 404.
     """
-    assert _builds(tmp_path / 'plain', {})
-    assert not _builds(tmp_path / 'skip', {'VIBE_SKIP_FRONTEND_BUILD': '1'})
+    assert _builds(posix_bash, tmp_path / 'plain', {})
+    assert not _builds(
+        posix_bash, tmp_path / 'skip', {'VIBE_SKIP_FRONTEND_BUILD': '1'}
+    )
 
     seen = {}
 
@@ -653,7 +662,13 @@ def test_e2e_helpers_import_without_posix_only_modules():
     assert done.returncode == 0, done.stderr
 
 
-def test_stopping_an_owned_server_frees_its_port(tmp_path, monkeypatch):
+@pytest.mark.skipif(
+    os.name == 'nt' or not (shutil.which('pgrep') and shutil.which('pkill')),
+    reason='requires POSIX signals, pgrep and pkill',
+)
+def test_stopping_an_owned_server_frees_its_port(
+    tmp_path, monkeypatch, posix_bash
+):
     """Stopped means the port is free, or start.sh refuses the restart.
 
     Observed in CI: the pid file holds ``uv run``; its uvicorn child kept
@@ -670,9 +685,8 @@ def test_stopping_an_owned_server_frees_its_port(tmp_path, monkeypatch):
         'sys.exit(0)))\n'
         'while True: time.sleep(0.1)\n'
     )
-    parent = subprocess.Popen(
-        ['bash', '-c', f"{sys.executable} -c '{child}' & wait"],
-    )
+    command = f'{shlex.quote(sys.executable)} -c {shlex.quote(child)} & wait'
+    parent = subprocess.Popen([posix_bash, '-c', command])
     # Reap it as its real parent would (otherwise a zombie pid reads as
     # alive and stop() waits on that instead of the port).
     threading.Thread(target=parent.wait, daemon=True).start()

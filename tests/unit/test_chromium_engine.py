@@ -7,6 +7,7 @@ the source selection, and `vibe-seller upgrade`'s follow-up install.
 """
 
 import asyncio
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -362,6 +363,15 @@ def test_system_proxy_is_handed_to_the_downloader(monkeypatch):
     assert _probe_proxies()['https'] == 'http://127.0.0.1:7890'
 
 
+def _assert_user_proxy_kept(env):
+    """The user's ``https_proxy`` is handed on, nothing added over it."""
+    if os.name == 'nt':  # env names fold to upper case: one variable
+        assert env['HTTPS_PROXY'] == 'http://mine:3128'
+    else:
+        assert env['https_proxy'] == 'http://mine:3128'
+        assert 'HTTPS_PROXY' not in env
+
+
 @pytest.mark.unit
 def test_user_proxy_vars_win_over_the_system_proxy(monkeypatch):
     _clear_proxy_env(monkeypatch)
@@ -370,7 +380,7 @@ def test_user_proxy_vars_win_over_the_system_proxy(monkeypatch):
         ce.urllib.request, 'getproxies', lambda: {'https': 'sys:1'}
     )
     assert ce.proxy_env() == {}
-    assert 'HTTPS_PROXY' not in ce._env(None)
+    _assert_user_proxy_kept(ce._env(None))
     # ...and the probe goes through the user's proxy, as the download does.
     assert _probe_proxies()['https'] == 'http://mine:3128'
 
@@ -448,9 +458,7 @@ def test_spawned_playwright_keeps_the_users_own_proxy(monkeypatch, site):
     monkeypatch.setattr(
         ce.urllib.request, 'getproxies', lambda: {'https': 'sys:1'}
     )
-    env = _spawn_env(monkeypatch, site)
-    assert env['https_proxy'] == 'http://mine:3128'
-    assert 'HTTPS_PROXY' not in env
+    _assert_user_proxy_kept(_spawn_env(monkeypatch, site))
 
 
 @pytest.mark.unit

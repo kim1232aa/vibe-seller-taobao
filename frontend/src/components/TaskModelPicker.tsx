@@ -97,7 +97,19 @@ interface TaskModelPickerProps {
 export function TaskModelPicker({ profiles, presets, selection, onChange, disabled }: TaskModelPickerProps) {
   const { t, i18n } = useTranslation()
   const listId = useId()
-  const profile = profiles.find(p => p.id === selection.profileId)
+  const [poolProfiles, setPoolProfiles] = useState<Profile[]>([])
+  const options = [...profiles, ...poolProfiles]
+  const profile = options.find(p => p.id === selection.profileId)
+
+  useEffect(() => {
+    let active = true
+    void api.get('/api/profiles/chatgpt-pool')
+      .then(data => {
+        if (active && Array.isArray(data?.profiles)) setPoolProfiles(data.profiles)
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [])
   const [remoteModels, setRemoteModels] = useState<{ id: string; label: string }[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState(false)
@@ -106,7 +118,8 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
 
   const env = profile?.env ?? {}
   const hasRemoteEndpoint = Boolean(
-    env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || env.KIMI_BASE_URL
+    env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || env.KIMI_BASE_URL ||
+    profile?.id.startsWith('chatgpt-pool:')
   )
 
   useEffect(() => {
@@ -175,11 +188,11 @@ export function TaskModelPicker({ profiles, presets, selection, onChange, disabl
         <select
           value={selection.profileId}
           onChange={e => onChange({ profileId: e.target.value, model: null })}
-          disabled={disabled || profiles.length === 0}
+          disabled={disabled || options.length === 0}
           className="max-w-40 bg-transparent text-gray-900"
         >
           {!profile && <option value={selection.profileId}>{selection.profileId}</option>}
-          {profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          {options.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
       </label>
       <label className="flex min-w-0 items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600">

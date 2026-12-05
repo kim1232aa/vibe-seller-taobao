@@ -7,8 +7,13 @@ import type {
 import { inferCandidateSlotIndex, resolveItemSlots } from './statusConfig'
 
 export const MAX_SLOT_UPLOAD_BYTES = 20 * 1024 * 1024
+// Platform minimum acceptable floor (keeps legacy 750x1000 / 750x750 valid);
+// live-verified Qianniu recommended size is 1440x1920 (3:4) / 1440x1440 (1:1).
 export const MIN_SLOT_WIDTH = 750
 export const MIN_SLOT_HEIGHT = 1000
+export const RECOMMENDED_SLOT_WIDTH = 1440
+export const RECOMMENDED_SLOT_HEIGHT = 1920
+export const RECOMMENDED_SQUARE_SIZE = 1440
 export const TARGET_3_4_RATIO = 0.75
 export const ASPECT_3_4_TOLERANCE = 0.04
 

@@ -53,6 +53,7 @@ class ReadbackMismatchReason(StrEnum):
     COUNT_MISMATCH = 'count_mismatch'
     WRONG_IMAGE = 'wrong_image'
     NON_3_4_RATIO = 'non_3_4_ratio'
+    DIMENSIONS_PENDING = 'dimensions_pending'
     ITEM_MISMATCH = 'item_mismatch'
     IDENTITY_UNKNOWN = 'identity_unknown'
     NOT_RELOADED = 'not_reloaded'
@@ -323,6 +324,7 @@ def verify_sucai_readback(
     expected_empty_slot_count: int | None = None,
     require_reload: bool = True,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
+    allow_pending_dimensions: bool = False,
 ) -> ReadbackCheckResult:
     """Verify post-publish ``td[3]`` snapshot by count, 3:4 ratio, and identity."""
     expected_tuple = tuple(expected_images)
@@ -397,7 +399,16 @@ def verify_sucai_readback(
         )
 
     observed = snapshot.images_3_4
+    pending_dims: list[MeasuredSlotImage] = []
     for obs in observed:
+        if (
+            allow_pending_dimensions
+            and obs.url
+            and obs.url.strip()
+            and (obs.width is None or obs.height is None)
+        ):
+            pending_dims.append(obs)
+            continue
         if not _is_portrait_3_4(obs, tolerance=tolerance):
             return ReadbackCheckResult(
                 matched=False,
@@ -497,6 +508,21 @@ def verify_sucai_readback(
                 'expected_empty_slot_count': expected_empty_slot_count,
                 'observed_empty_slot_count': snapshot.empty_slot_count,
             },
+        )
+
+    if pending_dims:
+        first = pending_dims[0]
+        return ReadbackCheckResult(
+            matched=False,
+            reason=ReadbackMismatchReason.DIMENSIONS_PENDING,
+            detail=(
+                f'Observed td[3] image dimensions are pending: '
+                f'url={first.url!r} size={first.width}x{first.height}'
+            ),
+            snapshot=snapshot,
+            expected_images=expected_tuple,
+            observed_images=observed,
+            evidence={'pending_urls': [img.url for img in pending_dims]},
         )
 
     return ReadbackCheckResult(

@@ -2,11 +2,12 @@
  * "Set up AI first" (lib/aiSetup.ts, hooks/useAiSetupGate.tsx,
  * components/AiSetupPrompt.tsx, components/AiSetupGuide.tsx).
  *
- * Pins, against the real App: every "new task" / "new schedule" button
- * asks the server first, and while no AI is set up shows the dialog
- * instead of the form (nothing to type, nothing created); once AI is
- * set up (or the server cannot tell) the form opens and creates as
- * before, with no check on the create itself; "Set up AI" lands on the AI tab with the
+ * Pins, against the real App: every new-task path (the home composer's
+ * submit, the TasksView "+ New Task" button) and every "new schedule"
+ * button asks the server first, and while no AI is set up shows the
+ * dialog instead of creating (nothing sent, draft kept); once AI is
+ * set up (or the server cannot tell) the task creates as before, with
+ * no check on the create itself; "Set up AI" lands on the AI tab with the
  * guide open; the docs link is the page for the UI language; the AI tab
  * highlights "Add Model" on a first visit while AI isn't set up (not
  * after it was dismissed, nor once AI is set up), clicking that button
@@ -16,6 +17,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import type { Mock } from 'vitest'
 import { act, fireEvent, screen, within } from '@testing-library/react'
 import { bootApp } from '../test/appHarness'
+import { makeStore } from '../test/factories'
 import { aiSetupStore, aiDocsUrl } from '../lib/aiSetup'
 import { AI_GUIDE_SEEN_KEY } from '../hooks/useAiSetupGuide'
 import { sendEvent } from '../lib/telemetry'
@@ -43,9 +45,21 @@ interface BootOpts {
   /** What POST /api/tasks answers. */
   create?: () => unknown
   readiness?: () => unknown
+  /** What GET /api/stores answers. The first store becomes the landing. */
+  stores?: unknown[]
+  /** What GET /api/schedules answers. */
+  schedules?: unknown[]
 }
 
-async function boot({ path = '/tasks', create = () => CREATED, readiness = () => NOT_READY }: BootOpts = {}) {
+const TB_STORE = makeStore({ id: 'store-tb', name: 'TB Store', platforms: ['taobao'], platform_countries: { taobao: ['CN'] } })
+
+async function boot({
+  path = '/tasks',
+  create = () => CREATED,
+  readiness = () => NOT_READY,
+  stores = [TB_STORE],
+  schedules = [],
+}: BootOpts = {}) {
   window.history.pushState({}, '', path)
   return bootApp({
     guideSeen: true,
@@ -54,6 +68,8 @@ async function boot({ path = '/tasks', create = () => CREATED, readiness = () =>
       const method = init?.method ?? 'GET'
       if (url === '/api/tasks' && method === 'POST') return create()
       if (url.startsWith('/api/profiles/readiness')) return readiness()
+      if (url === '/api/stores') return stores
+      if (url === '/api/schedules') return schedules
       return undefined
     },
   })
@@ -62,15 +78,13 @@ async function boot({ path = '/tasks', create = () => CREATED, readiness = () =>
 const createPosts = (fetchMock: Mock) =>
   fetchMock.mock.calls.filter(([u, i]) => u === '/api/tasks' && i?.method === 'POST')
 
-async function clickNewTask() {
-  fireEvent.click(screen.getAllByRole('button', { name: /New Task/ })[0])
-  await settle()
-}
+/** The home composer is the new-task entry on /tasks (and on a store). */
+const homePrompt = () => screen.getByRole('textbox', { name: en.storeAssistant.prompt })
+const homeSend = () => screen.getByRole('button', { name: en.storeAssistant.send })
 
 async function typeAndCreate(title: string) {
-  await clickNewTask()
-  fireEvent.change(await screen.findByLabelText(en.tasks.promptLabel), { target: { value: title } })
-  fireEvent.click(screen.getByRole('button', { name: /^Create$/ }))
+  fireEvent.change(homePrompt(), { target: { value: title } })
+  fireEvent.click(homeSend())
   await settle()
 }
 
@@ -83,31 +97,46 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('"New Task" while no AI is set up', () => {
-  it('shows the dialog instead of the form', async () => {
+  it('the home composer asks first and shows the dialog instead of creating', async () => {
     const { fetchMock } = await boot()
-    await clickNewTask()
+    fireEvent.change(homePrompt(), { target: { value: 'Check ad spend' } })
+    fireEvent.click(homeSend())
+    await settle()
 
     const dialog = await screen.findByTestId('ai-setup-prompt')
     expect(dialog).toHaveTextContent(en.aiSetup.prompt.title)
-    expect(screen.queryByLabelText(en.tasks.promptLabel)).toBeNull()  // no form
-    expect(createPosts(fetchMock)).toHaveLength(0)
+    expect(createPosts(fetchMock)).toHaveLength(0)  // nothing created
+    expect(homePrompt()).toHaveValue('Check ad spend')  // draft kept
 
     fireEvent.click(within(dialog).getByRole('button', { name: en.aiSetup.prompt.gotIt }))
     expect(screen.queryByTestId('ai-setup-prompt')).toBeNull()
     expect(sendEvent).toHaveBeenCalledWith(FrontendEvent.AI_SETUP_PROMPT_SHOWN, {})
     expect(sendEvent).toHaveBeenCalledWith(FrontendEvent.AI_SETUP_PROMPT_CHOICE, { choice: 'later' })
 
-    // Asked again on the next click, not remembered.
-    await clickNewTask()
+    // Asked again on the next send, not remembered.
+    fireEvent.click(homeSend())
+    await settle()
     expect(screen.getByTestId('ai-setup-prompt')).toBeInTheDocument()
+    expect(createPosts(fetchMock)).toHaveLength(0)
+  })
+
+  it('asks on the TasksView new-task entry (seller tools → custom task)', async () => {
+    await boot({ path: '/stores/store-tb/tools/skills' })
+    fireEvent.click(await screen.findByRole('button', { name: /新建自定义 AI 任务/ }))
+    await settle()
+    expect(await screen.findByTestId('ai-setup-prompt')).toBeInTheDocument()
+    expect(screen.queryByLabelText(en.tasks.promptLabel)).toBeNull()  // no form
+    // Cancelled dialog: no leftover create modal.
+    fireEvent.click(within(screen.getByTestId('ai-setup-prompt')).getByRole('button', { name: en.aiSetup.prompt.gotIt }))
+    expect(screen.queryByLabelText(en.tasks.promptLabel)).toBeNull()
   })
 
   it('"New Schedule" shows the dialog too', async () => {
-    await boot()
-    const taskType = document.querySelector('[data-tour="task-type"]') as HTMLElement
-    fireEvent.click(within(taskType).getByRole('button', { name: en.tasks.scheduled }))
+    await boot({ path: '/schedules', schedules: [] })
+    fireEvent.click(screen.getAllByRole('button', { name: en.schedules.scheduledTasks })[0])
+    await settle()
     const buttons = screen.getAllByRole('button', { name: new RegExp(en.schedules.newSchedule) })
-    expect(buttons.length).toBeGreaterThan(1)  // header + empty list
+    expect(buttons.length).toBeGreaterThan(0)
     for (const button of buttons) {
       fireEvent.click(button)
       await settle()
@@ -119,7 +148,9 @@ describe('"New Task" while no AI is set up', () => {
 
   it('"Set up AI" opens the AI tab with the guide', async () => {
     const { router } = await boot()
-    await clickNewTask()
+    fireEvent.change(homePrompt(), { target: { value: 'Check ad spend' } })
+    fireEvent.click(homeSend())
+    await screen.findByTestId('ai-setup-prompt')
     fireEvent.click(screen.getByRole('button', { name: en.aiSetup.prompt.goToSettings }))
     await settle()
     expect(router.state.location.pathname).toBe('/settings/ai')
@@ -133,7 +164,9 @@ describe('"New Task" while no AI is set up', () => {
 
   it('the dialog links the docs page for the UI language', async () => {
     await boot()
-    await clickNewTask()
+    fireEvent.change(homePrompt(), { target: { value: 'Check ad spend' } })
+    fireEvent.click(homeSend())
+    await screen.findByTestId('ai-setup-prompt')
     const link = screen.getByRole('link', { name: new RegExp(en.aiSetup.prompt.docs) })
     expect(link).toHaveAttribute('href', 'https://docs.vibe-sellers.com/en/llm-keys/')
     fireEvent.click(link)
@@ -145,7 +178,7 @@ describe('"New Task" while no AI is set up', () => {
 })
 
 describe('"New Task" once AI is set up', () => {
-  it('opens the form and creates the task', async () => {
+  it('creates the task from the home composer', async () => {
     const { fetchMock } = await boot({ readiness: () => READY })
     await typeAndCreate('Check ad spend')
     const posts = createPosts(fetchMock)
@@ -155,9 +188,10 @@ describe('"New Task" once AI is set up', () => {
     expect(sendEvent).not.toHaveBeenCalledWith(FrontendEvent.AI_SETUP_PROMPT_SHOWN, {})
   })
 
-  it('opens the form when the server cannot answer', async () => {
-    await boot({ readiness: () => [] })
-    await clickNewTask()
+  it('opens the TasksView create form when the server cannot answer', async () => {
+    await boot({ path: '/stores/store-tb/tools/skills', readiness: () => [] })
+    fireEvent.click(await screen.findByRole('button', { name: /新建自定义 AI 任务/ }))
+    await settle()
     expect(await screen.findByLabelText(en.tasks.promptLabel)).toBeInTheDocument()
     expect(screen.queryByTestId('ai-setup-prompt')).toBeNull()
   })
@@ -221,7 +255,9 @@ describe('AI tab guide, setup finished', () => {
         return undefined
       },
     })
-    await clickNewTask()
+    fireEvent.change(homePrompt(), { target: { value: 'Check ad spend' } })
+    fireEvent.click(homeSend())
+    await settle()
     fireEvent.click(screen.getByRole('button', { name: en.aiSetup.prompt.goToSettings }))
     await screen.findByTestId('ai-setup-guide')
 

@@ -13,16 +13,20 @@ from app import telemetry
 from app.auth import get_current_user
 from app.browser.bookmarks import read_bookmarks, read_ziniao_bookmarks
 from app.browser.external_cdp import (
+    is_external_cdp_store,
     is_taobao_store,
     sanitize_external_cdp_meta,
 )
 from app.browser.launch_guards import BrowserBusyError
 from app.browser.manager import (
+    atomic_write_json,
     browser_manager,
     store_slug as _store_slug,
 )
+from app.browser.pdd_auth import PDD_HOME_URL, is_pdd_related_url
 from app.browser.ziniao_startup import ZiniaoAccountConflictError
 from app.database import get_db
+from app.main_3_4.x5sec import bring_page_to_front, get_opened_challenge
 from app.models.browser_session import BrowserSession
 from app.models.event import Event
 from app.models.schedule import Schedule
@@ -42,6 +46,12 @@ from app.store_category_props_repo import (
     load_store_category_props,
     save_store_category_props,
 )
+from app.store_markets import markets_for_update
+from app.store_metadata import (
+    save_market_edit,
+    store_metadata_path,
+    store_write_lock,
+)
 from app.task_states import ACTIVE
 from app.telemetry_events import TelemetryEvent
 from app.workspace.manager import VIBE_SELLER_DIR, workspace_manager
@@ -53,17 +63,6 @@ router.include_router(external_browser_router)
 
 # Statuses that block rename/delete
 _BLOCKING_STATUSES = {s.value for s in ACTIVE} | {'queued'}
-
-#: One store per slug. Everything a store owns on disk and in the
-#: browser layer is keyed by its slug, not its id — the browser-use
-#: wrapper (`bin/<slug>/`), the browser profile and its CDP proxy, the
-#: downloads dir and `stores/<slug>/` — so two stores whose names reduce
-#: to one slug ("Acme" and "acme!") silently share all of it: deleting
-#: one removes the other's wrapper and stops its browser. The slug is
-#: derived, not stored, so uniqueness is checked here, and the check and
-#: the write it guards run under this lock: two creates arriving in the
-#: same instant must not both see the slug free.
-_STORE_NAMES = asyncio.Lock()
 
 
 async def _refuse_taken_slug(
@@ -152,7 +151,7 @@ async def create_store(
     db: AsyncSession = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
-    async with _STORE_NAMES:
+    async with store_write_lock:
         await _refuse_taken_slug(db, data.name)
         store = Store(
             name=data.name,
@@ -225,7 +224,7 @@ async def update_store(
     _user: User = Depends(get_current_user),
 ):
     # Under the same lock as create: a rename is a claim on a slug too.
-    async with _STORE_NAMES:
+    async with store_write_lock:
         return await _update_store(store_id, data, db)
 
 
@@ -293,21 +292,51 @@ async def _update_store(
 
         store.name = data.name
 
+    mapping = markets_for_update(
+        data.platforms,
+        data.countries,
+        data.platform_countries,
+        saved=json.loads(store.platform_countries or '{}'),
+        legacy_platforms=json.loads(store.platforms or '[]'),
+        legacy_countries=json.loads(store.countries or '[]'),
+    )
     if data.browser_config is not None:
         store.browser_config = json.dumps(data.browser_config)
     if data.platforms is not None:
         store.platforms = json.dumps(data.platforms)
     if data.countries is not None:
         store.countries = json.dumps(data.countries)
-    if data.platform_countries is not None:
-        store.platform_countries = json.dumps(data.platform_countries)
-    if store.external_cdp_port is not None and not is_taobao_store(store):
+    elif data.platforms == []:
+        store.countries = '[]'
+    if mapping is not None:
+        store.platform_countries = json.dumps(mapping)
+        if mapping:
+            store.platforms = json.dumps(list(mapping))
+            store.countries = json.dumps(sorted({
+                country for sites in mapping.values() for country in sites
+            }))
+    detach = (
+        store.external_cdp_port is not None
+        and not is_external_cdp_store(store)
+    )
+    if detach:
         store.external_cdp_port = None
         store.external_cdp_meta = None
-        browser_manager.detach_external_session(store.id)
 
     store.updated_at = datetime.now(UTC).isoformat()
-    await db.commit()
+    if mapping is None:
+        await db.commit()
+    else:
+        path = store_metadata_path(_store_slug(store.name, store.id))
+        await db.flush()
+        previous = await asyncio.to_thread(save_market_edit, path, mapping)
+        try:
+            await db.commit()
+        except Exception:
+            await asyncio.to_thread(atomic_write_json, path, previous)
+            raise
+    if detach:
+        browser_manager.detach_external_session(store_id)
     await db.refresh(store)
     telemetry.send(TelemetryEvent.STORE_UPDATED, {'store_id': store_id})
     return _to_response(store)
@@ -599,6 +628,56 @@ async def start_browser(
                     'Best-effort Qianniu home navigation skipped',
                     exc_info=True,
                 )
+        if pages:
+            challenge = get_opened_challenge(store_id)
+            preferred_page = (
+                challenge[0]
+                if challenge is not None and challenge[0] in pages
+                else next(
+                    (
+                        page
+                        for page in pages
+                        if str(getattr(page, 'url', '') or '').startswith((
+                            'https://myseller.taobao.com/',
+                            'https://qn.taobao.com/',
+                        ))
+                    ),
+                    pages[0],
+                )
+            )
+            await bring_page_to_front(preferred_page)
+    elif open_home and is_external_cdp_store(store):
+        ctx = browser_manager.get_context(store_id)
+        pages = [
+            p
+            for p in (getattr(ctx, 'pages', None) or ())
+            if not getattr(p, 'is_closed', lambda: False)()
+        ]
+        if pages and all(
+            str(getattr(p, 'url', '') or '') in ('', 'about:blank')
+            for p in pages
+        ):
+            try:
+                await pages[0].goto(
+                    PDD_HOME_URL,
+                    wait_until='commit',
+                    timeout=8000,
+                )
+            except Exception:
+                logger.debug(
+                    'Best-effort PDD home navigation skipped',
+                    exc_info=True,
+                )
+        if pages:
+            preferred_page = next(
+                (
+                    page
+                    for page in pages
+                    if is_pdd_related_url(str(getattr(page, 'url', '') or ''))
+                ),
+                pages[0],
+            )
+            await bring_page_to_front(preferred_page)
     return {'ok': True}
 
 

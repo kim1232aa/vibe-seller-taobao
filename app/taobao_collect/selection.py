@@ -48,6 +48,21 @@ class NoRunnableRecipesError(ValueError):
         self.selection = selection or {}
 
 
+def is_allowed_collection_domain(domain: str | None) -> bool:
+    """Return True if *domain* is one of the five collection domains."""
+    return str(domain or '').strip() in COLLECTION_DOMAINS
+
+
+def invalid_recipe_domains(domains: Sequence[str]) -> list[str]:
+    """Return any domain names not in ``COLLECTION_DOMAINS``."""
+    out: list[str] = []
+    for raw in domains:
+        dom = str(raw or '').strip()
+        if dom and dom not in COLLECTION_DOMAINS and dom not in out:
+            out.append(dom)
+    return out
+
+
 def product_param_supported(platform: str | None) -> bool:
     """Return True if *platform* supports auto-fetching product IDs."""
     return str(platform or '').strip() in PRODUCT_PARAM_PLATFORMS
@@ -109,7 +124,7 @@ def read_recipe_meta(
             raise ValueError('recipe must be a JSON object')
         tpl = raw.get('template')
         tpl_map = tpl if isinstance(tpl, Mapping) else {}
-        steps = tpl_map.get('steps') or []
+        steps = tpl_map.get('steps') or raw.get('steps') or []
         has_download = any(
             str(s.get('action') or '').strip().lower() == 'downloadfile'
             for s in _walk_steps(steps)
@@ -133,6 +148,7 @@ def read_recipe_meta(
             if isinstance(domains_raw, list)
             else []
         )
+        bad_domains = invalid_recipe_domains(domains)
         return {
             'id': str(raw.get('id') or '').strip(),
             'platform': str(raw.get('platform') or '').strip(),
@@ -143,6 +159,8 @@ def read_recipe_meta(
             'scheduleMode': str(sched_map.get('mode') or ''),
             'artifacts': artifacts,
             'domains': domains,
+            'domainsValid': not bad_domains,
+            'invalidDomains': bad_domains,
             'verified': raw.get('verified') is True,
             'needsParams': raw.get('needsParams') is True,
             'unsupported': raw.get('unsupported') is True,
@@ -156,6 +174,8 @@ def read_recipe_meta(
             'platform': file_path.parent.name,
             'description': '',
             'domains': [],
+            'domainsValid': True,
+            'invalidDomains': [],
             'verified': False,
             'needsParams': False,
             'unsupported': False,
@@ -180,14 +200,44 @@ def _scan_dir(
 
 def list_recipes(
     recipes_dir: str | Path | None = None,
+    *,
+    platform: str | None = None,
+    domain: str | None = None,
+    verified_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Discover built-in and optional external recipes (built-in wins)."""
+    """Discover built-in and optional external recipes (built-in wins).
+
+    Only recipes whose platform is enabled in ``CATALOG_PLATFORMS`` (currently
+    ``taobao``, ``tmall``, and ``pdd``) are listed.
+    """
+    from app.taobao_collect.catalog_registry import (  # noqa: PLC0415
+        CATALOG_PLATFORMS,
+    )
+
     by_id: dict[str, dict[str, Any]] = {}
     _scan_dir(BUILTIN_RECIPES_DIR, 'builtin', by_id)
     ext_dir = resolve_external_recipes_dir(recipes_dir)
     if ext_dir is not None:
         _scan_dir(ext_dir, 'external', by_id)
     items = list(by_id.values())
+    enabled = {str(p).strip().lower() for p in CATALOG_PLATFORMS}
+    items = [
+        m
+        for m in items
+        if str(m.get('platform') or '').strip().lower() in enabled
+    ]
+    if platform:
+        want_plat = str(platform).strip().lower()
+        items = [
+            m
+            for m in items
+            if str(m.get('platform') or '').strip().lower() == want_plat
+        ]
+    if domain:
+        want_dom = str(domain).strip()
+        items = [m for m in items if want_dom in (m.get('domains') or ())]
+    if verified_only:
+        items = [m for m in items if m.get('verified') is True]
     items.sort(key=lambda m: (str(m.get('platform') or ''), m.get('id') or ''))
     return items
 
@@ -328,7 +378,9 @@ def select_recipes_for_account(
             for d in (meta.get('domains') or [])
             if str(d or '').strip()
         ]
-        if recipe_domains and not any(d in domains for d in recipe_domains):
+        if invalid_recipe_domains(recipe_domains) or (
+            recipe_domains and not any(d in domains for d in recipe_domains)
+        ):
             skipped['domain'].append(rid)
             continue
         picked_ids.append(rid)
@@ -408,6 +460,7 @@ def recipe_stats(
         return (
             meta.get('verified') is True
             and meta.get('unsupported') is not True
+            and not invalid_recipe_domains(meta.get('domains') or ())
             and (not _needs_params(meta) or can_auto_params)
         )
 
@@ -423,6 +476,8 @@ def recipe_stats(
         if not domains:
             continue
         for domain in domains:
+            if not is_allowed_collection_domain(domain):
+                continue
             row = by_domain.setdefault(
                 domain,
                 {'total': 0, 'verified': 0, 'needs_params': 0, 'runnable': 0},

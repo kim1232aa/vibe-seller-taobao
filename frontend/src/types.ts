@@ -499,6 +499,7 @@ export interface VisionReviewOutcome {
   verdict: AIReviewVerdict
   reasons: string[]
   checks: VisionCheckItem[]
+  compliance_issues?: string[]
   model?: string | null
   raw_output?: string | null
 }
@@ -516,8 +517,8 @@ export type SlotStateKind =
   | 'empty'
   | 'no_source'
 
-export type GenerationMethod = 'extend' | 'ai' | 'upload'
-export type AiGenerationMode = 'crop_recomposite' | 'full_image'
+export type GenerationMethod = 'ai' | 'upload'
+export type AiGenerationMode = 'full_image'
 export type TargetAspect = '3:4' | '1:1'
 
 export interface CandidateOut {
@@ -545,6 +546,7 @@ export interface CandidateOut {
     reviewer_id?: string
     reviewed_at?: string
     checklist?: Record<string, boolean>
+    override_ai_reject?: boolean
   } | null
   download_url: string
   created_at: string
@@ -644,6 +646,7 @@ export interface WorkbenchItemOut {
   source_images: unknown[]
   current_3_4_images: unknown[]
   shelf_status?: ShelfStatus | string | null
+  video_status?: 'unknown' | 'missing' | 'present'
   status: WorkbenchItemStatus
   auto_retry_count: number
   max_auto_retries: number
@@ -841,26 +844,30 @@ export interface GenerateRequestBody {
   borrow_source_slot?: number
   reference_slots?: number[]
   target_aspect?: TargetAspect
-  generation_method?: GenerationMethod
-  generation_methods?: Record<string, GenerationMethod>
+  generation_method?: 'ai'
+  generation_methods?: Record<string, 'ai'>
   ai_mode?: AiGenerationMode
   ai_modes?: Record<string, AiGenerationMode>
+  prompt_style?: 'auto'
+  ai_model?: string
+  feedback?: string
 }
 
 export interface RetryRequest {
   automatic?: boolean
   slot_indices?: number[]
   candidate_ids?: string[]
-  generation_method?: GenerationMethod
-  generation_methods?: Record<string, GenerationMethod>
+  generation_method?: 'ai'
+  generation_methods?: Record<string, 'ai'>
   ai_mode?: AiGenerationMode
   ai_modes?: Record<string, AiGenerationMode>
   /** 1-based source slot to use as the reference when the target has none. */
   borrow_source_slot?: number
   reference_slots?: number[]
   target_aspect?: TargetAspect
-  prompt_style?: 'extend' | 'white' | 'scene' | 'auto'
+  prompt_style?: 'auto'
   ai_model?: string
+  feedback?: string
 }
 
 export interface HumanReviewRequest {
@@ -917,6 +924,17 @@ export interface WritebackActionResponse {
   per_slot?: PerSlotReadbackResult[]
   writeback?: WritebackOut | null
   item: WorkbenchItemOut
+}
+
+export interface DirectWritebackSkippedSlot {
+  slot_index: number
+  target_aspect: TargetAspect
+  candidate_id: string | null
+  reasons: string[]
+}
+
+export interface DirectWritebackActionResponse extends WritebackActionResponse {
+  skipped_slots: DirectWritebackSkippedSlot[]
 }
 
 export type Main34WritebackResponse = WritebackActionResponse

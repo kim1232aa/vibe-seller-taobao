@@ -121,6 +121,7 @@ export function WorkbenchStatsBar({
             data-testid={`stat-card-${card.key}`}
             title={card.desc}
             aria-describedby={isTipOpen ? tipId : undefined}
+            aria-pressed={isActive}
             onClick={() => onSelectStatus(card.key)}
             onMouseEnter={() => openTooltipFor(card.key)}
             onMouseLeave={() => setHoveredKey(prev => (prev === card.key ? null : prev))}

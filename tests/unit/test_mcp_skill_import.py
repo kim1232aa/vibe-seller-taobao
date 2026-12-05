@@ -81,6 +81,7 @@ class TestImportRoundTrip:
             skills_dir / 'deep' / 'a' / 'b' / 'c' / 'data.bin'
         ).read_bytes() == b'\x00\x01'
 
+    @pytest.mark.skipif(os.name == 'nt', reason='NTFS has no exec bit')
     async def test_executables_get_the_bit_and_others_do_not(self, tmp_path):
         mgr, skills_dir = _mgr(tmp_path)
         await mgr.save_skill(
@@ -233,9 +234,10 @@ class TestReplaceVsMerge:
             'replace must delete files the new tree does not carry'
         )
         assert (skill_dir / 'new.md').read_text() == 'y'
-        assert os.stat(skill_dir).st_mode & 0o777 == 0o755, (
-            'the skill dir must be readable like every other skill dir'
-        )
+        if os.name != 'nt':  # NTFS carries no POSIX mode bits
+            assert os.stat(skill_dir).st_mode & 0o777 == 0o755, (
+                'the skill dir must be readable like every other skill dir'
+            )
 
     async def test_merge_keeps_stale_files(self, tmp_path):
         mgr, skills_dir = _mgr(tmp_path)

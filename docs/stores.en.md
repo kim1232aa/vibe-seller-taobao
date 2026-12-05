@@ -1,5 +1,5 @@
 ---
-description: Stores and browsers — what a store is, how to create one, how to pick between Ziniao and Chrome, and how a store's browser keeps its logins. Ziniao setup and errors have their own page.
+description: Stores and browsers — what a store is, how to create one (mainland / cross-border platforms), how to pick between Ziniao, Yuehulian and Chrome, and how a store's browser keeps its logins. Ziniao setup and errors have their own page.
 ---
 
 # Stores & Browsers
@@ -7,6 +7,11 @@ description: Stores and browsers — what a store is, how to create one, how to 
 A store is Vibe Seller's smallest unit of work: **one shop on one platform**. Each store brings its own browser, its own memory and its own mailbox links — the AI working in store A can't see anything belonging to store B, and it can never share a login across them.
 
 Using Ziniao? Read [Ziniao: Setup & Common Errors](ziniao.en.md) first. Using Yuehulian? Read [Yuehulian: Setup Guide](yuehulian.en.md) first.
+
+> Screenshots in this chapter were taken in the previous UI. Store creation now
+> lives in the assistant sidebar (the **+** next to **Current store**), and the
+> form adds a **Platforms** picker grouped Mainland China / Cross-border. The
+> browser binding, proxy and Ziniao / Yuehulian account steps below still apply.
 
 ## What belongs to a store
 
@@ -16,11 +21,17 @@ Using Ziniao? Read [Ziniao: Setup & Common Errors](ziniao.en.md) first. Using Yu
 | Store memory | Files that belong to this store alone — operation notes, logistics, product catalog and so on — visible and editable on the **Knowledge** page |
 | Linked emails | Mailboxes you've already added, bound to this store under `Settings → Stores → Linked Emails` |
 | Ads authorization | Amazon Ads is authorized store by store; one store's authorization is never reused by another |
-| Platform / country | You don't fill these in when creating the store. The system learns them from this store's tasks and shows them — until then the card reads "No platforms learned yet" |
+| Platforms / countries | You pick them when creating the store. Mainland platforms (Taobao, Tmall, Pinduoduo) default to CN; Amazon defaults to US and Noon to AE |
 
 ## Creating a store
 
-Click "**+ New Store**" in the left sidebar of the home page. Type a "**Store Name**" first — nothing checks for duplicates when you create one, but this name is how the sidebar, the store cards and the task lists identify the store, so pick one you can tell apart at a glance. Then choose one of the two options under "**Browser Backend**":
+Click the **+** next to **Current store** at the top of the assistant sidebar.
+Type a **Store Name** first — creating or renaming is refused when another
+store's name reduces to the same folder slug (for example `Acme` and `acme!`),
+so pick a name you can tell apart at a glance. Then tick the store's
+**Platforms** (Mainland China: Taobao / Tmall / Pinduoduo; Cross-border:
+Amazon / Noon — Taobao is pre-ticked for a new mainland store, with country
+CN), choose one option under **Browser Backend**, and hit **Create**.
 
 - "**Chrome**" — no extra software needed. To route it through a proxy, tick "**Use proxy**" and fill "**Proxy Server**" (e.g. `http://127.0.0.1:7890`) and "**Proxy Bypass**" (e.g. `.amazon.com,.google.com`); the hint reads "Route browser traffic through a proxy". A proxy that needs a login is written `http://user:password@host:port`; `socks5://host:port` works too. With no proxy filled in, the browser follows this computer's system proxy.
 - "**Ziniao (Browser Backend)**" — bind the Ziniao side in the same form: click "**+**" to open "**Add Ziniao Account**", fill "**Company**", "**Username**" and "**Password**" and save. Then select the account under "**Select Ziniao account...**" — the profiles under that account load on their own ("Loading store profiles...") — and pick the one this store should use under "**Select store profile...**". First time with Ziniao? The admin side has to enable it once — see [Ziniao: Setup & Common Errors](ziniao.en.md).
@@ -30,16 +41,30 @@ Click "**+ New Store**" in the left sidebar of the home page. Type a "**Store Na
 
 ![Demo: bind a store](images/setup_store_en.gif)
 
+> The screenshots show the previous form (name + browser backend only). The
+> current form adds the **Platforms** picker (Mainland China / Cross-border
+> groups) and lives in the sidebar; the rest of the fields mean the same.
+
 The Ziniao password is encrypted before it's saved, and only an admin can get it back out through "**Edit Ziniao Account**". Where credentials live, who can see them, and what to do about "The stored password can't be decrypted on this machine…": [Where the credentials are stored](ziniao.en.md#where-the-credentials-are-stored).
 
-Then hit "**Create**". From here on, the store's browser opens by itself when the AI runs a task for it — you never have to start it.
+From here on, the store's browser opens by itself when the AI runs a task for it — you never have to start it.
+
+## Browsing Taobao and Tmall reports
+
+Select a Taobao or Tmall store in the sidebar and open **More tools → Reports and metrics**. Browse sources and recipe status, search metrics, export CSV or JSON, and check store coverage by date and reporting domain. Select a store to open its ledger.
 
 ## Editing and deleting a store
 
 `Settings → Stores` shows one card per store, each with **Edit** and **Delete**.
 
-- **Edit** changes the store name (and the proxy on a Chrome store) and nothing else. The browser backend and the bound Ziniao profile are marked "cannot be changed" — to switch backends, create the store again. Renaming to a name another store already holds is refused (the backend's English text: "A store with this name already exists"), and renaming is blocked while the store has a live browser session.
-- **Delete** warns: "This will permanently delete store *<your store's name>*. Tasks and events will be preserved but unlinked from this store." The "**Also delete local files**" checkbox is off by default: tick it and the store's knowledge files and its browser profile directory go too, which is where its logins live.
+- **Edit** changes the store name (and the proxy on a Chrome store, plus the
+  chosen platforms) and nothing else. The browser backend and the bound Ziniao
+  profile are marked "cannot be changed" — to switch backends, create the store
+  again. Renaming to a name another store already holds (or one that reduces to
+  the same slug) is refused, and renaming is blocked while the store has a live
+  browser session or unfinished tasks.
+- **Delete** warns: "This will permanently delete store *<your store's name>*.
+  Tasks and events will be preserved but unlinked from this store." The "**Also delete local files**" checkbox is off by default: tick it and the store's knowledge files and its browser profile directory go too, which is where its logins live.
 - While the store still has tasks running, rename and delete are both refused — the error bar shows the backend's English text ("Cannot rename store with active tasks" / "Cannot delete store with active tasks"), which isn't localized. Let the tasks finish or stop them first.
 
 ## Choosing a browser

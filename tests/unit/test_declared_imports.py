@@ -23,8 +23,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # requirements.txt; they are not server imports.
 SKIP_DIRS = {'skills', 'skills_v2'}
 
-# Optional, imported lazily inside try/except with a fallback.
-OPTIONAL = {'PIL'}
+# Optional extras, imported inside try/except with a working fallback.
+# JianYing draft export is opt-in because pyJianYingDraft has Windows-only
+# helpers; curl_cffi is opt-in because the ChatGPT Web bridge reports itself
+# unavailable without it. PIL is NOT optional: text_overlay, triptych,
+# preset_profile and the buyershow modules import it at module scope.
+OPTIONAL = {'pyJianYingDraft', 'curl_cffi'}
 
 
 def _norm(name):

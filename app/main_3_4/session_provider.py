@@ -27,6 +27,7 @@ SessionFailure = Literal[
     'login_redirect',
     'login_unverified',
 ]
+LoginHandoff = Callable[[Any, Callable[[], Awaitable[None]]], bool]
 
 
 def is_login_redirect(url: str, platform_id: str) -> bool:
@@ -214,6 +215,7 @@ async def open_verified_session(
     verified_route: str = VERIFIED_ALL_SUCAI_ROUTE,
     timeout_ms: int = DEFAULT_CDP_TIMEOUT_MS,
     failure_reason: Callable[[SessionFailure], None] | None = None,
+    login_handoff: LoginHandoff | None = None,
 ) -> OpenedSucaiSession | None:
     """Connect to *store*'s CDP port, open Qianniu, and verify login state.
 
@@ -277,6 +279,18 @@ async def open_verified_session(
         fail('connect_failed')
         return None
 
+    async def close_driver() -> None:
+        await _safe_close_driver(driver)
+
+    async def reject_login(reason: SessionFailure, url: str = '') -> None:
+        if login_handoff is not None and login_handoff(driver, close_driver):
+            fail(reason)
+            return
+        if url and not is_external:
+            await _keep_login_page_visible(manager, store.id, url)
+        await close_driver()
+        fail(reason)
+
     try:
         open_res = driver.open_page(route_url)
         if inspect.isawaitable(open_res):
@@ -287,18 +301,14 @@ async def open_verified_session(
                 'Verified session unavailable for store %s: login_redirect',
                 store.id,
             )
-            if not is_external:
-                await _keep_login_page_visible(manager, store.id, current_url)
-            await _safe_close_driver(driver)
-            fail('login_redirect')
+            await reject_login('login_redirect', current_url)
             return None
         if not await is_driver_logged_in(driver, platform_id=platform_id):
             logger.info(
                 'Verified session unavailable for store %s: login_unverified',
                 store.id,
             )
-            await _safe_close_driver(driver)
-            fail('login_unverified')
+            await reject_login('login_unverified')
             return None
     except Exception as exc:
         current_url = await _read_current_url(driver) or str(
@@ -310,10 +320,7 @@ async def open_verified_session(
                 store.id,
                 type(exc).__name__,
             )
-            if not is_external:
-                await _keep_login_page_visible(manager, store.id, current_url)
-            await _safe_close_driver(driver)
-            fail('login_redirect')
+            await reject_login('login_redirect', current_url)
             return None
         logger.info(
             'Verified session unavailable for store %s: navigation_failed (%s)',
@@ -397,6 +404,7 @@ async def resolve_session_for_store(
     verified_route: str = VERIFIED_ALL_SUCAI_ROUTE,
     timeout_ms: int = DEFAULT_CDP_TIMEOUT_MS,
     failure_reason: Callable[[SessionFailure], None] | None = None,
+    login_handoff: LoginHandoff | None = None,
 ) -> tuple[OpenedSucaiSession | None, Callable[[], Awaitable[None]] | None]:
     """Resolve an ``OpenedSucaiSession`` alongside an async cleanup hook."""
     opened = await open_verified_session(
@@ -407,6 +415,7 @@ async def resolve_session_for_store(
         verified_route=verified_route,
         timeout_ms=timeout_ms,
         failure_reason=failure_reason,
+        login_handoff=login_handoff,
     )
     if opened is None:
         return None, None

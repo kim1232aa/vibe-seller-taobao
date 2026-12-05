@@ -18,7 +18,7 @@ import httpx
 import psutil
 from sqlalchemy import select
 
-from app.browser import port_ownership as po, taobao_auth
+from app.browser import pdd_auth, port_ownership as po, taobao_auth
 from app.config import LOCALHOST
 
 logger = logging.getLogger(__name__)
@@ -28,13 +28,11 @@ _STRICT_LOOPBACK_IPS = frozenset({'127.0.0.1', '::1', '::ffff:127.0.0.1'})
 _PORT_MIN, _PORT_MAX = 1, 65535
 _FORBIDDEN_ORIGIN_FLAG = '--remote-allow-origins'
 _ALLOWED_META_KEYS = frozenset({
-    'pid',
-    'user_data_dir',
-    'bound_at',
-    'ownership',
+    'pid', 'user_data_dir', 'bound_at', 'ownership',
 })
 _VALID_OWNERSHIP = frozenset({'mine', 'other', 'unknown'})
 _TAOBAO_PLATFORMS = frozenset({'taobao', 'tmall'})
+_EXTERNAL_CDP_PLATFORMS = frozenset({'taobao', 'tmall', 'pdd'})
 
 EXTERNAL_BROWSER_MANUAL_CLOSE_MSG = (
     '外部浏览器，请手动关闭'
@@ -251,8 +249,7 @@ def is_taobao_related_url(url: str) -> bool:
     )
 
 
-def is_taobao_store(store: Any) -> bool:
-    """True when *store* targets Taobao or Tmall."""
+def _store_in_platforms(store: Any, targets: frozenset[str]) -> bool:
     if store is None:
         return False
     for attr in ('platform_countries', 'platforms'):
@@ -264,14 +261,20 @@ def is_taobao_store(store: Any) -> bool:
         except (ValueError, TypeError):
             continue
         if attr == 'platform_countries' and isinstance(parsed, dict) and parsed:
-            return bool(
-                _TAOBAO_PLATFORMS & {str(k).strip().lower() for k in parsed}
-            )
+            return bool(targets & {str(k).strip().lower() for k in parsed})
         if attr == 'platforms' and isinstance(parsed, list):
-            return bool(
-                _TAOBAO_PLATFORMS & {str(p).strip().lower() for p in parsed}
-            )
+            return bool(targets & {str(p).strip().lower() for p in parsed})
     return False
+
+
+def is_taobao_store(store: Any) -> bool:
+    """True when *store* targets Taobao or Tmall."""
+    return _store_in_platforms(store, _TAOBAO_PLATFORMS)
+
+
+def is_external_cdp_store(store: Any) -> bool:
+    """True when *store* supports external CDP (Taobao, Tmall, or PDD)."""
+    return _store_in_platforms(store, _EXTERNAL_CDP_PLATFORMS)
 
 
 def sanitize_external_cdp_meta(raw: Any) -> dict[str, Any] | None:
@@ -394,14 +397,8 @@ def _inspect_scoped_processes(
                 addr, only_nl, exposed = _split_listener_ips(on_port)
                 matches.append(
                     _ownership_from_argv(
-                        argv,
-                        proc.pid,
-                        addr,
-                        port,
-                        expected_dir,
-                        platform,
-                        now,
-                        (only_nl, exposed),
+                        argv, proc.pid, addr, port,
+                        expected_dir, platform, now, (only_nl, exposed),
                     )
                 )
         except po._ERRORS:
@@ -499,14 +496,19 @@ def _parse_page_targets(raw: Any) -> tuple[int, tuple[ExternalPageInfo, ...]]:
         title = str(e.get('title') or '').strip()
         total += 1
         if url and is_taobao_related_url(url):
-            pages.append(
-                ExternalPageInfo(
-                    title,
-                    url,
-                    is_taobao_seller_url(url),
-                    is_taobao_login_wall_url(url),
-                )
-            )
+            pages.append(ExternalPageInfo(
+                title,
+                url,
+                is_taobao_seller_url(url),
+                is_taobao_login_wall_url(url),
+            ))
+        elif url and pdd_auth.is_pdd_related_url(url):
+            pages.append(ExternalPageInfo(
+                title,
+                url,
+                pdd_auth.is_pdd_seller_url(url),
+                pdd_auth.is_pdd_login_url(url),
+            ))
     return total, tuple(pages)
 
 
@@ -736,7 +738,7 @@ class ExternalBrowserMixin:
         if port is None:
             return self.is_external_session(sid)
         conflict = self.find_port_conflict_store(sid, port)
-        if not is_taobao_store(store) or conflict is not None:
+        if not is_external_cdp_store(store) or conflict is not None:
             self._external_sessions.pop(sid, None)
             return False
 
@@ -763,11 +765,8 @@ class ExternalBrowserMixin:
             if probe.ownership.ownership != 'unknown':
                 owner = probe.ownership.ownership
         kw = {
-            'alive': alive,
-            'pid': pid,
-            'user_data_dir': user_dir,
-            'ownership': owner,
-            'bound_at': meta.get('bound_at'),
+            'alive': alive, 'pid': pid, 'user_data_dir': user_dir,
+            'ownership': owner, 'bound_at': meta.get('bound_at'),
         }
         if not alive:
             if sid in self._external_sessions:
@@ -788,7 +787,7 @@ class ExternalBrowserMixin:
         stmt = select(Store).where(Store.external_cdp_port.is_not(None))
         loaded = 0
         for s in (await db.execute(stmt)).scalars().all():
-            if not _valid_port(s.external_cdp_port) or not is_taobao_store(s):
+            if not _valid_port(s.external_cdp_port) or not is_external_cdp_store(s):
                 continue
             try:
                 await self.refresh_external_session(

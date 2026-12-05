@@ -4,6 +4,7 @@ import { Dida365Panel } from './Dida365Panel'
 import { AmazonAdsPanel } from './AmazonAdsPanel'
 import { WorkplaceCliPanel } from './WorkplaceCliPanel'
 import { CustomMcpPanel } from './CustomMcpPanel'
+import { OpenPlatformPanel } from './OpenPlatformPanel'
 
 export function IntegrationsPanel({
   isAdmin = false,
@@ -12,10 +13,9 @@ export function IntegrationsPanel({
 }) {
   return (
     <div className="space-y-4">
-      {/* Order: ads service, API keys, chat bots, workplace CLIs,
-          Google Workspace, TickTick, custom MCP servers. */}
       <AmazonAdsPanel />
       <ApiTokensPanel />
+      <OpenPlatformPanel isAdmin={isAdmin} />
       <ChatBotSection isAdmin={isAdmin} />
       <WorkplaceCliPanel isAdmin={isAdmin} />
       <WorkplaceCliPanel isAdmin={isAdmin} google />

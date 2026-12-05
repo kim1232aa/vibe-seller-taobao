@@ -1,0 +1,45 @@
+{
+  "schemaVersion": "multi-platform-rpa-execution-new.dsl-spec.v1",
+  "id": "tb_shop_top_items",
+  "platform": "taobao",
+  "verified": false,
+  "domains": ["商品供给", "经营总览"],
+  "description": "生意参谋当前登录自家店商品 TOP 榜；不接受竞店或 sellerId/shopId。端点来自逆向笔记，响应结构及参数待真实店铺校准。",
+  "conditions": {
+    "time": {
+      "kind": "range",
+      "bindings": {"{dateRange}": "$condition.encoded"}
+    }
+  },
+  "template": {
+    "name": "自家店商品 TOP 榜（未校准）",
+    "defaults": {
+      "timeoutMs": 15000,
+      "page": 1,
+      "pageSize": 10,
+      "dateType": "Recent",
+      "device": 0,
+      "order": "desc",
+      "orderBy": "payAmt"
+    },
+    "steps": [
+      {
+        "id": "shop-top:open",
+        "action": "goto",
+        "url": "https://sycm.taobao.com/portal/home.htm"
+      },
+      {"id": "shop-top:settle", "action": "waitTimeout", "ms": 2500},
+      {
+        "id": "shop-top:read",
+        "action": "evaluate",
+        "outputKey": "sycm_top_response",
+        "expression": "const href = location.href; const text = document.body?.innerText || ''; if (/login|punish|captcha|_____tmd_____/i.test(href) || /请拖动.*滑块|安全验证|扫码登录|密码登录/.test(text)) throw new Error('HUMAN_REQUIRED: 请人工登录或验证'); if (location.hostname !== 'sycm.taobao.com') throw new Error('生意参谋页面跳转，停止采集'); const query = new URLSearchParams({dateRange: '{dateRange}'.replace(/%7C/gi, '|'), dateType: '{dateType}', device: '{device}', pageSize: '{pageSize}', page: '{page}', order: '{order}', orderBy: '{orderBy}'}); const x = new XMLHttpRequest(); x.open('GET', '/cc/item/view/excel/top.json?' + query.toString(), false); x.withCredentials = true; x.send(null); if (x.status !== 200) throw new Error('HTTP ' + x.status); return x.responseText;"
+      }
+    ]
+  },
+  "collection": {
+    "capabilities": {"before": ["sycm_shop_context"], "after": ["sycm_top"]},
+    "artifacts": [{"role": "business", "kind": "raw_envelope"}]
+  },
+  "needsParams": false
+}

@@ -97,6 +97,9 @@ class UploadGate:
 
     def record_success(self) -> None:
         """A stored image proves the endpoint is healthy again."""
+        self.clear_cooldown()
+
+    def clear_cooldown(self) -> None:
         self._cooldown_until = float('-inf')
 
     def record_challenge(self) -> None:

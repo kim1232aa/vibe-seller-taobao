@@ -5,6 +5,7 @@ Tracked for PreToolUse plugin gates, whose uniform signature carries
 it: the base prompt asks the agent to read the catalog first.
 """
 
+from pathlib import Path
 import re
 
 from app.ai.shell_patterns import COMMAND_PREFIX
@@ -40,7 +41,7 @@ def is_catalog_path(path: str) -> bool:
     """Return True if *path* points at any-level CATALOG.md."""
     if not path:
         return False
-    return bool(_CATALOG_FILE.search(path))
+    return bool(_CATALOG_FILE.search(Path(path).as_posix()))
 
 
 def should_mark_catalog_read(tool_name: str, tool_input: dict) -> bool:

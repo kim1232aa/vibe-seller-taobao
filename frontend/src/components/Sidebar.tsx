@@ -9,8 +9,12 @@ import { StoreFilesSection } from './WorkspaceStoreSections'
 import { api } from '../api'
 import type { Store, AuthUser, AppView, ServerPlatform, UpdateStatus, WsStructured, YuehulianStore, ZiniaoAccount, ZiniaoBrowserProfile, WsFile } from '../types'
 import { InstallIdBadge } from './InstallIdBadge'
+import { SellerNavigation, type SellerNavigationActions } from './assistant/SellerNavigation'
+import { ShellIcon } from './assistant/ShellIcon'
 import { YuehulianSection, ZiniaoSection } from './StorePickers'
 import { UpdateChip } from './UpdateChip'
+import { StoreMarketPicker } from './StoreMarketPicker'
+import { orderStoreReferences, storeMarkets } from '../lib/storeMarkets'
 
 interface SidebarProps {
   // Mobile drawer control (desktop leaves these at defaults)
@@ -20,6 +24,7 @@ interface SidebarProps {
   currentUser: AuthUser
   appView: AppView
   setAppView: (v: AppView) => void
+  navigation: SellerNavigationActions
   handleLogout: () => void
   authRequired: boolean
   // Store list
@@ -103,7 +108,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     isMobile, navOpen, closeNav,
     currentUser, appView, setAppView, handleLogout, authRequired,
-    stores, selectedStore, showAllTasks, selectStore, selectAllTasks,
+    stores, selectedStore, selectStore, selectAllTasks,
     showCreateStore, setShowCreateStore, createStore,
     newStoreName, setNewStoreName, newStoreBackend, setNewStoreBackend,
     newStorePlatforms, setNewStorePlatforms,
@@ -162,7 +167,7 @@ export function Sidebar(props: SidebarProps) {
     ? `fixed inset-y-0 left-0 z-50 w-[86%] max-w-xs bg-white border-r border-gray-200 flex flex-col transform transition-transform duration-200 ${navOpen ? 'translate-x-0' : '-translate-x-full'}`
     : 'relative bg-white border-r border-gray-200 flex flex-col flex-shrink-0'
   return (
-    <div className={rootClass} style={isMobile ? undefined : { width: sidebarWidth }}>
+    <aside aria-label={t('storeAssistant.navigation')} inert={isMobile && !navOpen} className={`${rootClass} assistant-sidebar`} style={isMobile ? undefined : { width: sidebarWidth }}>
       {!isMobile && (
         <div
           onMouseDown={startSidebarResize}
@@ -179,63 +184,11 @@ export function Sidebar(props: SidebarProps) {
           <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
         </button>
       )}
-      <div className="p-4 border-b border-gray-200">
-        <div className="flex items-center justify-between mb-2">
-          {/* The icon-button side never wraps or shrinks (a wrapped
-              "中文" language button was the round-3 bug). The brand is
-              NEVER truncated — it may wrap to two lines when tight, as
-              on main; the version label is what gives way (min-w-0 +
-              truncate: it ellipses, never pushing the buttons or
-              cutting the title). */}
-          <div className="flex items-baseline gap-1 min-w-0">
-            <h1 className="text-lg font-bold leading-tight">Vibe Seller</h1>
-            {serverVersion && <span className="text-[10px] text-gray-400 min-w-0 truncate" title={`Server: ${serverVersion}`}>v{serverVersion.slice(0, 14)}</span>}
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <button data-testid="nav-guide" onClick={guide.replay} className="p-1 text-gray-400 hover:text-indigo-600 whitespace-nowrap shrink-0" title={t('onboarding.replay')}>
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.992.54-.992 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-            </button>
-            <LanguageSwitcher />
-            {currentUser.role === 'admin' && (
-              <button data-testid="nav-settings" onClick={() => setAppView('settings')} className="p-1 text-gray-400 hover:text-gray-700 whitespace-nowrap shrink-0" title={t('settings.title')}>
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-              </button>
-            )}
-            {authRequired && (
-              <button onClick={handleLogout} className="p-1 text-gray-400 hover:text-red-600 whitespace-nowrap shrink-0" title={t('auth.signOut')}>
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
-              </button>
-            )}
-          </div>
-        </div>
-        <InstallIdBadge installId={installId} />
-        <div className="text-xs text-gray-500 mb-2 truncate">{currentUser.username} <span className="text-gray-400">({currentUser.role})</span></div>
-        <div className="flex bg-gray-100 rounded-lg p-0.5">
-          {(['tasks', 'workspace'] as const).map(v => (
-            <button
-              key={v}
-              onClick={() => { setAppView(v); closeNav() }}
-              className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors ${appView === v ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}
-            >
-              {t(`navigation.${v}`)}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {appView === 'tasks' ? (
-        <>
-          <div className="p-3">
-            <button
-              data-tour="new-store"
-              onClick={() => setShowCreateStore(true)}
-              className="w-full px-3 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700"
-            >
-              + {t('settings.newStore')}
-            </button>
-          </div>
-          {showCreateStore && (
-            <StoreCreationForm
+      <div className="assistant-brand"><span className="assistant-brand-icon"><ShellIcon name="store" size={20} /></span><div className="min-w-0"><strong>Vibe Seller</strong><div>{t('storeAssistant.title')}</div></div></div>
+      <SellerNavigation actions={props.navigation} store={selectedStore} stores={stores}
+        chooseStore={selectStore} chooseAll={selectAllTasks} addStore={() => setShowCreateStore(!showCreateStore)}
+        workspace={appView === 'workspace'} settings={appView === 'settings'} openWorkspace={() => setAppView('workspace')}
+        creation={showCreateStore ? <StoreCreationForm
               newStoreName={newStoreName} setNewStoreName={setNewStoreName}
               newStoreBackend={newStoreBackend} setNewStoreBackend={setNewStoreBackend}
               newStorePlatforms={newStorePlatforms} setNewStorePlatforms={setNewStorePlatforms}
@@ -261,40 +214,9 @@ export function Sidebar(props: SidebarProps) {
               createStore={createStore} setShowCreateStore={setShowCreateStore}
               isAdmin={currentUser?.role === 'admin'}
               stores={stores}
-            />
-          )}
-          <div className="flex-1 overflow-y-auto">
-            {stores.map(store => (
-              <button
-                key={store.id}
-                onClick={() => selectStore(store)}
-                className={`w-full text-left px-4 py-3 hover:bg-gray-50 border-b border-gray-100 ${selectedStore?.id === store.id && !showAllTasks ? 'bg-indigo-50 border-l-4 border-l-indigo-600' : ''}`}
-              >
-                <div className="ph-sensitive font-medium text-sm">{store.name}</div>
-                <div className="text-xs text-gray-500">
-                  {store.browser_backend}
-                  {store.platforms?.length > 0 && (
-                    <span> · {store.platforms.map(pl => t(`settings.platform_${pl}`, { defaultValue: pl })).join(' / ')}</span>
-                  )}
-                </div>
-              </button>
-            ))}
-            {stores.length === 0 && (
-              <div className="p-4 text-sm text-gray-400 text-center">{t('navigation.stores')}</div>
-            )}
-            <button
-              data-tour="all-stores"
-              onClick={() => selectAllTasks()}
-              className={`w-full text-left px-4 py-3 hover:bg-gray-50 border-b border-gray-100 ${showAllTasks ? 'bg-indigo-50 border-l-4 border-l-indigo-600' : ''}`}
-            >
-              <div className="font-medium text-sm">{t('tasks.allStores')}</div>
-              <div className="text-xs text-gray-500">{t('tasks.noStore')}</div>
-            </button>
-          </div>
-        </>
-      ) : appView === 'workspace' ? (
-        <WorkspaceSidebar
-          wsStructured={wsStructured} wsSelectedFile={wsSelectedFile}
+            /> : null}
+        workspaceTree={appView === 'workspace' ? <WorkspaceSidebar
+          markets={storeMarkets(selectedStore)} wsStructured={wsStructured} wsSelectedFile={wsSelectedFile}
           wsExpandedStores={wsExpandedStores} wsExpandedSkills={wsExpandedSkills}
           toggleStoreExpanded={toggleStoreExpanded} toggleSkillExpanded={toggleSkillExpanded}
           openWsFile={openWsFile} deleteWsFile={deleteWsFile}
@@ -304,18 +226,22 @@ export function Sidebar(props: SidebarProps) {
           syncProjectKnowledge={syncProjectKnowledge} wsSyncing={wsSyncing}
           wsSyncMeta={wsSyncMeta} loadWsStructured={loadWsStructured}
           syncBuiltinSkills={syncBuiltinSkills} wsSkillsSyncing={wsSkillsSyncing}
-        />
-      ) : (
-        // Settings navigates via the top tabs in the main panel; the
-        // sidebar body stays empty here (the old lone "user management"
-        // link was a vestige of the pre-tab layout).
-        <div className="flex-1 overflow-y-auto" />
-      )}
+        /> : undefined} />
+      <div className="assistant-side-footer">
+        <div className="flex flex-wrap items-center gap-1">
+          {currentUser.role === 'admin' && <button type="button" className="assistant-footer-action" data-testid="nav-settings" onClick={() => setAppView('settings')}>{t('settings.title')}</button>}
+          <button type="button" className="assistant-footer-action" data-testid="nav-guide" title={t('onboarding.replay')} onClick={guide.replay}>{t('onboarding.replay')}</button>
+          <LanguageSwitcher />
+        </div>
+        <details><summary className="assistant-account"><span className="assistant-avatar">{currentUser.username.slice(0, 1).toUpperCase()}</span>{currentUser.username}<ShellIcon name="down" size={14} /></summary>
+          <div className="p-2 text-xs text-gray-500">{currentUser.role} {serverVersion && <span title={serverVersion}> · v{serverVersion.slice(0,14)}</span>}<InstallIdBadge installId={installId} />
+            {authRequired && <button type="button" className="underline" onClick={handleLogout}>{t('auth.signOut')}</button>}</div></details>
+      </div>
       <OnboardingGuide guide={guide} />
       {/* Footer entry: shown whenever an in-app update is in flight
           (downloading / ready / restarting), in every view. */}
       <UpdateChip status={updateStatus} onOpen={onOpenUpdate} />
-    </div>
+    </aside>
   )
 }
 
@@ -364,27 +290,7 @@ function StoreCreationForm(props: {
         <p className="text-xs text-amber-600 mb-1">{t('settings.enterStoreNameFirst')}</p>
       )}
       <div className="mb-2">
-        <div className="text-xs font-medium text-gray-600 mb-1">{t('settings.storePlatforms')}</div>
-        <div className="flex flex-wrap gap-1.5">
-          {(['taobao', 'tmall', 'amazon', 'noon'] as const).map(pl => (
-            <button
-              key={pl}
-              type="button"
-              onClick={() =>
-                p.setNewStorePlatforms(prev =>
-                  prev.includes(pl) ? prev.filter(x => x !== pl) : [...prev, pl]
-                )
-              }
-              className={`px-2 py-1 rounded text-xs font-medium border ${
-                p.newStorePlatforms.includes(pl)
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-white text-gray-600 border-gray-300 hover:border-indigo-400'
-              }`}
-            >
-              {t(`settings.platform_${pl}`)}
-            </button>
-          ))}
-        </div>
+        <StoreMarketPicker value={p.newStorePlatforms} toggle={pl => p.setNewStorePlatforms(prev => prev.includes(pl) ? prev.filter(x => x !== pl) : [...prev, pl])} />
       </div>
       <select
         value={p.newStoreBackend}
@@ -453,25 +359,20 @@ function StoreCreationForm(props: {
 
 
 // ─── Reusable skill item renderer ─────────────────────
-/** Resolve display name for an official knowledge file, or null if unmapped. */
-function getKnowledgeDisplayName(file: WsFile, t: (key: string, opts?: { defaultValue?: string }) => string): string | null {
+/** Resolve display name for an official knowledge file, or null if unmapped.
+ *  Exported for tests: the mapping lives next to the sidebar renderer so
+ *  the lookup and the fallback stay in one place. */
+export function getKnowledgeDisplayName(file: WsFile, t: (key: string, opts?: { defaultValue?: string }) => string): string | null {
   const name = file.name || file.path.split('/').pop() || file.path
   const key = `workspace.knowledgeFiles.${name}`
   const res = t(key, { defaultValue: '' })
   if (res && res !== key) return res
-  if (name === 'zinia-block-page.md') {
-    const alias = t('workspace.knowledgeFiles.ziniao-block-page.md', { defaultValue: '' })
-    if (alias && alias !== 'workspace.knowledgeFiles.ziniao-block-page.md') return alias
-  }
-  if (name === 'zinia-browser.md') {
-    const alias = t('workspace.knowledgeFiles.ziniao-browser.md', { defaultValue: '' })
-    if (alias && alias !== 'workspace.knowledgeFiles.ziniao-browser.md') return alias
-  }
   return null
 }
 
 // ─── Workspace sidebar tree ──────────────────────────
 function WorkspaceSidebar(props: {
+  markets: string[]
   wsStructured: WsStructured | null; wsSelectedFile: string | null
   wsExpandedStores: Set<string>; wsExpandedSkills: Set<string>
   toggleStoreExpanded: (slug: string) => void; toggleSkillExpanded: (slug: string) => void
@@ -488,7 +389,8 @@ function WorkspaceSidebar(props: {
   const p = props
   const [skillsTab, setSkillsTab] = useState<'builtin' | 'myskills'>('myskills')
 
-  const builtinSkills = p.wsStructured?.skills.filter(s => s.source === 'builtin') ?? []
+  const builtinSkills = orderStoreReferences(p.wsStructured?.skills.filter(s => s.source === 'builtin') ?? [], s => s.slug, p.markets)
+  const projectGuides = orderStoreReferences(p.wsStructured?.project_knowledge ?? [], f => f.name || f.path.split('/').pop() || '', p.markets)
   const customSkills = p.wsStructured?.skills.filter(s => s.source === 'custom') ?? []
   const importedSkills = p.wsStructured?.skills.filter(s => s.source === 'imported') ?? []
 
@@ -649,7 +551,7 @@ function WorkspaceSidebar(props: {
             </p>
           </div>
         )}
-        {p.wsStructured?.project_knowledge.map(f => {
+        {projectGuides.map(f => {
           const mappedName = getKnowledgeDisplayName(f, t)
           const displayName = mappedName ?? (
             f.path.startsWith('knowledge/project/')

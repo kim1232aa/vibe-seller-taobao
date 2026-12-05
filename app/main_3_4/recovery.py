@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+import json
 import logging
 
 from sqlalchemy import select
@@ -20,6 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main_3_4 import repository as repo
 from app.main_3_4.slot_state import (
+    candidate_ai_verdict,
+    parse_slot_occupancy,
+    reviewable_candidates,
     select_active_candidates_by_slot,
     select_primary_candidate,
 )
@@ -42,58 +46,28 @@ STUCK_ITEM_STATUSES: tuple[WorkbenchItemStatus, ...] = (
 )
 
 
-def _candidate_verdict(candidate: Main34Candidate) -> AIOutcome | None:
-    raw = (repo.parse_json_dict(candidate.ai_review) or {}).get('verdict')
-    try:
-        return AIOutcome(raw) if raw is not None else None
-    except ValueError:
-        return None
-
-
 def recover_target(
     candidates: Sequence[Main34Candidate],
     *,
     from_status: WorkbenchItemStatus,
+    resume_ai_review: bool = False,
 ) -> tuple[WorkbenchItemStatus, AIOutcome | None]:
-    """Where a stuck item belongs, from the verdicts its slots already carry.
+    """Pick the recovery state and the outcome needed to enter it.
 
-    The item-level verdict is the project's own aggregation rule
-    (``aggregate_item_ai_status``), so recovery lands an item exactly where
-    the review flow itself would have put it had it finished: a REJECT
-    anywhere parks it at AI_REJECTED with its reason intact, and every slot
-    PASS/NEEDS_HUMAN sends it to a person.
-
-    Two cases have no finished verdict to go on, and are split by where the
-    item already is, because the state machine only lets AI_REVIEWING move
-    to a human or to AI_REJECTED:
-
-    - still GENERATING with nothing (or something unreviewed): the 3:4
-      image is not there yet, so back to MISSING_3_4 to be generated again;
-    - already AI_REVIEWING with a slot the model never judged: the images
-      exist and a person is the final gate anyway, so they go to human
-      review rather than being thrown away, and rather than being left
-      stuck, which is the only alternative the state machine offers.
-
-    Returns the target plus the item-level outcome the state machine must
-    see (``None`` when no verdict applies).
+    Startup can leave unfinished verdicts for its AI review worker. Manual
+    recovery hands unfinished candidates to a human and keeps existing AI
+    verdicts on their candidates.
     """
     active = select_active_candidates_by_slot(candidates)
-    verdicts: list[AIOutcome] = []
-    unreviewed = False
-    for cand in active:
-        verdict = _candidate_verdict(cand)
-        if verdict is None:
-            unreviewed = True
-        else:
-            verdicts.append(verdict)
-    if any(v is AIOutcome.REJECT for v in verdicts):
-        return WorkbenchItemStatus.AI_REJECTED, AIOutcome.REJECT
+    verdicts = [v for c in active if (v := candidate_ai_verdict(c)) is not None]
     if not active:
         return WorkbenchItemStatus.MISSING_3_4, None
+    unreviewed = len(verdicts) < len(active)
+    if unreviewed and not resume_ai_review:
+        return WorkbenchItemStatus.PENDING_HUMAN_REVIEW, AIOutcome.NEEDS_HUMAN
+    if AIOutcome.REJECT in verdicts:
+        return WorkbenchItemStatus.AI_REJECTED, AIOutcome.REJECT
     if unreviewed:
-        # Images exist but the review never finished. Filing this under a
-        # person would lock it away from AI review (only generating or
-        # ai_reviewing can be reviewed), so re-open the review instead.
         return WorkbenchItemStatus.AI_REVIEWING, None
     outcome: AIOutcome
     if all(v is AIOutcome.PASS for v in verdicts):
@@ -106,11 +80,15 @@ def recover_target(
 def _recovered_snapshot(
     item: Main34Item,
     candidates: Sequence[Main34Candidate],
+    *,
+    resume_ai_review: bool,
 ) -> WorkbenchItemStatus | None:
     """The status *item* should move to, or ``None`` if the state machine
     refuses every path (the caller then leaves it untouched)."""
     target, outcome = recover_target(
-        candidates, from_status=WorkbenchItemStatus(item.status)
+        candidates,
+        from_status=WorkbenchItemStatus(item.status),
+        resume_ai_review=resume_ai_review,
     )
     snapshot = repo.snapshot_from_records(
         item, select_primary_candidate(candidates)
@@ -144,20 +122,22 @@ async def recover_stuck_items(
     db: AsyncSession,
     *,
     store_id: str | None = None,
+    workbench_item_id: str | None = None,
     older_than: datetime | None = None,
-    detail: str,
+    detail: str | None,
+    operator_id: str | None = None,
+    require_unreviewed: bool = False,
 ) -> list[tuple[Main34Item, WorkbenchItemStatus]]:
-    """Move items out of GENERATING / AI_REVIEWING, each by its own evidence.
+    """Recover interrupted work, or hand it to the explicit human operator.
 
-    ``store_id=None`` sweeps every store (used at boot). ``older_than``
-    limits the sweep to items last touched before that instant, so a live
-    job is never reclaimed from under a running request. Returns the items
-    moved and where each one went; an item whose transition is refused by
-    the state machine is left untouched and reported via logging.
+    Startup leaves unfinished reviews for its worker. Manual callers hold
+    the item claim and provide the human operator for the candidate audit.
     """
     conditions = [Main34Item.status.in_([s.value for s in STUCK_ITEM_STATUSES])]
     if store_id:
         conditions.append(Main34Item.store_id == store_id)
+    if workbench_item_id:
+        conditions.append(Main34Item.id == workbench_item_id)
     if older_than is not None:
         conditions.append(Main34Item.updated_at < older_than.isoformat())
     rows = list(
@@ -166,12 +146,30 @@ async def recover_stuck_items(
     moved: list[tuple[Main34Item, WorkbenchItemStatus]] = []
     for item in rows:
         candidates = await repo.list_candidates(db, item.id)
-        next_status = _recovered_snapshot(item, candidates)
+        taken_over = []
+        if operator_id is not None:
+            eligible = reviewable_candidates(
+                repo.parse_json_list(item.source_images),
+                parse_slot_occupancy(item.slot_occupancy),
+                select_active_candidates_by_slot(candidates),
+            )
+            taken_over = [c for c in eligible if candidate_ai_verdict(c) is None]
+        if require_unreviewed and not taken_over:
+            continue
+        next_status = _recovered_snapshot(
+            item, candidates, resume_ai_review=operator_id is None
+        )
         if next_status is None:
             continue
+        now = repo.now_iso()
+        if next_status is WorkbenchItemStatus.PENDING_HUMAN_REVIEW:
+            for cand in taken_over:
+                review = repo.parse_json_dict(cand.human_review) or {}
+                review['takeover'] = {'by': operator_id, 'at': now}
+                cand.human_review = json.dumps(review, ensure_ascii=False)
         item.status = next_status.value
         item.last_error = detail
-        item.updated_at = repo.now_iso()
+        item.updated_at = now
         moved.append((item, next_status))
     if moved:
         await db.commit()

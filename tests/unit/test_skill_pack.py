@@ -33,10 +33,10 @@ def _make_dir(root: Path) -> Path:
     (d / 'references').mkdir()
     (d / 'scripts').mkdir()
     (d / 'SKILL.md').write_bytes(SKILL_MD)
-    (d / 'references' / 'notes.md').write_text('nested text\n')
+    (d / 'references' / 'notes.md').write_bytes(b'nested text\n')
     (d / 'assets' / 'icon.png').write_bytes(PNG)
     run = d / 'scripts' / 'run.sh'
-    run.write_text('#!/bin/sh\necho hi\n')
+    run.write_bytes(b'#!/bin/sh\necho hi\n')
     run.chmod(0o755)
     return d
 
@@ -101,6 +101,7 @@ class TestWalkRefusals:
         with pytest.raises(PackError, match='symlinked subdirectory'):
             pack_skill_dir(d)
 
+    @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='no named pipes')
     def test_fifo_is_refused(self, tmp_path):
         d = _make_dir(tmp_path)
         os.mkfifo(d / 'pipe')

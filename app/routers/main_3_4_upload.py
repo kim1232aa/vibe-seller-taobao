@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import inspect
 import json
 from pathlib import Path
@@ -15,15 +16,26 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
 )
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
 from app.config import AI_BOT_ROLE
 from app.database import get_db
+from app.image_library.catalog import store_workbench_records
+from app.image_library.media import thumbnail
+from app.image_library.paths import LibraryPaths, get_library_paths
+from app.image_library.records import ImageRecord
 from app.main_3_4 import repository as repo
+from app.main_3_4.library_upload import (
+    portrait_gallery_page,
+    read_store_image,
+    resolve_store_image,
+)
 from app.main_3_4.review import VisionReviewer, run_ai_review
 from app.main_3_4.schemas import CandidateOut, WorkbenchItemOut
 from app.main_3_4.slot_utils import candidate_target_aspect
@@ -51,10 +63,19 @@ from app.main_3_4.upload_intake import (
 )
 from app.main_3_4.wiring import get_vision_reviewer, monotonic_iso_clock
 from app.models.main_3_4 import Main34Candidate
+from app.models.store import Store
 from app.models.user import User
 from app.taobao_publish.models import ImageAspect
+from app.uploads import serve_file
 
 upload_router = APIRouter()
+_NO_CACHE = {'Cache-Control': 'no-store'}
+
+
+class LibrarySlotRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    image_id: str = Field(min_length=1, max_length=256)
 
 
 def _refuse_ai_bot(user: User, action: str) -> None:
@@ -232,15 +253,133 @@ async def upload_slot_image(
     """Upload a local 1:1 or 3:4 image into one workbench slot (1..5)."""
     _refuse_ai_bot(user, 'upload')
     store = await repo.require_taobao_store(db, store_id)
-    aspect = ImageAspect(target_aspect)
 
+    async def load_image() -> tuple[str | None, bytes]:
+        return file.filename, await read_upload_bytes_bounded(file)
+
+    return await _persist_slot_upload(
+        db,
+        store,
+        item_id,
+        slot_index,
+        load_image,
+        target_aspect=target_aspect,
+        reference_slots=reference_slots,
+        reviewer=reviewer,
+        auto_review=await _parse_auto_review_flag(request, auto_review),
+        filename=file.filename,
+    )
+
+
+async def _store_library_image(
+    db: AsyncSession, store: Store, image_id: str
+) -> ImageRecord:
+    records = await store_workbench_records(db, store, image_id=image_id)
+    if not records:
+        raise HTTPException(404, '当前店铺的图库图片不存在')
+    return records[0]
+
+
+@upload_router.get('/items/{item_id}/library')
+async def list_slot_library(
+    store_id: str,
+    item_id: str,
+    response: Response,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(24, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    paths: LibraryPaths = Depends(get_library_paths),
+):
+    _refuse_ai_bot(user, 'browse the library for')
+    store = await repo.require_taobao_store(db, store_id)
+    item = await repo.find_item(db, store_id, item_id)
+    records = await store_workbench_records(db, store)
+    response.headers.update(_NO_CACHE)
+    return await asyncio.to_thread(
+        portrait_gallery_page,
+        records,
+        store,
+        item.item_id,
+        paths,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@upload_router.get('/items/{item_id}/library/{image_id}/thumbnail')
+async def preview_slot_library_image(
+    store_id: str,
+    item_id: str,
+    image_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    paths: LibraryPaths = Depends(get_library_paths),
+):
+    _refuse_ai_bot(user, 'preview a library image for')
+    store = await repo.require_taobao_store(db, store_id)
+    await repo.find_item(db, store_id, item_id)
+    record = await _store_library_image(db, store, image_id)
+    path = await asyncio.to_thread(
+        thumbnail,
+        record,
+        paths,
+        resolve_source=lambda image, roots: resolve_store_image(
+            image, store, roots
+        ),
+    )
+    response = serve_file(path, path.name, 'image/png')
+    response.headers.update(_NO_CACHE)
+    return response
+
+
+@upload_router.post(
+    '/items/{item_id}/slots/{slot_index}/from-library',
+    response_model=CandidateOut,
+)
+async def upload_slot_library_image(
+    store_id: str,
+    item_id: str,
+    slot_index: int,
+    body: LibrarySlotRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    paths: LibraryPaths = Depends(get_library_paths),
+):
+    _refuse_ai_bot(user, 'upload')
+    store = await repo.require_taobao_store(db, store_id)
+
+    async def load_image() -> tuple[str, bytes]:
+        record = await _store_library_image(db, store, body.image_id)
+        return await asyncio.to_thread(read_store_image, record, store, paths)
+
+    return await _persist_slot_upload(
+        db, store, item_id, slot_index, load_image
+    )
+
+
+async def _persist_slot_upload(
+    db: AsyncSession,
+    store: Store,
+    item_id: str,
+    slot_index: int,
+    load_image: Callable[[], Awaitable[tuple[str | None, bytes]]],
+    *,
+    target_aspect: Literal['1:1', '3:4'] = '3:4',
+    reference_slots: str | None = None,
+    reviewer: VisionReviewer | None = None,
+    auto_review: bool = False,
+    filename: str | None = None,
+) -> CandidateOut:
+    aspect = ImageAspect(target_aspect)
     try:
         validate_slot_index(slot_index)
         validate_item_id_segment(item_id)
-        validate_upload_filename(file.filename)
+        validate_upload_filename(filename)
     except UploadValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
+    store_id = store.id
     item = await repo.find_item(db, store_id, item_id)
     try:
         validate_item_id_segment(item.item_id)
@@ -262,13 +401,11 @@ async def upload_slot_image(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
     try:
-        raw_bytes = await read_upload_bytes_bounded(
-            file, max_bytes=MAX_UPLOAD_BYTES
-        )
+        image_name, raw_bytes = await load_image()
         validated = await asyncio.to_thread(
             validate_uploaded_image_bytes,
             raw_bytes,
-            filename=file.filename,
+            filename=image_name,
             max_bytes=MAX_UPLOAD_BYTES,
             target_aspect=aspect,
         )
@@ -288,12 +425,11 @@ async def upload_slot_image(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    effective_auto_review = await _parse_auto_review_flag(request, auto_review)
     ai_review_json: str | None = None
     ai_outcome: AIOutcome | None = None
     next_error: str | None = None
 
-    if effective_auto_review:
+    if auto_review:
         review_result = await _run_optional_slot_review(
             saved.path,
             item_id=item.item_id,

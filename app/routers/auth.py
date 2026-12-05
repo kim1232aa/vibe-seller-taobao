@@ -63,7 +63,10 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=401, detail='Invalid credentials')
     if not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail='Invalid credentials')
-    token = create_token(user.id, user.role, expires_delta=USER_SESSION_EXPIRE)
+    token = create_token(
+        user.id, user.role, expires_delta=USER_SESSION_EXPIRE,
+        password_verified=True,
+    )
     response = JSONResponse(
         content={
             'id': user.id,
@@ -82,6 +85,7 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
 
 @router.post('/refresh')
 async def refresh_session(
+    request: Request,
     current_user: User = Depends(get_current_user),
 ):
     """Roll the session cookie forward by another full window.
@@ -99,7 +103,8 @@ async def refresh_session(
     the one place every credential-issuing route is guarded.
     """
     token = create_token(
-        current_user.id, current_user.role, expires_delta=USER_SESSION_EXPIRE
+        current_user.id, current_user.role, expires_delta=USER_SESSION_EXPIRE,
+        password_verified=getattr(request.state, 'password_verified_session', False),
     )
     response = JSONResponse(content={'ok': True})
     set_session_cookie(response, token)

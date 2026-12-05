@@ -492,7 +492,9 @@ class TestGap4CanonicalPlatformsAnd1688Routing:
             url = 'https://item.taobao.com/item.htm?id=100000000042'
 
             async def evaluate(self, _expr):
-                return {'item': {'itemId': '100000000042', 'title': '回退采集成功'}}
+                return {
+                    'item': {'itemId': '100000000042', 'title': '回退采集成功'}
+                }
 
             async def content(self):
                 return ''
@@ -687,9 +689,17 @@ class TestGap7And8RecipeProductionEntryAndSkill:
             await db.commit()
 
         listed = (
-            await client.get('/api/collect/recipes?verified_only=true')
+            await client.get(
+                '/api/collect/recipes?platform=taobao&verified_only=true'
+            )
         ).json()
         assert listed['total'] == 13
+
+        # Across all three bundled platforms: 13 taobao + 1 tmall + 8 pdd.
+        all_listed = (
+            await client.get('/api/collect/recipes?verified_only=true')
+        ).json()
+        assert all_listed['total'] == 22
 
         prev = await client.post(
             '/api/collect/recipes/run',
@@ -931,7 +941,9 @@ class TestGap9And10DecryptGuardAndDouyinLiveXhr:
         ok, err = regexes.parse_douyin_pack(
             pack,
             out,
-            clean_imgs=lambda v: list(v) if isinstance(v, (list, tuple)) else [],
+            clean_imgs=lambda v: (
+                list(v) if isinstance(v, (list, tuple)) else []
+            ),
         )
         assert ok and err is None
         assert out['skus'][0]['quantity'] == 0

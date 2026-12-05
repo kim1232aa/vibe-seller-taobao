@@ -19,7 +19,10 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import vision
 from app.main_3_4 import orchestrator, repository as repo
+from app.main_3_4.ai_generator import DEFAULT_WORKBENCH_AI_MODEL
+from app.main_3_4.ai_orchestration import generate_candidates_with_ai
 from app.main_3_4.orchestrator import (
     OrchestrationConflictError,
     OrchestrationError,
@@ -59,6 +62,37 @@ def _make_square_png_bytes(
     return buf.getvalue()
 
 
+async def _fake_brief(*_args, **_kwargs) -> str:
+    return (
+        'Recompose the product photo into a full-bleed 3:4 main image '
+        'while keeping the product and all existing details intact.'
+    )
+
+
+async def _fake_ai_generate(**kwargs) -> bytes:
+    center_color = (30, 110, 200)
+    ref_images = kwargs.get('reference_images') or []
+    task_dir = kwargs.get('task_dir')
+    if ref_images and task_dir:
+        ref_path = Path(task_dir) / ref_images[0]
+        with Image.open(ref_path) as ref_im:
+            center_color = ref_im.convert('RGB').getpixel((
+                ref_im.width // 2,
+                ref_im.height // 2,
+            ))
+    aspect = kwargs.get('aspect_ratio', '3:4')
+    width, height = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+    img = Image.new('RGB', (width, height), (248, 248, 248))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle(
+        [width // 5, height // 5, 4 * width // 5, 4 * height // 5],
+        fill=center_color,
+    )
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
 class _FakeFetcher:
     def __init__(self, responses: dict[str, bytes | Exception]) -> None:
         self._responses = dict(responses)
@@ -73,7 +107,9 @@ class _FakeFetcher:
 
 
 @pytest.fixture(autouse=True)
-def _block_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+def _block_real_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     def _deny(*_args, **_kwargs):
         raise AssertionError(
             'Real network / HTTP call attempted in offline test'
@@ -88,6 +124,10 @@ def _block_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.Client, 'send', _deny)
     monkeypatch.setattr(httpx, 'get', _deny)
     monkeypatch.setattr(aiohttp.ClientSession, '_request', _deny)
+    monkeypatch.setattr(vision, 'VISION_CONFIG_PATH', tmp_path / 'vision.json')
+    monkeypatch.delenv('MAGPIE_API_KEY', raising=False)
+    monkeypatch.delenv('MAGPIE_BASE_URL', raising=False)
+    monkeypatch.delenv('MAGPIE_REVIEW_MODEL', raising=False)
 
 
 async def _mk_store(
@@ -160,7 +200,9 @@ async def _run(
     **kwargs,
 ):
     kwargs.setdefault('clock', lambda: FROZEN_NOW)
-    return await generate_candidates_for_item(
+    kwargs.setdefault('ai_generate_fn', _fake_ai_generate)
+    kwargs.setdefault('brief_fn', _fake_brief)
+    wrapped = await generate_candidates_with_ai(
         db,
         store_id,
         item_id,
@@ -168,6 +210,7 @@ async def _run(
         output_dir=out_dir,
         **kwargs,
     )
+    return wrapped.result
 
 
 def test_orchestrator_module_has_zero_network_imports() -> None:
@@ -210,14 +253,18 @@ async def test_happy_path_produces_5_ordered_candidates_in_ai_reviewing(
     )
     out_dir = tmp_path / 'out'
 
-    res = await generate_candidates_for_item(
-        db,
-        store.id,
-        '100000000001',
-        fetcher=fetcher,
-        output_dir=out_dir,
-        clock=lambda: FROZEN_NOW,
-    )
+    res = (
+        await generate_candidates_with_ai(
+            db,
+            store.id,
+            '100000000001',
+            fetcher=fetcher,
+            output_dir=out_dir,
+            clock=lambda: FROZEN_NOW,
+            ai_generate_fn=_fake_ai_generate,
+            brief_fn=_fake_brief,
+        )
+    ).result
 
     assert res.status is WorkbenchItemStatus.AI_REVIEWING
     assert res.source_count == 5
@@ -238,23 +285,28 @@ async def test_happy_path_produces_5_ordered_candidates_in_ai_reviewing(
     for idx, (prod, cand, color, url) in enumerate(
         zip(res.candidates, db_cands, colors, urls, strict=True), start=1
     ):
-        expected_name = f'1_100000000001_{idx}.jpg'
+        expected_name = f'1_100000000001_{idx}_ai.jpg'
         assert prod.slot_index == idx
         assert prod.source_index == idx - 1
         assert prod.source_url == url
         assert prod.filename == expected_name
         assert prod.image_path == out_dir / expected_name
         assert prod.image_path.is_file()
-        assert prod.width == 1440
-        assert prod.height == 1920
-        assert prod.model_used is None
+        assert prod.width == 1086
+        assert prod.height == 1448
+        assert prod.model_used == DEFAULT_WORKBENCH_AI_MODEL
         assert cand.image_path == str(out_dir / expected_name)
         assert json.loads(cand.reference_images) == [url]
-        assert cand.model == ''
+        assert cand.model == DEFAULT_WORKBENCH_AI_MODEL
+        assert cand.generation_method == 'ai'
+        note = json.loads(cand.generation_note or '{}')
+        assert note['generation_method'] == 'ai'
+        assert note['ai_mode'] == 'full_image'
+        assert note['prompt_style'] == 'auto'
         assert cand.created_at == FROZEN_NOW.isoformat()
         with Image.open(prod.image_path) as decoded:
-            assert decoded.size == (1440, 1920)
-            rgb = decoded.convert('RGB').getpixel((720, 960))
+            assert decoded.size == (1086, 1448)
+            rgb = decoded.convert('RGB').getpixel((543, 724))
             assert all(abs(rgb[c] - color[c]) <= 6 for c in range(3))
 
     await db.refresh(item)
@@ -285,7 +337,7 @@ async def test_caps_at_5_and_3_image_source_produces_3_without_padding(
     assert res_seven.attempted_count == 5
     assert res_seven.produced_count == 5
     assert fetcher_seven.called_urls == seven_urls[:5]
-    assert not (tmp_path / 'seven' / '1_100000000001_6.jpg').exists()
+    assert not (tmp_path / 'seven' / '1_100000000001_6_ai.jpg').exists()
 
     three_entries = [
         {'url': f'{IMG_BASE}/w6_1.png'},
@@ -308,9 +360,9 @@ async def test_caps_at_5_and_3_image_source_produces_3_without_padding(
     assert res_three.produced_count == 3
     assert res_three.is_complete is True
     assert [c.filename for c in res_three.candidates] == [
-        '1_widget-006_1.jpg',
-        '1_widget-006_2.jpg',
-        '1_widget-006_3.jpg',
+        '1_widget-006_1_ai.jpg',
+        '1_widget-006_2_ai.jpg',
+        '1_widget-006_3_ai.jpg',
     ]
     assert len(await _list_candidates(db, item_three.id)) == 3
 
@@ -377,13 +429,11 @@ async def test_partial_success_records_failing_indices_and_never_claims_5(
     store = await _mk_store(db, name='acme-shop')
     urls = [f'{IMG_BASE}/p_{i}.png' for i in range(1, 6)]
 
-    wide_buf = io.BytesIO()
-    Image.new('RGB', (1200, 800), (80, 90, 100)).save(wide_buf, format='PNG')
     fetcher = _FakeFetcher({
         urls[0]: _make_square_png_bytes(center_color=(210, 30, 30), label='1'),
         urls[1]: ConnectionError('download reset'),
         urls[2]: _make_square_png_bytes(center_color=(30, 180, 40), label='3'),
-        urls[3]: wide_buf.getvalue(),
+        urls[3]: _make_square_png_bytes(size=120, label='TINY'),
         urls[4]: _make_square_png_bytes(center_color=(40, 80, 220), label='5'),
     })
     item = await _mk_item(
@@ -402,15 +452,15 @@ async def test_partial_success_records_failing_indices_and_never_claims_5(
     assert [c.slot_index for c in res.candidates] == [1, 3, 5]
     assert [c.source_index for c in res.candidates] == [0, 2, 4]
     assert [c.filename for c in res.candidates] == [
-        '1_100000000001_1.jpg',
-        '1_100000000001_3.jpg',
-        '1_100000000001_5.jpg',
+        '1_100000000001_1_ai.jpg',
+        '1_100000000001_3_ai.jpg',
+        '1_100000000001_5_ai.jpg',
     ]
     assert res.failed_slots == (2, 4)
     assert res.failed_indices == (1, 3)
     assert res.failures[0].reason is OrchestrationFailureReason.FETCH_FAILED
     assert (
-        res.failures[1].reason is OrchestrationFailureReason.SOURCE_NOT_SQUARE
+        res.failures[1].reason is OrchestrationFailureReason.SOURCE_TOO_SMALL
     )
 
     await db.refresh(item)
@@ -422,7 +472,7 @@ async def test_partial_success_records_failing_indices_and_never_claims_5(
     assert 'fetch_failed' in item.last_error
     assert 'slot 4' in item.last_error
     assert 'source[3]' in item.last_error
-    assert 'source_not_square' in item.last_error
+    assert 'source_too_small' in item.last_error
     assert len(await _list_candidates(db, item.id)) == 3
 
 
@@ -467,25 +517,20 @@ async def test_idempotent_second_call_refused_and_reentrant_generating_safe(
         url: _make_square_png_bytes(label=f'R{i}')
         for i, url in enumerate(reentrant_urls, 1)
     })
-    # Seed slots 1 and 2 on disk and in DB before interrupted re-entry.
-    for slot in (1, 2):
-        slot_bytes = await pre_fetcher.fetch(reentrant_urls[slot - 1])
-        gen = orchestrator.generate_main_3_4_image(
-            _write_tmp_img(tmp_path / f'seed_{slot}.png', slot_bytes),
-            'widget-006',
-            slot,
-            output_dir=re_out,
-        )
-        db.add(
-            Main34Candidate(
-                workbench_item_id=re_item.id,
-                store_id=store.id,
-                item_id='widget-006',
-                image_path=str(gen.output_path),
-                reference_images=json.dumps([reentrant_urls[slot - 1]]),
-                created_at=FROZEN_NOW.isoformat(),
-            )
-        )
+    # Seed slots 1 and 2 via the real AI path before interrupted re-entry.
+    seeded = await _run(
+        db,
+        store.id,
+        'widget-006',
+        pre_fetcher,
+        re_out,
+        target_slots=[1, 2],
+    )
+    assert [c.filename for c in seeded.candidates] == [
+        '1_widget-006_1_ai.jpg',
+        '1_widget-006_2_ai.jpg',
+    ]
+    re_item.status = WorkbenchItemStatus.GENERATING.value
     await db.commit()
 
     pre_fetcher.called_urls.clear()
@@ -512,11 +557,6 @@ async def test_idempotent_second_call_refused_and_reentrant_generating_safe(
     assert pre_fetcher.called_urls == []
     assert all(c.reused_existing for c in re_all.candidates)
     assert len(await _list_candidates(db, re_item.id)) == 5
-
-
-def _write_tmp_img(path: Path, data: bytes) -> Path:
-    path.write_bytes(data)
-    return path
 
 
 async def test_empty_bytes_undecodable_and_malformed_sources_handled(
@@ -568,7 +608,7 @@ async def test_empty_bytes_undecodable_and_malformed_sources_handled(
         OrchestrationFailureReason.SOURCE_UNDECODABLE,
     ]
     assert res.candidates[0].slot_index == 4
-    assert res.candidates[0].filename == '1_widget-006_4.jpg'
+    assert res.candidates[0].filename == '1_widget-006_4_ai.jpg'
     await db.refresh(mixed_item)
     assert '1/4 produced' in (mixed_item.last_error or '')
 
@@ -679,14 +719,19 @@ async def test_guards_sync_callable_fetcher_and_default_workspace_containment(
     monkeypatch.setattr(orchestrator, 'VIBE_SELLER_DIR', ws_root)
     monkeypatch.setattr(repo, 'VIBE_SELLER_DIR', ws_root)
 
-    res = await generate_candidates_for_item(
-        db,
-        tb_store.id,
-        '100000000001',
-        fetcher=lambda _u: png_bytes,
-        clock=lambda: FROZEN_NOW.isoformat(),
-    )
+    res = (
+        await generate_candidates_with_ai(
+            db,
+            tb_store.id,
+            '100000000001',
+            fetcher=lambda _u: png_bytes,
+            clock=lambda: FROZEN_NOW.isoformat(),
+            ai_generate_fn=_fake_ai_generate,
+            brief_fn=_fake_brief,
+        )
+    ).result
     assert res.produced_count == 1
+    assert res.candidates[0].filename == '1_100000000001_1_ai.jpg'
     assert res.output_dir == ws_root / 'main_3_4' / 'acme-tb'
     cand = (await _list_candidates(db, res.workbench_item_id))[0]
     resolved = repo.resolve_candidate_path(cand, require_exists=True)

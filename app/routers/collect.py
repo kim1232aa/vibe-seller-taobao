@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from app.browser.collect_publish_session import (
     resolve_action_session,
 )
 from app.browser.manager import browser_manager
+from app.browser.pdd_auth import open_pdd_collect_session
 from app.collect_publish_repo import (
     find_collected_item_by_source,
     get_collected_item,
@@ -30,29 +31,41 @@ from app.config import WEB_BROWSER_SLUG
 from app.database import get_db
 from app.main_3_4.cdp_driver import DEFAULT_CDP_TIMEOUT_MS, CdpSucaiDriver
 from app.main_3_4.repository import store_platforms
-from app.main_3_4.session_provider import resolve_session_for_store
+from app.main_3_4.session_provider import (
+    LoginHandoff,
+    resolve_session_for_store,
+)
 from app.models.store import Store
 from app.models.user import User
 from app.taobao_collect import (
-    artifacts as collect_artifacts,
+    catalog as collect_catalog,
+    catalog_routes as collect_catalog_routes,
     detail as collect_detail,
     douyin_capture,
-    models as collect_models,
-    product_params as collect_product_params,
-    rpa as collect_rpa,
     selection as collect_selection,
 )
 from app.taobao_collect.collect_service import CollectService
+from app.taobao_collect.human_takeover import (
+    HumanRun,
+    TakeoverBlock,
+    TakeoverRequest,
+    classify_page_access,
+    page_from_driver,
+    router as takeover_router,
+)
 from app.taobao_collect.platforms import collect_douyin_detail
+from app.taobao_collect.recipe_run import CollectRecipeRunRequest, run_recipe
 from app.taobao_collect.urls import ItemUrlError, parse_item_url
 from app.taobao_publish.upload_gate import UploadCooldown
 
 logger = logging.getLogger(__name__)
 
 collect_router = APIRouter(prefix='/api/collect', tags=['collect'])
+collect_router.include_router(collect_catalog_routes.catalog_subrouter)
+collect_router.include_router(takeover_router)
 
 
-class CollectItemRequest(BaseModel):
+class CollectItemRequest(TakeoverRequest):
     """Paste a link, a bare id, or both. Link wins when both are set."""
 
     url: str | None = None
@@ -75,13 +88,24 @@ class CollectItemOut(BaseModel):
     published_stores: list[dict[str, Any]]
 
 
-@collect_router.post('/item', response_model=CollectItemOut)
+@collect_router.post('/item', response_model=CollectItemOut | TakeoverBlock)
 async def collect_item(
+    request: Request,
     body: CollectItemRequest = Body(default_factory=CollectItemRequest),
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
-) -> CollectItemOut:
+    user: User = Depends(get_current_user),
+) -> CollectItemOut | TakeoverBlock:
     """Resolve a link/id, collect full detail, and persist a record."""
+    return await _collect_item(
+        body, db, HumanRun.requested(request, user, body)
+    )
+
+
+async def _collect_item(
+    body: CollectItemRequest,
+    db: AsyncSession,
+    human: HumanRun | None,
+) -> CollectItemOut | TakeoverBlock:
     raw = (body.url or body.item_id or '').strip()
     if not raw:
         raise HTTPException(
@@ -125,7 +149,29 @@ async def collect_item(
     )
     last_error: str | None = None
 
+    def blocked(page, cleanup, store_id, error, kind=''):
+        if human is None:
+            return None
+        access = classify_page_access(page, error=error, kind=kind)
+        if not access['human_required']:
+            return None
+        original = body.model_copy(update={'store_id': store_id})
+
+        async def retry(new_db: AsyncSession):
+            return await _collect_item(original, new_db, human)
+
+        return human.blocked(page, cleanup, retry, access=access, error=error)
+
     for store in stores:
+        preflight: TakeoverBlock | None = None
+
+        def login_handoff(driver, close, store_id=store.id):
+            nonlocal preflight
+            preflight = blocked(
+                page_from_driver(driver), close, store_id, '', 'LOGIN_REQUIRED'
+            )
+            return bool(preflight and preflight.takeover_id)
+
         try:
             opened, cleanup = await _open_collect_session(
                 store,
@@ -133,14 +179,17 @@ async def collect_item(
                 route_url=target_url,
                 db=db,
                 store_selected=bool(body.store_id),
+                **({'login_handoff': login_handoff} if human else {}),
             )
         except StoreBrowserStartError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if preflight is not None:
+            return preflight
         if opened is None or opened.driver is None:
             last_error = f'店铺 {store.name} 没有可用的浏览器会话'
             continue
         try:
-            page = _page_from_driver(opened.driver)
+            page = page_from_driver(opened.driver)
             if page is None:
                 last_error = f'店铺 {store.name} 的会话没有可用的页面'
                 continue
@@ -167,6 +216,12 @@ async def collect_item(
                     )
                     if not outcome.ok or not isinstance(outcome.detail, dict):
                         last_error = outcome.error or str(exc)
+                        if block := blocked(
+                            page, cleanup, store.id, last_error, outcome.kind
+                        ):
+                            if block.takeover_id:
+                                cleanup = None
+                            return block
                         continue
                     data = outcome.detail
             else:
@@ -180,6 +235,12 @@ async def collect_item(
                 )
                 if not outcome.ok or not isinstance(outcome.detail, dict):
                     last_error = outcome.error or f'采集失败 ({outcome.kind})'
+                    if block := blocked(
+                        page, cleanup, store.id, last_error, outcome.kind
+                    ):
+                        if block.takeover_id:
+                            cleanup = None
+                        return block
                     continue
                 data = outcome.detail
             return await _persist_and_respond(
@@ -215,7 +276,7 @@ async def collect_item(
         )
         if opened is not None and opened.driver is not None:
             try:
-                page = _page_from_driver(opened.driver)
+                page = page_from_driver(opened.driver)
                 cookies = await _cookies_from_driver(opened.driver)
                 outcome = await service.detail(
                     page,
@@ -236,6 +297,12 @@ async def collect_item(
                         store=None,
                     )
                 last_error = outcome.error or f'采集失败 ({outcome.kind})'
+                if block := blocked(
+                    page, cleanup, None, last_error, outcome.kind
+                ):
+                    if block.takeover_id:
+                        cleanup = None
+                    return block
             finally:
                 if cleanup is not None:
                     await cleanup()
@@ -372,7 +439,9 @@ async def _persist_and_respond(
         store_id=record.collect_store_id,
         store_name=record.collect_store_name,
         collected_at=record.collected_at,
-        detail=serialize_collected_detail(record, pub_map.get(record.id, []))['detail'],
+        detail=serialize_collected_detail(record, pub_map.get(record.id, []))[
+            'detail'
+        ],
         published_stores=pub_map.get(record.id, []),
     )
 
@@ -458,23 +527,36 @@ async def _open_collect_session(
     route_url: str,
     db: AsyncSession | None = None,
     store_selected: bool = False,
+    login_handoff: LoginHandoff | None = None,
 ) -> tuple[Any, Any]:
     """Open a browser session for collection.
 
-    Taobao/Tmall use ``resolve_session_for_store`` (Qianniu login verified).
-    Only an explicitly selected Taobao/Tmall store may be started here; a
-    store bound to an external browser is never replaced by a managed one.
-    1688/Douyin must NOT be blocked by Taobao seller cookie checks: connect
-    directly over CDP when a port exists, else fall back cleanly.
+    Taobao, Tmall and PDD verify their merchant pages and start a managed
+    browser only for an explicitly selected store without an external binding.
+    1688 and Douyin use a direct CDP connection when a port is available.
     """
+    options = {'login_handoff': login_handoff} if login_handoff else {}
     if platform in ('taobao', 'tmall'):
         if not store_selected:
-            return await resolve_session_for_store(store, route_url=route_url)
+            return await resolve_session_for_store(
+                store, route_url=route_url, **options
+            )
         return await resolve_action_session(
             store,
             route_url=route_url,
             resolver=resolve_session_for_store,
             start_db=db,
+            **options,
+        )
+    if platform == 'pdd':
+        return await open_pdd_collect_session(
+            store,
+            route_url=route_url,
+            db=db,
+            store_selected=store_selected,
+            manager=browser_manager,
+            driver_cls=CdpSucaiDriver,
+            **options,
         )
     await browser_manager.refresh_external_session(store)
     port = browser_manager.get_cdp_port(store.id)
@@ -483,22 +565,6 @@ async def _open_collect_session(
     return await _open_direct_cdp_session(
         port, label=store.name, platform=platform, route_url=route_url
     )
-
-
-class CollectRecipeRunRequest(BaseModel):
-    """Run (or dry-run compile) a declarative collection recipe."""
-
-    recipe_id: str
-    store_id: str | None = None
-    start: str | None = None
-    end: str | None = None
-    params: dict[str, Any] | None = None
-    auto_params: bool = True
-    product_id_limit: int = 10
-    run_id: str | None = None
-    timeout_ms: int = 120_000
-    dry_run: bool = False
-    recipes_dir: str | None = None
 
 
 @collect_router.get('/recipes')
@@ -526,192 +592,34 @@ async def list_collect_recipes(
         items = [m for m in items if want_dom in (m.get('domains') or ())]
     if verified_only:
         items = [m for m in items if m.get('verified') is True]
+    enriched = collect_catalog.enrich_recipes_with_catalog(items)
     return {
-        'total': len(items),
-        'items': items,
+        'total': len(enriched),
+        'items': enriched,
         'stats': collect_selection.recipe_stats(
             (platform or 'taobao').strip().lower(), items
         ),
+        'stats_by_platform': {
+            plat: collect_selection.recipe_stats(plat, items)
+            for plat in collect_catalog.CATALOG_PLATFORMS
+        },
     }
-
-
-async def _cdp_send_from_driver(driver: Any) -> tuple[Any, Any]:
-    """Return ``(send_fn, cdp_session_to_detach)`` from driver or page."""
-    direct = getattr(driver, 'send', None)
-    if callable(direct):
-        return direct, None
-    page = _page_from_driver(driver)
-    page_send = getattr(page, 'send', None)
-    if callable(page_send):
-        return page_send, None
-    ctx = getattr(page, 'context', None)
-    new_cdp = getattr(ctx, 'new_cdp_session', None)
-    if callable(new_cdp):
-        session = await new_cdp(page)
-        return session.send, session
-    return None, None
 
 
 @collect_router.post('/recipes/run')
 async def run_collect_recipe(
+    request: Request,
     body: CollectRecipeRunRequest = Body(...),
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Compile and optionally execute a declarative recipe via CDP."""
-    try:
-        loaded = collect_selection.load_recipe(
-            body.recipe_id, recipes_dir=body.recipes_dir
-        )
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if loaded is None:
-        raise HTTPException(
-            status_code=404, detail=f'采集配方不存在：{body.recipe_id}'
-        )
-    recipe_platform = str(loaded['meta'].get('platform') or 'taobao').lower()
-    raw = loaded['raw']
-
-    def compile_recipe(params: dict[str, Any] | None):
-        return collect_rpa.compile_execution(
-            raw,
-            start=body.start,
-            end=body.end,
-            params=params,
-            run_id=body.run_id,
-        )
-
-    try:
-        compiled = compile_recipe(body.params)
-    except collect_models.RpaError as exc:
-        if (
-            body.dry_run
-            or not body.auto_params
-            or not collect_product_params.can_resolve_product_params(
-                recipe_platform,
-                loaded['meta'],
-                exc,
-                body.params,
-            )
-        ):
-            raise HTTPException(400, f'[{exc.code}] {exc}') from exc
-        compiled = None
-
-    if body.dry_run and compiled is not None:
-        return {
-            'ok': True,
-            'dry_run': True,
-            'code': '',
-            'recipe_id': compiled['recipe_id'],
-            'window': compiled['window'],
-            'ops_count': len(compiled['ops']),
-            'declared_artifacts': compiled['declared_artifacts'],
-            'postprocess': compiled['postprocess'],
-            'ops': compiled['ops'],
-        }
-
-    stores = await _select_candidate_stores(
-        db, platform=recipe_platform, store_id=body.store_id
+    return await run_recipe(
+        body,
+        db,
+        HumanRun.requested(request, user, body),
+        open_session=_open_collect_session,
     )
-    if not stores:
-        raise HTTPException(
-            status_code=400,
-            detail=f'没有配置 {recipe_platform} 可用店铺，无法执行配方',
-        )
-
-    timeout_ms = max(1_000, min(int(body.timeout_ms or 120_000), 600_000))
-    if compiled is None:
-        entry_url = collect_product_params.PRODUCT_LIST_PAGES[recipe_platform]
-    else:
-        entry_url = next(
-            (
-                str(op['url'])
-                for op in compiled['ops']
-                if op.get('op') == 'goto' and op.get('url')
-            ),
-            'https://myseller.taobao.com/home.htm',
-        )
-    last_error: str | None = None
-    for store in stores:
-        try:
-            opened, cleanup = await _open_collect_session(
-                store,
-                platform=recipe_platform,
-                route_url=entry_url,
-                db=db,
-                store_selected=bool(body.store_id),
-            )
-        except StoreBrowserStartError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        if opened is None or opened.driver is None:
-            last_error = f'店铺 {store.name} 没有可用的浏览器会话'
-            continue
-        cdp_session = None
-        try:
-            send, cdp_session = await _cdp_send_from_driver(opened.driver)
-            if send is None:
-                last_error = f'店铺 {store.name} 的会话不支持 CDP transport'
-                continue
-            store_plan = compiled
-            if store_plan is None:
-                try:
-                    ids = await collect_product_params.fetch_product_ids(
-                        send,
-                        recipe_platform,
-                        limit=collect_product_params.product_id_limit(
-                            raw, body.product_id_limit
-                        ),
-                        timeout_ms=min(12000, timeout_ms),
-                    )
-                except collect_models.RpaError as exc:
-                    last_error = f'[{exc.code}] {exc}'
-                    continue
-                try:
-                    store_plan = compile_recipe({
-                        **(body.params or {}),
-                        'productIds': ids,
-                    })
-                except collect_models.RpaError as exc:
-                    raise HTTPException(400, f'[{exc.code}] {exc}') from exc
-            result = await collect_rpa.run_ops(
-                store_plan, send=send, timeout_ms=timeout_ms
-            )
-            return {
-                'ok': result.ok,
-                'dry_run': False,
-                'code': result.code,
-                'recipe_id': result.recipe_id,
-                'step_id': result.step_id,
-                'error': result.error,
-                'store_id': store.id,
-                'store_name': store.name,
-                'final_url': result.final_url,
-                'window': result.window,
-                'outputs': result.outputs,
-                'artifacts': result.artifacts,
-                'artifact_status': collect_artifacts.artifact_status(result),
-                'steps': result.steps,
-            }
-        finally:
-            if cdp_session is not None:
-                detach = getattr(cdp_session, 'detach', None)
-                if callable(detach):
-                    try:
-                        await detach()
-                    except Exception:
-                        pass
-            if cleanup is not None:
-                await cleanup()
-
-    raise HTTPException(
-        status_code=502,
-        detail=last_error or '执行配方失败：没有可用的浏览器会话',
-    )
-
-
-def _page_from_driver(driver: Any) -> Any:
-    page = getattr(driver, 'page', None)
-    return page if page is not None else driver
 
 
 async def _cookies_from_driver(driver: Any) -> dict[str, str] | None:

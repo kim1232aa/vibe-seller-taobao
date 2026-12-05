@@ -36,6 +36,7 @@ from app.main_3_4.wiring import (
 )
 from app.main_3_4.x5sec import auto_solve_enabled, page_send
 from app.models.user import User
+from app.routers.main_3_4_video_status import apply_scanned_video_status
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,7 @@ async def create_scan_job(
                                     ),
                                     items=[],
                                 )
-                return await execute_store_scan(
+                scan = await execute_store_scan(
                     worker_db,
                     store_id,
                     req,
@@ -265,6 +266,11 @@ async def create_scan_job(
                     cookies_resolver=resolve_managed_mtop_cookies,
                     error_formatter=format_scan_error_detail,
                     on_progress=on_progress,
+                )
+                if req.items:
+                    return scan
+                return await apply_scanned_video_status(
+                    worker_db, store, resolved_browser_mgr, scan
                 )
         finally:
             if cleanup is not None:

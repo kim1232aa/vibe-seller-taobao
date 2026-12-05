@@ -22,6 +22,7 @@ import pytest
 from app.browser.manager import store_slug, write_browser_use_wrapper
 from app.browser.web_wrapper import write_web_browser_use_wrapper
 from app.config import WEB_BROWSER_SLUG
+from tests.unit.test_browser.wrapper_shell import point_real_bu, wrapper_argv
 
 
 def _stub_real_bu(tmp_path: Path) -> str:
@@ -54,10 +55,8 @@ def _generate_wrapper(
     slug = store_slug(store_name)
     wrapper = bin_dir / slug / 'browser-use'
     content = wrapper.read_text()
-    content = re.sub(
-        r'REAL_BU="[^"]*"', f'REAL_BU="{_stub_real_bu(tmp_path)}"', content
-    )
-    content = content.replace('curl ', f'"{_stub_curl(tmp_path)}" ')
+    content = point_real_bu(content, _stub_real_bu(tmp_path))
+    content = content.replace('curl ', f'"{_stub_curl(tmp_path).as_posix()}" ')
     wrapper.write_text(content)
     return wrapper
 
@@ -87,7 +86,7 @@ def _run_wrapper(
 ) -> subprocess.CompletedProcess:
     """Run the wrapper script with the given arguments."""
     return subprocess.run(
-        [str(wrapper), *args],
+        wrapper_argv(wrapper, *args),
         capture_output=True,
         text=True,
         timeout=15,
@@ -405,13 +404,13 @@ class TestWrapperWedgeRecovery:
             )
         wrapper = bin_dir / store_slug('test-store') / 'browser-use'
         content = wrapper.read_text()
-        content = re.sub(r'REAL_BU="[^"]*"', f'REAL_BU="{stub}"', content)
+        content = point_real_bu(content, stub)
         content = content.replace('curl ', '/usr/bin/true ')
         wrapper.write_text(content)
 
         # No CLI args → empty PASSTHROUGH (the trigger); code on stdin.
         result = subprocess.run(
-            [str(wrapper)],
+            wrapper_argv(wrapper),
             input='print("hi")\n',
             capture_output=True,
             text=True,
@@ -434,7 +433,9 @@ class TestWrapperAutoStartFailure:
         content = wrapper.read_text()
         # Break the (stubbed) curl so both the health check and the
         # start API fail — the wrapper must error out, not fall through.
-        content = content.replace(str(_stub_curl(tmp_path)), '/usr/bin/false')
+        content = content.replace(
+            _stub_curl(tmp_path).as_posix(), '/usr/bin/false'
+        )
         wrapper.write_text(content)
         result = _run_wrapper(wrapper, env=_env_without_task())
         assert result.returncode == 1
@@ -507,9 +508,7 @@ def _generate_web_wrapper(tmp_path: Path) -> Path:
         write_web_browser_use_wrapper(9222, api_token='t0ken')
     wrapper = bin_dir / WEB_BROWSER_SLUG / 'browser-use'
     content = wrapper.read_text()
-    content = re.sub(
-        r'REAL_BU="[^"]*"', f'REAL_BU="{_stub_real_bu(tmp_path)}"', content
-    )
+    content = point_real_bu(content, _stub_real_bu(tmp_path))
     content = content.replace('curl ', '/usr/bin/true ')
     wrapper.write_text(content)
     return wrapper

@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import i18n from '../i18n'
 import { bootApp } from '../test/appHarness'
-import { makeTask } from '../test/factories'
+import { makeStore, makeTask } from '../test/factories'
 
 const profiles = [
   { id: 'default', name: 'Default', env: {} },
@@ -82,12 +82,14 @@ it('sends a task-local model, clears it on provider changes, and isolates task d
   expect(sent[1]).not.toHaveProperty('model')
 })
 
-it('submits the provider and model before the first task launch', async () => {
-  window.history.replaceState(null, '', '/tasks/task-1')
+it('opens the create modal from TasksView and sends the chosen provider/model', async () => {
+  window.history.replaceState(null, '', '/stores/store-tb/tools/skills')
+  const tbStore = makeStore({ id: 'store-tb', name: 'TB Store', platforms: ['taobao'], platform_countries: { taobao: ['CN'] } })
   const created: unknown[] = []
   await bootApp({
     guideSeen: true,
     route: (url, init) => {
+      if (url === '/api/stores') return [tbStore]
       if (url === '/api/profiles') return { profiles }
       if (url === '/api/profiles/readiness') return { ready: true }
       if (url === '/api/tasks' && init?.method === 'POST') {
@@ -96,7 +98,7 @@ it('submits the provider and model before the first task launch', async () => {
       }
     },
   })
-  fireEvent.click(screen.getByRole('button', { name: `+ ${i18n.t('tasks.newTask')}` }))
+  fireEvent.click(await screen.findByRole('button', { name: /新建自定义 AI 任务/ }))
   fireEvent.change(await screen.findByLabelText(i18n.t('tasks.promptLabel')), {
     target: { value: 'Example prompt' },
   })
@@ -157,10 +159,12 @@ it('shows preset model suggestions and profile default placeholder, and forwards
 
 it('preserves selection draft on send failure and keeps CreateTaskModal open on error', async () => {
   window.history.replaceState(null, '', '/tasks/task-1')
-  await bootApp({
+  const tbStore = makeStore({ id: 'store-tb', name: 'TB Store', platforms: ['taobao'], platform_countries: { taobao: ['CN'] } })
+  const { router } = await bootApp({
     guideSeen: true,
     task: { status: 'completed', ai_profile_id: 'example-direct', ai_model: 'example/saved' },
     route: (url, init) => {
+      if (url === '/api/stores') return [tbStore]
       if (url === '/api/profiles') return { profiles }
       if (url === '/api/profiles/readiness') return { ready: true }
       if (url === '/api/tasks/task-1/messages' && init?.method === 'POST') {
@@ -183,7 +187,9 @@ it('preserves selection draft on send failure and keeps CreateTaskModal open on 
   await screen.findByTestId('chat-send-error')
   expect(model).toHaveValue('bad model!')
 
-  fireEvent.click(screen.getByRole('button', { name: `+ ${i18n.t('tasks.newTask')}` }))
+  // The create modal is the seller-tools new-task entry now.
+  await act(async () => { await router.navigate({ href: '/stores/store-tb/tools/skills' }) })
+  fireEvent.click(await screen.findByRole('button', { name: /新建自定义 AI 任务/ }))
   const prompt = await screen.findByLabelText(i18n.t('tasks.promptLabel'))
   const modalModel = screen.getAllByRole('combobox', { name: i18n.t('chat.taskModel') }).at(-1)!
   fireEvent.change(prompt, { target: { value: 'Keep my draft' } })

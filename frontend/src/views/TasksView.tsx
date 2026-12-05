@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import { sendEvent, ageBucket } from '../lib/telemetry'
@@ -23,12 +23,13 @@ import type { Task, TaskStep, AgentMessage, TodoItem, AuthUser, Profile, Schedul
 import { TaskUsageMeter } from '../components/TaskUsageMeter'
 import { TaskOpenState, TranscriptLoading } from '../components/TaskOpenState'
 import {
-  TasksViewSubTabs,
-  MainImageWorkbenchGuide,
-  StoreMainImageWorkbenchPane,
+  TasksViewSubTabs, MainImageWorkbenchGuide, StoreMainImageWorkbenchPane,
+  MaterialCenterGuide, StoreMaterialCenterWorkbenchPane,
 } from '../components/mainImageWorkbenchGuide/MainImageWorkbenchGuide'
 import { CollectItemPane } from '../components/collect/CollectItemPane'
+import { CreativeWorkbenchGuide, StoreCreativeWorkbenchPane } from '../components/mainImageWorkbenchGuide/CreativeWorkbenchGuides'
 import { TaobaoQuickActions } from '../components/tasks/TaobaoQuickActions'
+import { DebugMessagesPanel } from '../components/tasks/DebugMessagesPanel'
 import {
   formatTasksDate as formatDate,
   useTasksViewNavigation,
@@ -37,6 +38,7 @@ import { parseWaitCondition, waitBadgeKey } from '../lib/waitCondition'
 
 export interface TasksViewProps {
   isMobile: boolean
+  standalone?: boolean
   onOpenNav: () => void
   taskPanelActive: boolean
   taskPanelTitle: string
@@ -94,7 +96,7 @@ export interface TasksViewProps {
 }
 
 export function TasksView({
-  isMobile,
+  isMobile, standalone = false,
   onOpenNav,
   taskPanelActive,
   taskPanelTitle,
@@ -174,7 +176,6 @@ export function TasksView({
   )
   const logsEndRef = useRef<HTMLDivElement>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
-  const [debugCopied, setDebugCopied] = useState(false)
   const [descExpanded, setDescExpanded] = useState(false)
   const [editingSchedule, setEditingSchedule] = useState<Schedule | null>(null)
   const prevTaskIdRef = useRef(selectedTask?.id)
@@ -182,8 +183,6 @@ export function TasksView({
     prevTaskIdRef.current = selectedTask?.id
     if (descExpanded) setDescExpanded(false)
   }
-  const debugCopyTimer = useRef<number>(0)
-  useEffect(() => () => window.clearTimeout(debugCopyTimer.current), [])
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const userNearBottom = useRef(true)
 
@@ -241,39 +240,28 @@ export function TasksView({
   const [collectRefreshTick, setCollectRefreshTick] = useState(0)
 
   const {
-    isTaobaoOrTmall,
-    isMainImageTab,
-    isCollectTab,
-    setIsMainImageTabSelected,
-    setIsCollectTabSelected,
-    onSelectOnetime,
-    onSelectScheduled,
-    onSelectMainImage,
-    onSelectCollect,
+    isTaobaoOrTmall, isMainImageTab, isMaterialCenterTab, isCollectTab, isBuyerShowTab, isVideoStudioTab,
+    setIsMainImageTabSelected, setIsMaterialCenterTabSelected, setIsCollectTabSelected, setIsBuyerShowTabSelected, setIsVideoStudioTabSelected,
+    onSelectOnetime, onSelectScheduled, onSelectMainImage, onSelectMaterialCenter, onSelectCollect, onSelectBuyerShow, onSelectVideoStudio,
   } = useTasksViewNavigation({
-    selectedStore,
-    taskSubTab,
-    setTaskSubTab,
-    setSelectedTask,
-    setSelectedSchedule,
+    selectedStore, taskSubTab, setTaskSubTab, setSelectedTask, setSelectedSchedule,
   })
 
-  // Mobile drill-down: the list and detail are separate full-screen
-  // steps. Show detail (task or schedule) full-width and hide the list
-  // once something is selected; otherwise the list fills the screen.
-  // A task being opened (or that failed to open) takes the detail pane
-  // over whatever was open before, so the click visibly did something.
-  // A failure while its transcript loads replaces the half-loaded task.
+  // An opening task owns the detail pane until it loads or the user leaves its route.
   const openingTask = taskLoad && (selectedTask?.id !== taskLoad.taskId || taskLoad.error != null) ? taskLoad : null
-  // The header is up; its transcript is still on the way.
   const loadingTranscript = !!taskLoad && !openingTask
-  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask || (isMainImageTab && isTaobaoOrTmall) || (isCollectTab && isTaobaoOrTmall))
+  const scheduleListOnly = standalone && taskSubTab === 'scheduled' && !selectedSchedule && !selectedTask && !openingTask
+  const mobileShowDetail = isMobile && (!!selectedTask || !!selectedSchedule || !!openingTask || (isMainImageTab && isTaobaoOrTmall) || (isMaterialCenterTab && isTaobaoOrTmall) || (isCollectTab && isTaobaoOrTmall) || (isBuyerShowTab && isTaobaoOrTmall) || (isVideoStudioTab && isTaobaoOrTmall))
   const onMobileBack = () => {
     // The opening / failed-to-open pane is route state: leave the route.
     if (openingTask) onLeaveTaskLoad?.()
+    else if (selectedTask && standalone) onLeaveTaskLoad?.()
     else if (selectedTask) setSelectedTask(null)
     else if (isMainImageTab) setIsMainImageTabSelected(false)
+    else if (isMaterialCenterTab) setIsMaterialCenterTabSelected(false)
     else if (isCollectTab) setIsCollectTabSelected(false)
+    else if (isBuyerShowTab) setIsBuyerShowTabSelected(false)
+    else if (isVideoStudioTab) setIsVideoStudioTabSelected(false)
     // A schedule detail is route state too: leave to ITS scope's list.
     else closeSchedule()
   }
@@ -281,10 +269,10 @@ export function TasksView({
   return (
     <>
       {/* Middle: Task list */}
-      <div className={`${mobileShowDetail ? 'hidden ' : 'flex '}${isMobile ? 'w-full' : 'w-80'} bg-white border-r border-gray-200 flex-col`}>
+      {(!standalone || scheduleListOnly) && <div className={`${mobileShowDetail ? 'hidden ' : 'flex '}${standalone || isMobile ? 'w-full' : 'w-80'} bg-white border-r border-gray-200 flex-col`}>
         {taskPanelActive ? (
           <>
-            <div className="p-4 pb-0 border-b border-gray-200">
+            <div className="p-4 pb-1 border-b border-gray-200">
               <div className="flex items-center justify-between mb-2">
                 <div className="flex items-center gap-2 min-w-0">
                   {isMobile && (
@@ -292,7 +280,7 @@ export function TasksView({
                   )}
                   <h2 className="font-semibold truncate">{taskPanelTitle}</h2>
                 </div>
-                {!isMainImageTab && (
+                {!isMainImageTab && !isMaterialCenterTab && !isBuyerShowTab && !isVideoStudioTab && (
                   <button
                     onClick={() => (taskSubTab === 'onetime' ? openCreateModal() : setShowCreateSchedule(true))}
                     className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 flex items-center gap-1"
@@ -301,18 +289,24 @@ export function TasksView({
                   </button>
                 )}
               </div>
-              <TasksViewSubTabs
+              {!standalone && <TasksViewSubTabs
                 taskSubTab={taskSubTab}
                 isTaobaoOrTmall={isTaobaoOrTmall}
                 isMainImageTab={isMainImageTab}
+                isMaterialCenterTab={isMaterialCenterTab}
+                isBuyerShowTab={isBuyerShowTab}
+                isVideoStudioTab={isVideoStudioTab}
                 onSelectOnetime={onSelectOnetime}
                 onSelectScheduled={onSelectScheduled}
                 onSelectMainImage={onSelectMainImage}
+                onSelectMaterialCenter={onSelectMaterialCenter}
                 onSelectCollect={onSelectCollect}
+                onSelectBuyerShow={onSelectBuyerShow}
+                onSelectVideoStudio={onSelectVideoStudio}
                 isCollectTab={isCollectTab}
-              />
+              />}
             </div>
-            {showAllTasks && !isMainImageTab && !isCollectTab && taskSubTab === 'onetime' && (
+            {showAllTasks && !isMainImageTab && !isMaterialCenterTab && !isCollectTab && !isBuyerShowTab && !isVideoStudioTab && taskSubTab === 'onetime' && (
               <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 text-[11px] leading-snug text-amber-900">
                 {t('tasks.allStoresHint')}
               </div>
@@ -323,6 +317,7 @@ export function TasksView({
                   mode="sidebar"
                   stores={stores}
                   selectedStore={selectedStore}
+                  canTakeOver={currentUser.role !== 'ai_bot'}
                   selectedRecordId={selectedCollectRecordId}
                   onSelectRecordId={setSelectedCollectRecordId}
                   refreshTick={collectRefreshTick}
@@ -337,6 +332,16 @@ export function TasksView({
                   onOpenCollect={onSelectCollect}
                   onOpenTasks={onSelectOnetime}
                 />
+              ) : isMaterialCenterTab && isTaobaoOrTmall && selectedStore ? (
+                <MaterialCenterGuide
+                  store={selectedStore}
+                  onOpenMainImage={onSelectMainImage}
+                  onOpenTasks={onSelectOnetime}
+                />
+              ) : isBuyerShowTab && isTaobaoOrTmall ? (
+                <CreativeWorkbenchGuide kind="buyershow" />
+              ) : isVideoStudioTab && isTaobaoOrTmall ? (
+                <CreativeWorkbenchGuide kind="videoStudio" />
               ) : taskSubTab === 'onetime' ? (
                 tasksLoading ? (
                   <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
@@ -412,10 +417,10 @@ export function TasksView({
             {t('tasks.noStoreSelected')}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* Right: Task detail or Schedule detail */}
-      <div className={`${isMobile && !mobileShowDetail ? 'hidden ' : 'flex '}flex-1 min-w-0 flex-col bg-gray-50`}>
+      <div className={`${scheduleListOnly || (isMobile && !mobileShowDetail) ? 'hidden ' : 'flex '}flex-1 min-w-0 flex-col bg-gray-50`}>
         {/* Mobile: a slim back bar returns to the list (or schedule). */}
         {isMobile && mobileShowDetail && (
           <button
@@ -433,6 +438,7 @@ export function TasksView({
             mode="detail"
             stores={stores}
             selectedStore={selectedStore}
+            canTakeOver={currentUser.role !== 'ai_bot'}
             selectedRecordId={selectedCollectRecordId}
             onSelectRecordId={setSelectedCollectRecordId}
             refreshTick={collectRefreshTick}
@@ -446,11 +452,16 @@ export function TasksView({
         ) : isMainImageTab && isTaobaoOrTmall && selectedStore ? (
           <StoreMainImageWorkbenchPane
             selectedStore={selectedStore}
+            currentUser={currentUser}
             tasks={tasks}
             selectTask={selectTask}
             setTaskSubTab={setTaskSubTab}
             onClose={() => setIsMainImageTabSelected(false)}
           />
+        ) : isMaterialCenterTab && isTaobaoOrTmall && selectedStore ? (
+          <StoreMaterialCenterWorkbenchPane selectedStore={selectedStore} />
+        ) : (isBuyerShowTab || isVideoStudioTab) && isTaobaoOrTmall && selectedStore ? (
+          <StoreCreativeWorkbenchPane kind={isBuyerShowTab ? 'buyershow' : 'videoStudio'} selectedStore={selectedStore} />
         ) : selectedSchedule && !selectedTask ? (
           <ScheduleDetailView
             schedule={selectedSchedule}
@@ -618,47 +629,11 @@ export function TasksView({
               <div className="w-full">
               {loadingTranscript && <TranscriptLoading />}
               {debugMode ? (
-                /* Debug mode: raw messages */
-                <div className="mb-4">
-                  {agentMessages.length > 0 ? (
-                    <div className="overflow-y-auto overflow-x-hidden bg-gray-900 rounded-lg border border-gray-700">
-                      <div className="flex items-center justify-between px-3 py-1.5 border-b border-gray-700">
-                        <span className="text-[10px] text-gray-500">{agentMessages.filter(m => m.role !== '_streaming').length} messages</span>
-                        <button
-                          onClick={() => {
-                            const text = agentMessages.filter(m => m.role !== '_streaming').map(m => `[${m.role}] ${m.content}`).join('\n')
-                            navigator.clipboard.writeText(text).then(() => {
-                              setDebugCopied(true)
-                              const tid = window.setTimeout(() => setDebugCopied(false), 1500)
-                              debugCopyTimer.current = tid
-                            }).catch(() => {})
-                          }}
-                          className="text-[10px] text-gray-400 hover:text-gray-200 px-1.5 py-0.5 rounded hover:bg-gray-700"
-                        >{debugCopied ? t('tasks.copied') : t('tasks.copyAll')}</button>
-                      </div>
-                      <div className="p-3 space-y-1">
-                      {agentMessages.filter(m => m.role !== '_streaming').map((msg, i) => (
-                        <div key={i} className="text-xs font-mono min-w-0">
-                          <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold mr-1.5 ${
-                            msg.role === 'assistant' || msg.role === 'result' ? 'bg-green-900 text-green-300' :
-                            msg.role === 'user' ? 'bg-indigo-900 text-indigo-300' :
-                            msg.role === 'tool_use' ? 'bg-indigo-900 text-indigo-300' :
-                            msg.role === 'system' ? 'bg-red-900 text-red-300' :
-                            'bg-gray-700 text-gray-400'
-                          }`}>{msg.role}</span>
-                          <span className="text-gray-300 whitespace-pre-wrap break-all">{msg.content}</span>
-                        </div>
-                      ))}
-                      <div ref={messagesEndRef} />
-                      </div>
-                    </div>
-                  ) : isActive ? (
-                    <div className="flex items-center gap-3 px-4 py-4 bg-indigo-50 rounded-lg border border-indigo-200">
-                      <div className="w-5 h-5 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin shrink-0" />
-                      <div className="text-sm font-medium text-indigo-700">{t('tasks.agentStarting')}</div>
-                    </div>
-                  ) : null}
-                </div>
+                <DebugMessagesPanel
+                  agentMessages={agentMessages}
+                  isActive={isActive}
+                  messagesEndRef={messagesEndRef}
+                />
               ) : (
                 /* Normal mode: conversation stream */
                 <ConversationStream
@@ -799,7 +774,9 @@ export function TasksView({
           <TaobaoQuickActions
             store={selectedStore}
             onOpenMainImage={onSelectMainImage}
+            onOpenMaterialCenter={onSelectMaterialCenter}
             onOpenCollect={onSelectCollect}
+            onOpenBuyerShow={onSelectBuyerShow} onOpenVideoStudio={onSelectVideoStudio}
             onStartSkillTask={(prompt) => openCreateModal(prompt)}
           />
         ) : (

@@ -18,6 +18,7 @@ from app.api_token_scope import ApiTokenScopeMiddleware
 from app.browser import chromium_engine
 from app.browser.manager import browser_manager
 from app.channels import wecom_channel as wecom_channel  # registers channel
+from app.chatgpt_core_settings import migrate_legacy_pool_at_startup
 from app.cli_integrations import gws_legacy
 from app.cli_integrations.login import login_manager as cli_login_manager
 from app.config import (
@@ -41,18 +42,26 @@ from app.models.task import Task
 from app.models.user import User
 from app.plugins import get_extension_context
 from app.release_channel import channel_of
+from app.request_log import drain_pending_calls
 from app.rest_secret_guard import SecretGuardMiddleware
 from app.routers.ads import router as ads_router
 from app.routers.app_settings import router as app_settings_router
 from app.routers.attachments import router as attachments_router
 from app.routers.auth import router as auth_router
 from app.routers.browser import router as browser_router
+from app.routers.buyershow import router as buyershow_router
 from app.routers.channels import router as channels_router
 from app.routers.chat_bots import router as chat_bots_router
+from app.routers.chatgpt_core import router as chatgpt_core_router
 from app.routers.cli_integrations import router as cli_integrations_router
 from app.routers.collect import collect_router
+from app.routers.competitor import (
+    competitor_router,
+    cross_platform_collect_router,
+)
 from app.routers.cron import router as cron_router
 from app.routers.custom_mcp import router as custom_mcp_router
+from app.routers.detail_studio import router as detail_studio_router
 from app.routers.dida365_oauth import (
     refresh_token_if_needed as _refresh_dida365_token,
     router as dida365_oauth_router,
@@ -60,9 +69,18 @@ from app.routers.dida365_oauth import (
 from app.routers.email_accounts import router as email_accounts_router
 from app.routers.email_polling import router as email_polling_router
 from app.routers.events import router as events_router
+from app.routers.free_studio import router as free_studio_router
+from app.routers.image_library import router as image_library_router
+from app.routers.item_manage import router as item_manage_router
 from app.routers.main_3_4 import router as main_3_4_router
+from app.routers.marketing import router as marketing_router
+from app.routers.material_center import router as material_center_router
+from app.routers.merchant_media import router as merchant_media_router
+from app.routers.open_platform import router as open_platform_router
+from app.routers.price_watch import price_watch_router
 from app.routers.profiles import router as profiles_router
 from app.routers.publish import publish_router
+from app.routers.request_logs import router as request_logs_router
 from app.routers.schedule_review import router as schedule_review_router
 from app.routers.schedules import router as schedules_router
 from app.routers.screenshots import router as screenshots_router
@@ -88,6 +106,12 @@ from app.routers.tasks_schedule_state import (
 )
 from app.routers.telemetry import router as telemetry_router
 from app.routers.users import router as users_router
+from app.routers.video_reverse import router as video_reverse_router
+from app.routers.video_studio import (
+    reconcile_video_studio_batch_on_boot,
+    router as video_studio_router,
+    shutdown_batch_services as shutdown_video_studio_batches,
+)
 from app.routers.vision import router as vision_router
 from app.routers.warehouse import router as warehouse_router
 from app.routers.workspace import router as workspace_router
@@ -110,6 +134,10 @@ from app.url_redact import install_log_redaction
 from app.utils.captcha import set_captcha_auto_solve_env
 from app.utils.timezone import get_server_timezone
 from app.version import get_version
+from app.video_studio import (
+    recovery as video_studio_recovery,
+    service as video_studio_service,
+)
 from app.workspace.claude_memory_cleanup import purge_on_boot
 from app.workspace.knowledge_sync import knowledge_sync
 from app.workspace.manager import workspace_manager
@@ -242,8 +270,58 @@ async def _recover_stuck_main_3_4_items() -> None:
         )
 
 
+RESUME_REVIEWS_DELAY_S = 5.0
+
+
+async def _resume_parked_main_3_4_reviews() -> None:
+    """Finish reviews boot recovery left parked in AI_REVIEWING.
+
+    Recovery re-opens such an item because its images exist and were never
+    judged, but no live request owns it any more — without this sweep it sits
+    in ``ai_reviewing`` forever. Each review runs under the same 150s deadline
+    and lands in human review; a failure leaves the item untouched.
+
+    This runs as a BACKGROUND task: a review waits on a model for tens of
+    seconds per item, and boot must not hold the health check open that long
+    (the launcher gives startup 40s and reported a healthy server as failed).
+    """
+    await asyncio.sleep(RESUME_REVIEWS_DELAY_S)
+    try:
+        from app.main_3_4.resume_review import (  # noqa: PLC0415
+            resume_parked_reviews,
+        )
+        from app.main_3_4.review import run_ai_review  # noqa: PLC0415
+        from app.main_3_4.wiring import get_vision_reviewer  # noqa: PLC0415
+
+        reviewer = get_vision_reviewer()
+        if reviewer is None:
+            logger.info(
+                'main_3_4 resume: no vision reviewer configured; parked '
+                'reviews stay for a person to reset'
+            )
+            return
+        async with async_session() as db:
+            resumed = await resume_parked_reviews(
+                db,
+                review=lambda path, **kw: run_ai_review(
+                    path, reviewer=reviewer, **kw
+                ),
+            )
+        if resumed:
+            logger.info(
+                'main_3_4 resume: finished %d parked review(s)', len(resumed)
+            )
+    except Exception:
+        logger.warning(
+            'main_3_4 resume of parked reviews failed; items keep their status',
+            exc_info=True,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # First: anything that touches the account pool creates its new home.
+    await asyncio.to_thread(migrate_legacy_pool_at_startup)
     await init_db()
     # Load plugins (OSS builtin + any externally-installed plugin wheels)
     # before
@@ -260,11 +338,25 @@ async def lifespan(app: FastAPI):
     # server instance as idle — in-memory state is fresh.
     await browser_manager.cleanup_stale_sessions()
     await _recover_stuck_main_3_4_items()
+    resume_task = asyncio.create_task(_resume_parked_main_3_4_reviews())
     from app.routers.main_3_4_scan_jobs import (  # noqa: PLC0415
         get_scan_job_manager,
     )
 
     await get_scan_job_manager(app).recover()
+    try:
+        vs_scan = await video_studio_recovery.scan_and_recover_projects(
+            active_ids=video_studio_service.active_project_ids
+        )
+        await reconcile_video_studio_batch_on_boot()
+        if vs_scan.recovered_count:
+            logger.info(
+                'video_studio boot recovery: scanned %d, recovered %d',
+                vs_scan.scanned_count,
+                vs_scan.recovered_count,
+            )
+    except Exception:
+        logger.warning('video_studio boot recovery failed', exc_info=True)
     start_scheduler(keepalive_timezone=await _resolve_keepalive_timezone())
     await rebuild_schedule_jobs()
     await _refresh_dida365_token()
@@ -413,6 +505,7 @@ async def lifespan(app: FastAPI):
     yield
     # Cancel background tasks
     for t in [
+        resume_task,
         venv_task,
         history_task,
         upgrade_task,
@@ -438,6 +531,10 @@ async def lifespan(app: FastAPI):
         await get_scan_job_manager(app).stop()
     except Exception as e:
         logger.warning('main_3_4 scan job stop failed: %s', e)
+    try:
+        await shutdown_video_studio_batches()
+    except Exception as e:
+        logger.warning('video_studio batch shutdown failed: %s', e)
     await task_queue_scheduler.stop()
     stop_scheduler()
     # In-flight sync runs are OUR asyncio tasks, not APScheduler's —
@@ -455,6 +552,7 @@ async def lifespan(app: FastAPI):
         await agent_manager.stop_all()
     except Exception as e:
         logger.warning('stop_all during shutdown failed: %s', e)
+    await drain_pending_calls()
     telemetry.shutdown()
     # Last: a shutdown requested by the upgrade watcher comes back as the
     # new version (same PID, argv, env). A no-op for any other shutdown.
@@ -491,8 +589,8 @@ app.add_middleware(
     allow_headers=['*'],
 )
 
-
 # Routers
+app.include_router(__import__('app.routers.muse', fromlist=['router']).router)
 app.include_router(auth_router)
 app.include_router(ads_router)
 app.include_router(app_settings_router)
@@ -532,11 +630,27 @@ app.include_router(profiles_router)
 app.include_router(dida365_oauth_router)
 app.include_router(ws_assistant_router)
 app.include_router(chat_bots_router)
+app.include_router(chatgpt_core_router)
 app.include_router(cli_integrations_router)
 app.include_router(custom_mcp_router)
 app.include_router(system_router)
 app.include_router(vision_router)
+app.include_router(request_logs_router)
 app.include_router(main_3_4_router)
+app.include_router(material_center_router)
+app.include_router(merchant_media_router)
+app.include_router(buyershow_router)
+app.include_router(video_studio_router)
+app.include_router(detail_studio_router)
+app.include_router(free_studio_router)
+app.include_router(open_platform_router)
+app.include_router(marketing_router)
+app.include_router(competitor_router)
+app.include_router(cross_platform_collect_router)
+app.include_router(price_watch_router)
+app.include_router(item_manage_router)
+app.include_router(image_library_router)
+app.include_router(video_reverse_router)
 app.include_router(collect_router)
 app.include_router(publish_router)
 app.include_router(warehouse_router)

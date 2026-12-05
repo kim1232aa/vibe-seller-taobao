@@ -1,26 +1,19 @@
 @echo off
-rem Stop the vibe-seller server listening on PORT (default 7777).
-rem Only the process that owns the LISTENING socket is stopped; an
-rem unrelated program on another port is never touched.
-setlocal enabledelayedexpansion
+setlocal
+pushd "%~dp0.." || exit /b 1
+set "PY=.venv\Scripts\python.exe"
 set "PORT=%~1"
-if "%PORT%"=="" set "PORT=7777"
+if not defined PORT set "PORT=7777"
+if not exist "%PY%" goto :missing
+set "PYTHONUTF8=1"
+"%PY%" -m app.desktop_launcher stop "%PORT%"
+set "RESULT=%errorlevel%"
+popd
+if not "%RESULT%"=="0" pause
+exit /b %RESULT%
 
-set "PID="
-for /f "tokens=5" %%p in ('netstat -ano ^| findstr /R /C:":%PORT% .*LISTENING"') do (
-    set "PID=%%p"
-    goto :found
-)
-
-:found
-if "%PID%"=="" (
-    echo Nothing is listening on port %PORT%.
-    exit /b 0
-)
-echo Stopping PID %PID% (port %PORT%) ...
-taskkill /PID %PID% /F >nul 2>&1
-if errorlevel 1 (
-    echo [x] Could not stop PID %PID% - run this as the same user, or check Task Manager.
-    exit /b 1
-)
-echo Stopped.
+:missing
+echo [x] Missing %PY% in this checkout. 1>&2
+popd
+pause
+exit /b 1

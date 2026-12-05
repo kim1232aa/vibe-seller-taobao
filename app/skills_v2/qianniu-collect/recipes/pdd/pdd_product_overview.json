@@ -1,0 +1,61 @@
+{
+  "schemaVersion": "agentwork.rpa.atomic.v1",
+  "id": "pdd_product_overview",
+  "verified": true,
+  "domains": [
+    "商品供给"
+  ],
+  "platform": "pdd",
+  "name": "PDD-商品概况",
+  "description": "读取拼多多数据中心「商品数据 → 商品概况」的今日与昨日指标（商品访客数、浏览量、被访问商品数、成交金额、成交订单数、成交买家数、成交转化率等）。",
+  "defaults": {
+    "timeoutMs": 8000,
+    "retries": 1,
+    "continueOnError": false,
+    "stepGapMs": 300
+  },
+  "steps": [
+    {
+      "action": "goto",
+      "id": "打开商品数据页",
+      "url": "https://mms.pinduoduo.com/sycm/goods_effect",
+      "waitUntil": "domcontentloaded"
+    },
+    {
+      "action": "waitTimeout",
+      "id": "等待商品数据渲染",
+      "ms": 9000
+    },
+    {
+      "action": "waitFor",
+      "id": "等待商品概况卡片",
+      "selector": "[class*=\"goods-overview-new_cardBox\"]",
+      "timeoutMs": 20000,
+      "optional": true,
+      "onError": "continue"
+    },
+    {
+      "action": "evaluate",
+      "id": "读取商品概况卡片",
+      "outputKey": "pddOverview",
+      "expression": "const box = document.querySelector('[class*=\"goods-overview-new_cardBox\"]') || document.body;\nconst items = Array.from(box.querySelectorAll('[class*=\"card_cardItem\"]'));\nconst rows = [];\nfor (const it of items) {\n  const parts = (it.innerText || '').split('\\n').map(function (s) { return s.trim(); }).filter(Boolean);\n  if (parts.length < 2) continue;\n  const label = parts[0];\n  const today = parts[1] === '--' ? '' : parts[1];\n  let yesterday = '';\n  for (let i = 2; i < parts.length - 1; i += 1) {\n    if (parts[i] === '昨日') {\n      yesterday = parts[i + 1] === '--' ? '' : parts[i + 1];\n      break;\n    }\n  }\n  rows.push({ label: label, today: today, yesterday: yesterday });\n}\nconst m = (document.body.innerText || '').match(/统计时间：(\\d{4}-\\d{2}-\\d{2})/);\nreturn JSON.stringify({ asOf: m ? m[1] : '', items: rows });"
+    },
+    {
+      "action": "readPageUrl",
+      "id": "记录最终页面",
+      "outputKey": "finalUrl"
+    }
+  ],
+  "collection": {
+    "schedule": {
+      "mode": "snapshot"
+    },
+    "artifacts": [
+      {
+        "role": "business",
+        "kind": "json_string",
+        "output_key": "pddOverview"
+      }
+    ]
+  }
+}

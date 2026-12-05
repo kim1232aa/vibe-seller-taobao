@@ -54,7 +54,7 @@ def _fake_root(tmp_path: Path, name: str = 'repo') -> Path:
     for rel in bundle.INSTALLER_OWNED_FILES:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f'# {rel}\n', encoding='utf-8')
+        path.write_bytes(f'# {rel}\n'.encode())
     return root
 
 

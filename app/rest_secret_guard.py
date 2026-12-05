@@ -64,23 +64,36 @@ import json
 import logging
 import re
 
-from app.agent_mcp.redact import redact, restore_masked
+from app.agent_mcp.redact import is_mask, redact, restore_masked
 from app.agent_mcp.support import ToolError
 from app.ai.profiles import ProfileManager
 from app.api_tokens import TOKEN_PREFIX
+from app.chatgpt_core_settings import get_persisted_relay_api_key
 from app.database import async_session
 from app.models.chat_bot import ChatBot
 from app.models.email_account import EmailAccount
 from app.models.ziniao_account import ZiniaoAccount
 from app.routers.dida365_oauth import load_backend_config
 from app.utils.crypto import decrypt_password
-from app.vision import get_kie_api_key, get_magpie_api_key
+from app.vision import (
+    VisionConfigError,
+    get_birdsun_api_keys,
+    get_image_providers,
+    get_kie_api_key,
+    get_magpie_api_key,
+    get_nano_banana_api_key,
+)
+from app.vision_gateways import (
+    IMAGE_PROVIDERS_KEY,
+    KEY_SEP as _KEY_SEP,
+    image_provider_identity,
+)
 
 logger = logging.getLogger(__name__)
 
 # A stored-secret shape handed to a provider: field name -> the value
-# the server currently holds (None when nothing is stored).
-StoredMap = dict[str, str | None]
+# the server currently holds. Nested values mirror the request shape.
+StoredMap = dict[str, object]
 # The provider gets the matched path params AND the parsed request
 # body — the one route that needs it is ``POST /api/profiles/validate``,
 # whose stored env is named by a body field (``profile_id``), not by
@@ -208,11 +221,30 @@ async def _stored_chat_bot(match: dict[str, str], body: dict) -> StoredMap:
 
 
 async def _stored_vision_key(match: dict[str, str], body: dict) -> StoredMap:
-    """Stored vision secrets (kie.ai and magpie)."""
-    return {
+    """Match provider key echoes by ID and URL, in the submitted row order."""
+    stored: StoredMap = {
         'kie_api_key': get_kie_api_key(),
         'magpie_api_key': get_magpie_api_key(),
+        'birdsun_api_keys': _KEY_SEP.join(get_birdsun_api_keys()) or None,
+        'nano_banana_api_key': get_nano_banana_api_key(),
     }
+    rows = body.get(IMAGE_PROVIDERS_KEY)
+    if isinstance(rows, list):
+        keys = {
+            (p['id'], p['base_url']): p.get('api_key')
+            for p in get_image_providers()
+        }
+        aligned = []
+        for row in rows:
+            key = None
+            if isinstance(row, dict) and is_mask(row.get('api_key')):
+                try:
+                    key = keys.get(image_provider_identity(row))
+                except (VisionConfigError, ValueError):
+                    pass
+            aligned.append({'api_key': key})
+        stored[IMAGE_PROVIDERS_KEY] = aligned
+    return stored
 
 
 async def _stored_email_password(
@@ -243,6 +275,10 @@ async def _stored_dida_secret(match: dict[str, str], body: dict) -> StoredMap:
     return {'client_secret': decrypt_password(enc) if enc else None}
 
 
+async def _stored_chatgpt_core_key(match: dict[str, str], body: dict) -> StoredMap:
+    return {'api': {'api_key': get_persisted_relay_api_key() or None}}
+
+
 RESTORE_RULES: tuple[RestoreRule, ...] = (
     # AI profiles — the env dict carries the provider credentials.
     _rule({'POST'}, '/api/profiles', _nothing),
@@ -255,7 +291,7 @@ RESTORE_RULES: tuple[RestoreRule, ...] = (
     # Chat bots — the webhook URL embeds the key; the secret signs.
     _rule({'POST'}, '/api/chat-bots', _nothing),
     _rule({'PUT'}, '/api/chat-bots/{bot_id}', _stored_chat_bot),
-    # Vision — the kie.ai key.
+    # Vision — the image gateway keys.
     _rule({'PUT'}, '/api/vision/config', _stored_vision_key),
     # Email accounts — IMAP/SMTP password. The /test route probes
     # raw credentials before any account exists to restore from.
@@ -287,6 +323,8 @@ RESTORE_RULES: tuple[RestoreRule, ...] = (
     _rule({'PATCH'}, '/api/auth/me/password', _nothing),
     # Dida365/TickTick OAuth client secret.
     _rule({'POST'}, '/api/dida365/authorize', _stored_dida_secret),
+    # ChatGPT pool relay key; an empty box means keep the stored value.
+    _rule({'POST'}, '/api/chatgpt-core/config', _stored_chatgpt_core_key),
 )
 
 

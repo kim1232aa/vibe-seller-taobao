@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import io
 from types import SimpleNamespace
 
-from PIL import Image
 import pytest
 from sqlalchemy import select
 
@@ -22,6 +20,10 @@ from app.main_3_4.review import (
 from app.main_3_4.vision_reviewer import MagpieVisionReviewer
 from app.models.main_3_4 import Main34Candidate
 from app.routers import main_3_4_actions
+from tests.unit.test_main_3_4_batch import (
+    make_ai_jpeg,
+    stub_full_image_ai as stub_full_image_ai,
+)
 from tests.unit.test_main_3_4_wiring_helpers import (
     CDN_BASE,
     ITEM_1,
@@ -38,14 +40,8 @@ pytestmark = pytest.mark.unit
 _URLS = [f'{CDN_BASE}/sample-{i}.png' for i in range(1, 6)]
 
 
-def _portrait_jpeg_bytes() -> bytes:
-    buf = io.BytesIO()
-    Image.new('RGB', (1086, 1448), (220, 210, 200)).save(buf, format='JPEG')
-    return buf.getvalue()
-
-
 async def test_generation_overlaps_five_slots_and_persists_in_slot_order(
-    async_db_session, ws_dir
+    async_db_session, ws_dir, stub_full_image_ai
 ):
     db = async_db_session
     store = await mk_store(db)
@@ -69,13 +65,16 @@ async def test_generation_overlaps_five_slots_and_persists_in_slot_order(
         )
     )
     try:
-        await all_entered.wait()
+        await asyncio.wait_for(all_entered.wait(), timeout=10)
         assert started == _URLS
     finally:
         release.set()
         result = await run
 
     assert [c.slot_index for c in result.candidates] == [1, 2, 3, 4, 5]
+    assert [(c.width, c.height) for c in result.candidates] == [
+        (1440, 1920)
+    ] * 5
     db_rows = list(
         (
             await db.scalars(
@@ -89,7 +88,11 @@ async def test_generation_overlaps_five_slots_and_persists_in_slot_order(
 
 
 async def test_review_overlaps_one_window_and_keeps_result_order(
-    authenticated_client, async_db_session, monkeypatch, ws_dir
+    authenticated_client,
+    async_db_session,
+    monkeypatch,
+    ws_dir,
+    stub_full_image_ai,
 ):
     db = async_db_session
     store = await mk_store(db)
@@ -100,6 +103,13 @@ async def test_review_overlaps_one_window_and_keeps_result_order(
     with dep_overrides(get_source_fetcher=lambda: fetcher):
         response = await authenticated_client.post(f'{base}/generate')
     assert response.status_code == 200, response.text
+    assert [c['slot_index'] for c in response.json()['candidates']] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
 
     all_entered = asyncio.Event()
     release = asyncio.Event()
@@ -125,7 +135,7 @@ async def test_review_overlaps_one_window_and_keeps_result_order(
     monkeypatch.setattr(main_3_4_actions, 'run_ai_review', review)
     run = asyncio.create_task(authenticated_client.post(f'{base}/ai-review'))
     try:
-        await all_entered.wait()
+        await asyncio.wait_for(all_entered.wait(), timeout=10)
         await asyncio.sleep(0)
         # A window must commit before the next one starts.
         assert started == list(range(1, REVIEW_SLOT_CONCURRENCY + 1))
@@ -145,11 +155,11 @@ async def test_review_overlaps_one_window_and_keeps_result_order(
 
 
 async def test_generation_semaphore_caps_concurrency_via_env(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, stub_full_image_ai
 ):
     monkeypatch.setenv('VIBE_MAIN_3_4_GEN_CONCURRENCY', '3')
     source_bytes = make_square_png(800, label='CAP')
-    portrait = _portrait_jpeg_bytes()
+    portrait = make_ai_jpeg((1440, 1920))
     in_flight = 0
     peak = 0
     three_active = asyncio.Event()
@@ -194,13 +204,16 @@ async def test_generation_semaphore_caps_concurrency_via_env(
         results = await asyncio.gather(*tasks)
 
     assert len(results) == 6
+    assert {(result.width, result.height) for result in results} == {
+        (1440, 1920)
+    }
     assert peak == 3
 
 
 async def test_review_semaphore_caps_concurrency_via_env(monkeypatch, tmp_path):
     monkeypatch.setenv('VIBE_MAIN_3_4_REVIEW_CONCURRENCY', '2')
     cand = tmp_path / '1_100000000001_1.jpg'
-    cand.write_bytes(_portrait_jpeg_bytes())
+    cand.write_bytes(make_ai_jpeg((750, 1000)))
     in_flight = 0
     peak = 0
     two_active = asyncio.Event()

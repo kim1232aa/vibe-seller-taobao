@@ -141,16 +141,26 @@ PLAINTEXT_FIELDS = frozenset({
     'can_send_file',
     # The route's own masks — public by design.
     'webhook_url_masked',
+    'api_key_masked',
     'kie_api_key_masked',
     'magpie_api_key_masked',
+    'birdsun_api_keys_masked',
+    'nano_banana_api_key_masked',
+    'token_id',
     # Vision non-secret endpoint / provider selection fields.
     'magpie_base_url',
     'magpie_base_url_set',
     'default_provider',
+    'birdsun_base_url',
+    'birdsun_base_url_set',
+    'nano_banana_base_url',
+    'nano_banana_base_url_set',
     # Boolean flags whose names merely LOOK secret-like.
     'has_secret',
     'kie_api_key_set',
     'magpie_api_key_set',
+    'birdsun_api_keys_set',
+    'nano_banana_api_key_set',
     # Profile env keys that merely LOOK secret-like: a CONTEXT WINDOW
     # SIZE (a plain number, edited in the profile form's Advanced
     # section), not a credential. Without this entry the name pattern

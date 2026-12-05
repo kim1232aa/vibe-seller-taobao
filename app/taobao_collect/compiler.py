@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from app.taobao_collect import catalog
+from app.taobao_collect.capabilities import (
+    validate_capabilities,
+    validate_context,
+)
 from app.taobao_collect.js_prelude import (
     expr_attribute,
     expr_click,
@@ -23,7 +28,6 @@ from app.taobao_collect.models import (
     DEFAULT_TIMEOUT_MS,
     RPA_CODES,
     SUPPORTED_ACTIONS,
-    SUPPORTED_CAPABILITIES,
     RpaError,
     build_execution,
 )
@@ -55,9 +59,49 @@ def _is_optional(step: Mapping[str, Any]) -> bool:
     return step.get('optional') is True
 
 
+def _step_target(step: Mapping[str, Any]) -> Any:
+    target = step.get('target')
+    if target is not None:
+        return target
+    sel = str(step.get('selector') or '').strip()
+    return [{'by': 'css', 'value': sel}] if sel else None
+
+
 def _compile_condition(
     cond: Mapping[str, Any], step_id: str, timeout_ms: int
 ) -> dict[str, Any]:
+    if isinstance(cond.get('not'), Mapping):
+        return {
+            'op': 'not',
+            'cond': _compile_condition(cond['not'], step_id, timeout_ms),
+            'as_condition': True,
+            'optional': True,
+            'step_id': step_id,
+        }
+    if isinstance(cond.get('allOf'), list):
+        return {
+            'op': 'allOf',
+            'conditions': [
+                _compile_condition(c, step_id, timeout_ms)
+                for c in cond['allOf']
+                if isinstance(c, Mapping)
+            ],
+            'as_condition': True,
+            'optional': True,
+            'step_id': step_id,
+        }
+    if isinstance(cond.get('anyOf'), list):
+        return {
+            'op': 'anyOf',
+            'conditions': [
+                _compile_condition(c, step_id, timeout_ms)
+                for c in cond['anyOf']
+                if isinstance(c, Mapping)
+            ],
+            'as_condition': True,
+            'optional': True,
+            'step_id': step_id,
+        }
     kind = str(cond.get('kind') or 'element').lower()
     if kind == 'element':
         raw_t = cond.get('timeoutMs')
@@ -65,7 +109,7 @@ def _compile_condition(
         return {
             'op': 'wait',
             'action': 'waitFor',
-            'expr': expr_exists(cond.get('target'), cond.get('frame')),
+            'expr': expr_exists(_step_target(cond), cond.get('frame')),
             'expect': str(cond.get('state') or 'visible').lower(),
             'timeout_ms': cond_to,
             'optional': True,
@@ -86,7 +130,7 @@ def _compile_condition(
             'op': 'textCondition',
             'action': 'assertText',
             'expr': expr_text(
-                cond.get('target'),
+                _step_target(cond),
                 mode=str(cond.get('readMode') or 'textContent'),
                 trim=cond.get('trim', True),
                 frame=cond.get('frame'),
@@ -122,7 +166,7 @@ def _compile_simple_eval(
     step_id: str,
     optional: bool,
 ) -> dict[str, Any] | None:
-    target = step.get('target')
+    target = _step_target(step)
     frame = step.get('frame')
     if action == 'readtext':
         return {
@@ -199,6 +243,7 @@ def _compile_simple_eval(
                 container_selector=step.get('containerSelector'),
                 fields=step.get('fields'),
                 limit=int(step.get('limit') or 2000),
+                frame=frame,
             ),
             'output_key': str(step.get('outputKey') or ''),
             'optional': optional,
@@ -313,10 +358,11 @@ def _compile_action(
         return
 
     if action == 'waitfor':
+        target = _step_target(step)
         out.append({
             'op': 'wait',
             'action': raw_action,
-            'expr': expr_exists(step.get('target'), step.get('frame')),
+            'expr': expr_exists(target, step.get('frame')),
             'expect': str(step.get('state') or 'visible').lower(),
             'timeout_ms': timeout_ms,
             'optional': optional,
@@ -326,11 +372,12 @@ def _compile_action(
         return
 
     if action in {'click', 'clickandwait'}:
+        target = _step_target(step)
         out.append({
             'op': 'click',
             'action': raw_action,
-            'expr': expr_click(step.get('target'), step.get('frame')),
-            'rect_expr': expr_rect(step.get('target'), step.get('frame')),
+            'expr': expr_click(target, step.get('frame')),
+            'rect_expr': expr_rect(target, step.get('frame')),
             'optional': optional,
             'step_id': step_id,
         })
@@ -346,12 +393,13 @@ def _compile_action(
         return
 
     if action == 'assertelement':
+        target = _step_target(step)
         login_guard = _is_login_guard(step)
         expect = str(step.get('state') or 'visible').lower()
         out.append({
             'op': 'assert',
             'action': raw_action,
-            'expr': expr_exists(step.get('target'), step.get('frame')),
+            'expr': expr_exists(target, step.get('frame')),
             'expect': expect,
             'code': (
                 RPA_CODES['LOGIN_REQUIRED']
@@ -375,7 +423,7 @@ def _compile_action(
             'op': 'assertText',
             'action': raw_action,
             'expr': expr_text(
-                step.get('target'),
+                _step_target(step),
                 mode=str(step.get('readMode') or 'textContent'),
                 trim=step.get('trim', True),
                 frame=step.get('frame'),
@@ -440,7 +488,7 @@ def _compile_action(
         out.append({
             'op': 'eval',
             'action': raw_action,
-            'expr': expr_type(step.get('target'), text, step.get('frame')),
+            'expr': expr_type(_step_target(step), text, step.get('frame')),
             'require': True,
             'not_found_code': RPA_CODES['TARGET_NOT_AVAILABLE'],
             'not_found_message': f'Target not available for {action}: {step_id}',
@@ -474,7 +522,7 @@ def _compile_action(
         return
 
     if action == 'downloadfile':
-        target = step.get('target')
+        target = _step_target(step)
         out.append({
             'op': 'download',
             'action': raw_action,
@@ -513,20 +561,8 @@ def compile_execution(
     dsl = exec_plan['dsl']
     recipe_id = str(dsl.get('id') or '')
     coll = dsl.get('collection') or {}
-    caps = coll.get('capabilities') if isinstance(coll, Mapping) else {}
-    after_caps = caps.get('after') if isinstance(caps, Mapping) else []
-    missing_caps = [
-        str(c)
-        for c in (after_caps or [])
-        if str(c or '').strip() and str(c) not in SUPPORTED_CAPABILITIES
-    ]
-    if missing_caps:
-        raise RpaError(
-            f'Recipe {recipe_id} declares unsupported capabilities: '
-            f'{", ".join(missing_caps)}',
-            code=RPA_CODES['UNSUPPORTED_CAPABILITY'],
-            recipe_id=recipe_id,
-        )
+    before_caps, after_caps = validate_capabilities(coll, recipe_id)
+    validate_context(before_caps, exec_plan['vars'])
 
     ops: list[dict[str, Any]] = []
     defaults = exec_plan['defaults']
@@ -548,6 +584,24 @@ def compile_execution(
             })
 
     tpl = dsl.get('raw', {}).get('template') or {}
+    raw_dsl = dsl.get('raw') or {}
+    raw_domains = raw_dsl.get('domains') if isinstance(raw_dsl, Mapping) else ()
+    domains_list = raw_domains if isinstance(raw_domains, list | tuple) else ()
+    catalog_contract = catalog.recipe_catalog_contract(
+        recipe_id,
+        platform=str(dsl.get('platform') or ''),
+        domains=domains_list,
+        verified=(raw_dsl.get('verified') is True)
+        if isinstance(raw_dsl, Mapping)
+        else False,
+    )
+    if not catalog_contract['domains_valid']:
+        bad = '、'.join(catalog_contract['invalid_domains'])
+        raise RpaError(
+            f'Recipe {recipe_id} declares disallowed domain(s): {bad}',
+            code=RPA_CODES['INVALID_DOMAIN'],
+            recipe_id=recipe_id,
+        )
     declared_artifacts = (
         (coll.get('artifacts') if isinstance(coll, Mapping) else None)
         or (tpl.get('artifacts') if isinstance(tpl, Mapping) else None)
@@ -561,5 +615,8 @@ def compile_execution(
         'window': exec_plan['window'],
         'defaults': defaults,
         'declared_artifacts': declared_artifacts,
-        'postprocess': [str(c) for c in (after_caps or []) if c],
+        'params': exec_plan['vars'],
+        'preprocess': before_caps,
+        'postprocess': after_caps,
+        'catalog_contract': catalog_contract,
     }

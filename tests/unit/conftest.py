@@ -6,6 +6,15 @@ import pytest
 
 from app import bundle, system_proxy
 import app.pip_update as pu
+from app.platform import find_posix_bash
+
+
+@pytest.fixture(name='posix_bash')
+def _posix_bash():
+    bash = find_posix_bash()
+    if bash is None:
+        pytest.skip('requires POSIX Bash (Git Bash on native Windows)')
+    return bash
 
 
 @pytest.fixture(name='bundle_home')

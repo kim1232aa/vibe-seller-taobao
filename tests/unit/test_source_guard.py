@@ -8,6 +8,7 @@ line in code.
 """
 
 import asyncio
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -64,6 +65,26 @@ class TestSourceAccessDeny:
         """Observed: a planner spent six minutes in the app DB and the
         mailbox DBs instead of planning."""
         deny = sg.source_access_deny(tool, tool_input)
+        assert deny and "vibe-seller's own data" in deny
+
+    @pytest.mark.skipif(os.name != 'nt', reason='Windows only')
+    @pytest.mark.parametrize(
+        'spelling',
+        [
+            str(DATA_DIR),
+            DATA_DIR.as_posix(),
+            str(DATA_DIR).upper(),
+            f'/{DATA_DIR.drive[:1].lower()}{DATA_DIR.as_posix()[2:]}',
+        ],
+    )
+    def test_every_windows_spelling_of_the_data_dir_is_refused(self, spelling):
+        deny = sg.source_access_deny(
+            'Bash', {'command': f'sqlite3 "{spelling}/vibe_seller.db" .tables'}
+        )
+        assert deny and "vibe-seller's own data" in deny
+        deny = sg.source_access_deny(
+            'Read', {'file_path': f'{spelling}/vibe_seller.db'}
+        )
         assert deny and "vibe-seller's own data" in deny
 
     def test_checkout_tests_are_protected_when_present(self):

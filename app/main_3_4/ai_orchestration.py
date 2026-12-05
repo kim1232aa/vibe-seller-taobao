@@ -1,16 +1,4 @@
-"""Per-slot AI orchestration bridge, retry history memory, and review wiring.
-
-Keeps ``app/main_3_4/orchestrator.py`` minimal (<= 800 lines, single call site)
-and conflict-free with M34 by encapsulating:
-- Scoped async ContextVar passing per-slot AI options into ``ai_slot(...)``.
-- Honest per-slot AI error mapping to ``SlotFailure`` without modifying
-  ``OrchestrationFailureReason`` or ``ProducedCandidate``.
-- Post-orchestration persistence of AI model/method/note/risk on
-  ``Main34Candidate`` records.
-- Retry history inheritance so auto-retry after AI rejection and parameterless
-  ``POST /retry`` preserve each slot's previous ``generation_method``,
-  ``ai_mode``, and ``ai_model`` instead of silently switching to ``extend``.
-"""
+"""Per-slot AI orchestration bridge, retry history memory, and review wiring."""
 
 from __future__ import annotations
 
@@ -30,22 +18,33 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main_3_4.ai_generator import (
     FATAL_AI_FAILURE_REASONS,
+    RATIO_NONCOMPLIANT_GENERATION_MODELS,
     AIGeneratedImageResult,
     AIGenerationError,
     AIGenerationFailureReason,
     AIMode,
     GenerationMethod,
+    PromptStyle,
     SlotGenerationOptions,
     build_slot_options,
     extract_generation_request_kwargs,
     generate_ai_3_4_image,
-    parse_ai_mode,
-    requested_method_for_slot,
     requested_model_for_slot,
 )
+from app.main_3_4.slot_utils import (
+    candidate_target_aspect,
+    effective_slot_index,
+)
 from app.models.main_3_4 import Main34Candidate, Main34Item
+from app.vision_gateways import split_gateway_model
 
 _SLOT_PATH_RE = re.compile(r'_(\d+)(?:_ai)?\.[^.]+$')
+_CONTEXT_ONLY_GENERATION_KEYS = frozenset({
+    'feedback',
+    'slot_feedback',
+    'previous_prompt',
+    'slot_previous_prompts',
+})
 
 
 @dataclass
@@ -69,16 +68,6 @@ class AIOrchestrationResult(BaseModel):
     result: Any
     ai_candidates: dict[int, AIGeneratedImageResult] = {}
     ai_failures: dict[int, AIGenerationError] = {}
-
-
-def _has_any_ai_slot(opts: SlotGenerationOptions | None) -> bool:
-    if opts is None:
-        return False
-    if opts.generation_method is GenerationMethod.AI:
-        return True
-    return any(
-        m is GenerationMethod.AI for m in opts.generation_methods.values()
-    )
 
 
 def _orchestrator_module() -> Any:
@@ -107,25 +96,24 @@ async def ai_slot(
     extra_reference_urls: Sequence[str] = (),
     target_aspect: str | None = None,
 ) -> Any:
-    """Single-call-site hook invoked by ``orchestrator._process_source_slot``.
-
-    Returns ``None`` when the active run does not request AI for *slot_index*,
-    leaving deterministic border-extension untouched.
-    """
+    """Execute pure-AI generation for *slot_index* using the active context."""
     ctx = _ACTIVE_AI_CTX.get()
     if ctx is None:
-        return None
-    if (
-        requested_method_for_slot(slot_index, ctx.opts)
-        is not GenerationMethod.AI
-    ):
-        return None
+        ctx = _AIRunContext(
+            opts=build_slot_options(ai_model=getattr(cfg, 'model', None) or None),
+            item_title='',
+        )
 
     orch = _orchestrator_module()
     resolved_src_idx = slot_index - 1 if source_index is None else source_index
     ai_mode = ctx.opts.ai_modes.get(slot_index, ctx.opts.ai_mode)
     ai_model = requested_model_for_slot(slot_index, ctx.opts)
     resolved_aspect = target_aspect or ctx.opts.target_aspect
+    feedback = ctx.opts.slot_feedback.get(slot_index) or ctx.opts.feedback
+    previous_prompt = (
+        ctx.opts.slot_previous_prompts.get(slot_index)
+        or ctx.opts.previous_prompt
+    )
     try:
         ai_res = await generate_ai_3_4_image(
             raw_bytes,
@@ -140,7 +128,11 @@ async def ai_slot(
             prompt_model=ctx.opts.prompt_model,
             extra_reference_bytes=extra_reference_bytes,
             target_aspect=resolved_aspect,
+            complementary_shot=resolved_src_idx != slot_index - 1,
+            feedback=feedback,
+            previous_prompt=previous_prompt,
             generate_image_fn=ctx.opts.ai_generate_fn,
+            brief_fn=ctx.opts.brief_fn,
         )
     except AIGenerationError as exc:
         ctx.ai_failures[slot_index] = exc
@@ -173,8 +165,8 @@ async def ai_slot(
         width=ai_res.width,
         height=ai_res.height,
         size_bytes=ai_res.size_bytes,
-        method=None,
-        model_used=None,
+        method=GenerationMethod.AI.value,
+        model_used=ai_res.model_used,
         reused_existing=False,
     )
 
@@ -234,15 +226,52 @@ async def generate_candidates_with_ai(
     ai_mode: AIMode | str | None = None,
     ai_modes: Mapping[str | int, AIMode | str] | None = None,
     prompt_style: str | None = None,
+    prompt_model: str | None = None,
     ai_model: str | None = None,
     ai_models: Mapping[str | int, str] | None = None,
+    feedback: str | None = None,
+    slot_feedback: Mapping[str | int, str] | None = None,
+    previous_prompt: str | None = None,
+    slot_previous_prompts: Mapping[str | int, str] | None = None,
     ai_generate_fn: Callable[..., Awaitable[bytes]] | None = None,
+    brief_fn: Callable[..., Awaitable[str]] | None = None,
     orchestrate_fn: Callable[..., Awaitable[Any]] | None = None,
     **orchestrator_kwargs: Any,
 ) -> AIOrchestrationResult:
-    """Run ``orchestrator.generate_candidates_for_item`` with per-slot AI."""
+    """Run ``orchestrator.generate_candidates_for_item`` with pure AI."""
     orch = _orchestrator_module()
     runner = orchestrate_fn or orch.generate_candidates_for_item
+    parent_ctx = _ACTIVE_AI_CTX.get()
+    resolved_feedback = (
+        feedback
+        if feedback is not None
+        else (parent_ctx.opts.feedback if parent_ctx is not None else None)
+    )
+    resolved_slot_feedback = (
+        dict(slot_feedback)
+        if slot_feedback is not None
+        else (
+            dict(parent_ctx.opts.slot_feedback)
+            if parent_ctx is not None
+            else {}
+        )
+    )
+    resolved_prev_prompt = (
+        previous_prompt
+        if previous_prompt is not None
+        else (
+            parent_ctx.opts.previous_prompt if parent_ctx is not None else None
+        )
+    )
+    resolved_slot_prev_prompts = (
+        dict(slot_previous_prompts)
+        if slot_previous_prompts is not None
+        else (
+            dict(parent_ctx.opts.slot_previous_prompts)
+            if parent_ctx is not None
+            else {}
+        )
+    )
     try:
         opts = build_slot_options(
             generation_method=generation_method,
@@ -252,7 +281,13 @@ async def generate_candidates_with_ai(
             ai_model=ai_model,
             ai_models=ai_models,
             prompt_style=prompt_style,
+            prompt_model=prompt_model,
+            feedback=resolved_feedback,
+            slot_feedback=resolved_slot_feedback,
+            previous_prompt=resolved_prev_prompt,
+            slot_previous_prompts=resolved_slot_prev_prompts,
             ai_generate_fn=ai_generate_fn,
+            brief_fn=brief_fn,
         )
     except AIGenerationError as exc:
         raise orch.OrchestrationError(
@@ -261,11 +296,6 @@ async def generate_candidates_with_ai(
             item_id=item_id,
         )
 
-    if not _has_any_ai_slot(opts):
-        res = await runner(db, store_id, item_id, **orchestrator_kwargs)
-        return AIOrchestrationResult(result=res)
-
-    assert opts is not None
     title = await _load_item_title(db, store_id, item_id)
     ctx = _AIRunContext(opts=opts, item_title=title)
     token = _ACTIVE_AI_CTX.set(ctx)
@@ -297,11 +327,11 @@ async def run_orchestrator_with_ai(
     optional_kwargs: Mapping[str, Any] | None = None,
     generation_kwargs: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Invoke *orchestrate* with scoped AI context and signature-safe forwarding."""
+    """Invoke *orchestrate* with scoped pure-AI context."""
     gen_kw = dict(generation_kwargs or {})
     orch = _orchestrator_module()
     try:
-        opts = build_slot_options(**gen_kw) if gen_kw else None
+        opts = build_slot_options(**gen_kw)
     except AIGenerationError as exc:
         raise orch.OrchestrationError(
             _map_ai_reason_to_orchestration(orch, exc.reason),
@@ -320,15 +350,13 @@ async def run_orchestrator_with_ai(
             if key in sig.parameters or accepts_kw:
                 call_kwargs[key] = value
         for key, value in gen_kw.items():
-            if key in sig.parameters or accepts_kw:
+            if key in sig.parameters or (
+                accepts_kw and key not in _CONTEXT_ONLY_GENERATION_KEYS
+            ):
                 call_kwargs[key] = value
     except (TypeError, ValueError):
         pass
 
-    if not _has_any_ai_slot(opts):
-        return await orchestrate(db, store_id, item_id, **call_kwargs)
-
-    assert opts is not None
     title = await _load_item_title(db, store_id, item_id)
     ctx = _AIRunContext(opts=opts, item_title=title)
     token = _ACTIVE_AI_CTX.set(ctx)
@@ -344,6 +372,110 @@ async def run_orchestrator_with_ai(
         slot_retry_counts=(optional_kwargs or {}).get('slot_retry_counts'),
     )
     return res
+
+
+def _parse_json_object(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _append_unique(items: list[str], value: Any) -> None:
+    text = str(value or '').strip()
+    if text and text not in items:
+        items.append(text)
+
+
+def _candidate_feedback(candidate: Any) -> list[str]:
+    parts: list[str] = []
+    human = _parse_json_object(getattr(candidate, 'human_review', None))
+    note = human.get('note')
+    if isinstance(note, str) and note.strip():
+        _append_unique(parts, note.strip())
+    review = _parse_json_object(getattr(candidate, 'ai_review', None))
+    if review.get('verdict') != 'reject':
+        return parts
+    for reason in review.get('reasons', ()):
+        _append_unique(parts, reason)
+    vision = review.get('vision')
+    if isinstance(vision, dict):
+        for key in (
+            'reasons',
+            'added_elements',
+            'corrupted_original_text',
+            'compliance_issues',
+        ):
+            for reason in vision.get(key, ()):
+                _append_unique(parts, reason)
+    return parts
+
+
+def extract_slot_feedback_from_candidates(
+    candidates: Sequence[Any],
+    *,
+    explicit_feedback: str | None = None,
+    target_aspect: str | None = None,
+) -> dict[int, str]:
+    """Build concise per-slot feedback from the latest matching candidates."""
+    latest: dict[tuple[int, str], Any] = {}
+    for candidate in candidates:
+        slot = parse_candidate_slot_index(candidate) or effective_slot_index(
+            candidate
+        )
+        if slot is None:
+            continue
+        aspect = candidate_target_aspect(candidate)
+        if target_aspect is not None and aspect != target_aspect:
+            continue
+        key = (slot, aspect)
+        latest.pop(key, None)
+        latest[key] = candidate
+
+    feedback_by_slot: dict[int, list[str]] = {}
+    explicit = (explicit_feedback or '').strip()
+    for (slot, _aspect), candidate in latest.items():
+        parts = [explicit] if explicit else []
+        parts.extend(_candidate_feedback(candidate))
+        if parts:
+            feedback_by_slot[slot] = parts
+
+    result: dict[int, str] = {}
+    for slot, parts in feedback_by_slot.items():
+        text = '; '.join(dict.fromkeys(parts))
+        result[slot] = text[:500]
+    return result
+
+
+def extract_slot_previous_prompts(
+    candidates: Sequence[Any],
+    *,
+    target_aspect: str | None = None,
+) -> dict[int, str]:
+    """Extract latest saved brief prompt per slot from ``generation_note``."""
+    latest: dict[tuple[int, str], str] = {}
+    for candidate in candidates:
+        slot = parse_candidate_slot_index(candidate) or effective_slot_index(
+            candidate
+        )
+        if slot is None:
+            continue
+        aspect = candidate_target_aspect(candidate)
+        if target_aspect is not None and aspect != target_aspect:
+            continue
+        parsed = _parse_json_object(getattr(candidate, 'generation_note', None))
+        prompt = parsed.get('prompt')
+        if isinstance(prompt, str) and prompt.strip():
+            latest[(slot, aspect)] = prompt.strip()[:1200]
+    out: dict[int, str] = {}
+    for (slot, _aspect), text in latest.items():
+        out[slot] = text
+    return out
 
 
 def parse_candidate_slot_index(candidate: Any) -> int | None:
@@ -367,36 +499,41 @@ def resolve_candidate_generation_method(candidate: Any) -> str:
     image_path = getattr(candidate, 'image_path', '') or ''
     if Path(image_path).stem.endswith('_ai'):
         return GenerationMethod.AI.value
-    return GenerationMethod.EXTEND.value
+    return 'extend'
 
 
-def extract_candidate_ai_mode(candidate: Any) -> str | None:
-    """Parse ``ai_mode`` from ``candidate.generation_note`` JSON when present."""
+def _valid_inherited_model(candidate: Any) -> str:
+    """Extract previously selected model if still usable for AI generation."""
+    model = (getattr(candidate, 'model', '') or '').strip()
     raw = getattr(candidate, 'generation_note', None)
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return None
-    if not isinstance(parsed, Mapping):
-        return None
-    mode_val = parsed.get('ai_mode')
-    if not isinstance(mode_val, str) or not mode_val.strip():
-        return None
-    try:
-        return parse_ai_mode(mode_val).value
-    except AIGenerationError:
-        return None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            selected = parsed.get('model')
+            if isinstance(selected, str) and split_gateway_model(selected)[1] == model:
+                model = selected.strip()
+    if not model:
+        return ''
+    _, bare = split_gateway_model(model)
+    if (
+        model in RATIO_NONCOMPLIANT_GENERATION_MODELS
+        or bare in RATIO_NONCOMPLIANT_GENERATION_MODELS
+        or model == 'pillow'
+    ):
+        return ''
+    return model
 
 
 def infer_history_generation_kwargs(
     candidates: Sequence[Any],
 ) -> dict[str, Any]:
-    """Derive per-slot generation_methods/ai_modes/ai_models from prior runs.
+    """Derive per-slot AI generation settings from prior runs.
 
-    Expects *candidates* ordered oldest-to-newest so each slot reflects its
-    latest attempt. Returns empty dict when no prior slot used ``'ai'``.
+    Legacy ``'extend'`` rows are upgraded to pure AI (``'ai'`` /
+    ``'full_image'`` / ``'auto'``).
     """
     latest_by_slot: dict[int, Any] = {}
     fallback_latest: Any = None
@@ -409,16 +546,12 @@ def infer_history_generation_kwargs(
     if not latest_by_slot:
         if fallback_latest is None:
             return {}
-        method = resolve_candidate_generation_method(fallback_latest)
-        if method != GenerationMethod.AI.value:
-            return {}
-        out: dict[str, Any] = {'generation_method': GenerationMethod.AI.value}
-        mode = extract_candidate_ai_mode(fallback_latest)
-        if mode:
-            out['ai_mode'] = mode
-        model = (getattr(fallback_latest, 'model', '') or '').strip()
-        # kie catalog ids carry no '/' (e.g. nano-banana-pro-2k); the stored
-        # value is the model that actually produced the slot — inherit it.
+        out: dict[str, Any] = {
+            'generation_method': GenerationMethod.AI.value,
+            'ai_mode': AIMode.FULL_IMAGE.value,
+            'prompt_style': PromptStyle.AUTO.value,
+        }
+        model = _valid_inherited_model(fallback_latest)
         if model:
             out['ai_model'] = model
         return out
@@ -426,26 +559,19 @@ def infer_history_generation_kwargs(
     methods: dict[str, str] = {}
     modes: dict[str, str] = {}
     models: dict[str, str] = {}
-    any_ai = False
     for slot in sorted(latest_by_slot):
         cand = latest_by_slot[slot]
-        method = resolve_candidate_generation_method(cand)
-        methods[str(slot)] = method
-        if method == GenerationMethod.AI.value:
-            any_ai = True
-            mode = extract_candidate_ai_mode(cand)
-            if mode:
-                modes[str(slot)] = mode
-            model = (getattr(cand, 'model', '') or '').strip()
-            # kie catalog ids carry no '/' (e.g. nano-banana-pro-2k).
-            if model:
-                models[str(slot)] = model
+        methods[str(slot)] = GenerationMethod.AI.value
+        modes[str(slot)] = AIMode.FULL_IMAGE.value
+        model = _valid_inherited_model(cand)
+        if model:
+            models[str(slot)] = model
 
-    if not any_ai:
-        return {}
-    out = {'generation_methods': methods}
-    if modes:
-        out['ai_modes'] = modes
+    out = {
+        'generation_methods': methods,
+        'ai_modes': modes,
+        'prompt_style': PromptStyle.AUTO.value,
+    }
     if models:
         out['ai_models'] = models
     return out
@@ -454,41 +580,44 @@ def infer_history_generation_kwargs(
 def merge_retry_generation_kwargs(
     body: Any,
     previous_candidates: Sequence[Any],
+    *,
+    target_aspect: str | None = None,
 ) -> dict[str, Any]:
-    """Combine explicit retry overrides with each slot's prior generation mode.
-
-    - Explicit ``generation_method`` / ``generation_methods`` always win.
-    - When omitted, each slot preserves its previous ``generation_method``,
-      ``ai_mode``, and ``ai_model`` rather than silently reverting to extend.
-    - Slots with no history default to ``'extend'``.
-    """
+    """Combine explicit retry overrides with each slot's inherited AI model."""
     explicit = extract_generation_request_kwargs(body)
-    if 'generation_method' in explicit:
-        return explicit
-
+    explicit_feedback = explicit.get('feedback')
+    resolved_aspect = target_aspect or explicit.get('target_aspect')
+    slot_feedback = extract_slot_feedback_from_candidates(
+        previous_candidates,
+        explicit_feedback=explicit_feedback,
+        target_aspect=resolved_aspect,
+    )
+    if slot_feedback:
+        explicit['slot_feedback'] = slot_feedback
+    slot_prev_prompts = extract_slot_previous_prompts(
+        previous_candidates, target_aspect=resolved_aspect
+    )
+    if slot_prev_prompts:
+        explicit['slot_previous_prompts'] = slot_prev_prompts
     history = infer_history_generation_kwargs(previous_candidates)
     if not history:
         return explicit
 
-    merged: dict[str, Any] = {}
-    if 'generation_method' in history:
-        merged['generation_method'] = history['generation_method']
-    merged_methods = dict(history.get('generation_methods') or {})
-    merged_methods.update(explicit.get('generation_methods') or {})
-    if merged_methods:
-        merged['generation_methods'] = merged_methods
-
-    if 'ai_mode' in explicit:
-        merged['ai_mode'] = explicit['ai_mode']
-    elif 'ai_mode' in history:
-        merged['ai_mode'] = history['ai_mode']
-    merged_modes = dict(history.get('ai_modes') or {})
-    merged_modes.update(explicit.get('ai_modes') or {})
-    if merged_modes:
-        merged['ai_modes'] = merged_modes
+    merged: dict[str, Any] = {
+        'generation_method': explicit.get(
+            'generation_method', GenerationMethod.AI.value
+        ),
+        'ai_mode': explicit.get('ai_mode', AIMode.FULL_IMAGE.value),
+        'prompt_style': explicit.get('prompt_style', PromptStyle.AUTO.value),
+    }
+    if history.get('generation_methods'):
+        merged['generation_methods'] = dict(history['generation_methods'])
+    if history.get('ai_modes'):
+        merged['ai_modes'] = dict(history['ai_modes'])
 
     for key in (
         'ai_model',
+        'prompt_model',
         'reference_slots',
         'target_aspect',
     ):
@@ -500,6 +629,12 @@ def merge_retry_generation_kwargs(
             elif history.get('ai_models'):
                 merged['ai_models'] = dict(history['ai_models'])
 
+    if explicit_feedback:
+        merged['feedback'] = explicit_feedback
+    if slot_feedback:
+        merged['slot_feedback'] = slot_feedback
+    if slot_prev_prompts:
+        merged['slot_previous_prompts'] = slot_prev_prompts
     return merged
 
 
@@ -524,7 +659,7 @@ async def resolve_retry_generation_kwargs(
 def build_ai_review_kwargs(
     review_fn: Callable[..., Any], candidate: Any
 ) -> dict[str, Any]:
-    """Pass M34 slot/AI review kwargs when accepted by *review_fn*."""
+    """Pass slot/AI review kwargs when accepted by *review_fn*."""
     method = resolve_candidate_generation_method(candidate)
     desired: dict[str, Any] = {
         'slot_index': parse_candidate_slot_index(candidate),

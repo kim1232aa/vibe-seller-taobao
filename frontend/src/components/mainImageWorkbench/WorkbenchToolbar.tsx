@@ -1,11 +1,12 @@
 import { useTranslation } from 'react-i18next'
-import type { Main34AiGenerationMode, Main34BannerNotice, Main34ReviewLoopEntry } from '../../api'
-import type { BatchJobOut, GenerationMethod, Main34Counts, ScanJobOut } from '../../types'
+import type { Main34BannerNotice, Main34ReviewLoopEntry } from '../../api'
+import type { BatchJobOut, Main34Counts, Main34Item, ScanJobOut } from '../../types'
 import { batchJobSlotStats } from './batchJobHelpers'
+import { DirectWritebackBatch, type DirectWritebackBatchProps } from './DirectWritebackBatch'
 import { scanJobProgressPct, scanJobProgressText } from './scanJobHelpers'
 import { WorkbenchStatsBar } from './WorkbenchStatsBar'
-import type { PromptStyleValue } from './workbenchOptions'
-import { REVIEW_MODEL_OPTIONS } from './workbenchOptions'
+import { modelOptionLabel, reviewModelOptions } from './workbenchOptions'
+import { modelAspectFeedback } from './modelAspectFeedback'
 
 function SpinnerIcon() {
   return (
@@ -38,21 +39,27 @@ export interface WorkbenchToolbarProps {
   cancellingBatch?: boolean
   onCancelBatch?: () => void
   batchSubmittingText: string
-  generationMethod: GenerationMethod
-  setGenerationMethod: (m: GenerationMethod) => void
-  aiMode: Main34AiGenerationMode
-  setAiMode: (mode: Main34AiGenerationMode) => void
-  promptStyle: PromptStyleValue
-  setPromptStyle: (value: PromptStyleValue) => void
   aiModel: string
   setAiModel: (value: string) => void
-  /** Ids from the server's catalogue; omit to fall back to the built-ins. */
+  /** Ids discovered from configured gateways / server settings. */
   generationModelIds?: string[]
+  /** Display names for `<id>:` model prefixes added in Settings. */
+  providerNames?: Record<string, string>
+  /** Human-readable display labels from gateway `display_name` metadata. */
+  modelLabels?: Record<string, string>
   defaultGenerationModel?: string
+  /** Review ids discovered from configured gateways / server settings. */
+  reviewModelIds?: string[]
+  modelsLoading?: boolean
+  onRefreshModels?: () => void
+  /** Opens Settings → AI → workbench models. */
+  onManageModels?: () => void
   reviewModel: string
   setReviewModel: (value: string) => void
   bannerNotice: Main34BannerNotice | null
   onDismissBanner: () => void
+  onLocateBlocked?: (item: Main34Item) => void
+  onReviewBlocked?: (item: Main34Item) => void
   reviewLoops: Main34ReviewLoopEntry[]
   activeScanJob?: ScanJobOut | null
   cancellingScan?: boolean
@@ -64,6 +71,11 @@ export interface WorkbenchToolbarProps {
   onScan: () => void
   onBatchGenerate: () => void
   onBatchClearCandidates?: () => void
+  /** Approve every selected item that is waiting for human review. */
+  onBatchApprove?: () => void
+  /** Write every selected item that is waiting for writeback back to Qianniu. */
+  onBatchWriteback?: () => void
+  directWritebackBatch?: DirectWritebackBatchProps
 }
 
 export function WorkbenchToolbar({
@@ -88,20 +100,22 @@ export function WorkbenchToolbar({
   cancellingBatch = false,
   onCancelBatch,
   batchSubmittingText,
-  generationMethod,
-  setGenerationMethod,
-  aiMode,
-  setAiMode,
-  promptStyle,
-  setPromptStyle,
   aiModel,
   setAiModel,
   generationModelIds,
+  providerNames,
+  modelLabels,
   defaultGenerationModel,
+  reviewModelIds,
+  modelsLoading = false,
+  onRefreshModels,
+  onManageModels,
   reviewModel,
   setReviewModel,
   bannerNotice,
   onDismissBanner,
+  onLocateBlocked,
+  onReviewBlocked,
   reviewLoops,
   activeScanJob = null,
   cancellingScan = false,
@@ -113,6 +127,9 @@ export function WorkbenchToolbar({
   onScan,
   onBatchGenerate,
   onBatchClearCandidates,
+  onBatchApprove,
+  onBatchWriteback,
+  directWritebackBatch,
 }: WorkbenchToolbarProps) {
   const { t } = useTranslation()
 
@@ -135,6 +152,9 @@ export function WorkbenchToolbar({
     { key: 'delisted', label: t('mainImageWorkbench.shelfFilters.delisted', '已下架'), count: shelfCounts?.delisted },
   ]
 
+  const sizeHint = modelAspectFeedback(t, aiModel || defaultGenerationModel, '3:4')
+  const reviewOptions = reviewModelOptions(reviewModelIds, providerNames, modelLabels)
+
   const batchJobStats = activeBatchJob ? batchJobSlotStats(activeBatchJob) : null
   const batchProgressPct = batchJobStats
     ? batchJobStats.pct
@@ -146,6 +166,7 @@ export function WorkbenchToolbar({
     <>
       {bannerNotice && (
         <div
+          role={bannerNotice.type === 'error' ? 'alert' : 'status'}
           className={`p-3 border-b text-xs flex items-center justify-between shrink-0 ${
             bannerNotice.type === 'error'
               ? 'bg-red-50 border-red-200 text-red-800'
@@ -154,10 +175,35 @@ export function WorkbenchToolbar({
                 : 'bg-indigo-50 border-indigo-200 text-indigo-800'
           }`}
         >
-          <span>{bannerNotice.text}</span>
+          {!bannerNotice.summary && !bannerNotice.details?.length ? <span>{bannerNotice.text}</span> : (
+          <div className="min-w-0 space-y-1 break-words">
+            {bannerNotice.text && <p>{bannerNotice.text}</p>}
+            {bannerNotice.summary && <p className="font-medium">{bannerNotice.summary}</p>}
+            {bannerNotice.details?.length ? (
+              <ul className="max-h-40 space-y-1.5 overflow-y-auto">
+                {bannerNotice.details.map(({ id, text, item, locateOnly }) => (
+                  <li key={id}>
+                    <span>{text}</span>
+                    {item && !locateOnly && (item.status === 'pending_human_review' || item.status === 'ai_rejected') && onReviewBlocked && (
+                      <button type="button" onClick={() => onReviewBlocked(item)} className="ml-2 underline">
+                        {t('mainImageWorkbench.actions.review')}
+                      </button>
+                    )}
+                    {item && onLocateBlocked && (
+                      <button type="button" onClick={() => onLocateBlocked(item)} className="ml-2 underline">
+                        {t('mainImageWorkbench.guidance.locateItem')}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+          )}
           <button
             type="button"
             onClick={onDismissBanner}
+            aria-label={t('mainImageWorkbench.guidance.dismissNotice')}
             className="text-gray-400 hover:text-gray-700 font-bold ml-2 text-sm leading-none"
           >
             ✕
@@ -372,6 +418,7 @@ export function WorkbenchToolbar({
                 key={btn.key}
                 type="button"
                 data-testid={`filter-btn-${btn.key}`}
+                aria-pressed={statusFilter === btn.key}
                 onClick={() => setStatusFilter(btn.key)}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   statusFilter === btn.key
@@ -408,6 +455,7 @@ export function WorkbenchToolbar({
                     key={btn.key}
                     type="button"
                     data-testid={`shelf-filter-${btn.key}`}
+                    aria-pressed={shelfStatusFilter === btn.key}
                     onClick={() => setShelfStatusFilter(btn.key)}
                     className={`px-2.5 py-1 text-xs whitespace-nowrap transition-colors ${
                       shelfStatusFilter === btn.key
@@ -424,126 +472,86 @@ export function WorkbenchToolbar({
           </div>
         </div>
 
-        {/* Row 2: Generation & Review Controls + Single Batch Action */}
+        {/* Row 2: Model Pickers + Single Batch Action */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-gray-50/90 border border-gray-200">
           <div className="flex items-center gap-2.5 flex-wrap">
             <label className="inline-flex items-center gap-1 text-xs text-gray-600">
-              <span>{t('mainImageWorkbench.generationMethodLabel', '生成方式：')}</span>
+              <span>{t('mainImageWorkbench.aiModelLabel', '生图模型：')}</span>
               <select
-                data-testid="generation-method-select"
-                value={generationMethod}
-                onChange={e => setGenerationMethod(e.target.value as GenerationMethod)}
+                data-testid="ai-model-select"
+                value={aiModel}
+                onChange={e => setAiModel(e.target.value)}
                 className="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               >
-                <option value="ai">{t('mainImageWorkbench.generationMethodAi', 'AI 生成（默认）')}</option>
-                <option value="extend">{t('mainImageWorkbench.generationMethodExtend', '智能扩边')}</option>
+                <option value="">
+                  {defaultGenerationModel
+                    ? t('mainImageWorkbench.aiModelDefaultNamed', '默认（{{model}}）', {
+                        model: modelOptionLabel(defaultGenerationModel, providerNames, modelLabels),
+                      })
+                    : modelsLoading
+                      ? t('mainImageWorkbench.modelsLoading', '正在加载模型…')
+                      : t('mainImageWorkbench.aiModelDefaultServer', '默认（服务端默认）')}
+                </option>
+                {(generationModelIds ?? []).map(id => (
+                  <option key={id} value={id}>
+                    {modelOptionLabel(id, providerNames, modelLabels)}
+                  </option>
+                ))}
               </select>
             </label>
-
-            {generationMethod === 'ai' && (
-              <label className="inline-flex items-center gap-1 text-xs text-gray-600">
-                <span>{t('mainImageWorkbench.aiModeLabel', 'AI 生成模式：')}</span>
-                <select
-                  data-testid="ai-mode-select"
-                  value={aiMode}
-                  onChange={e => setAiMode(e.target.value as Main34AiGenerationMode)}
-                  className="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-800 focus:ring-1 focus:ring-indigo-500"
-                >
-                  <option value="outpaint">{t('mainImageWorkbench.aiModeOutpaint', '保留原图扩展')}</option>
-                  <option value="full_image">{t('mainImageWorkbench.aiModeFullImage', '整图重绘（可能改变原图）')}</option>
-                </select>
-              </label>
-            )}
-
-            {generationMethod === 'ai' && (
-              <div
-                role="group"
-                aria-label={t('mainImageWorkbench.promptStyleLabel', '图生图提示词方案')}
-                data-testid="prompt-style-group"
-                className="inline-flex items-center rounded border border-gray-300 overflow-hidden"
-              >
-                {([
-                  ['extend', t('mainImageWorkbench.promptStyleExtend', '延展')],
-                  ['white', t('mainImageWorkbench.promptStyleWhite', '白底')],
-                  ['scene', t('mainImageWorkbench.promptStyleScene', '场景')],
-                ] as const).map(([value, label]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    data-testid={`prompt-style-${value}`}
-                    aria-pressed={promptStyle === value}
-                    onClick={() => setPromptStyle(value)}
-                    className={`px-2 py-1 text-xs ${
-                      promptStyle === value
-                        ? 'bg-indigo-600 text-white'
-                        : 'bg-white text-gray-700 hover:bg-gray-50'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {generationMethod === 'ai' && (
-              <button
-                type="button"
-                data-testid="prompt-style-auto"
-                aria-pressed={promptStyle === 'auto'}
-                onClick={() => setPromptStyle('auto')}
-                className={`px-2 py-1 text-xs rounded border border-gray-300 ${promptStyle === 'auto' ? 'bg-indigo-600 text-white' : 'bg-white text-gray-700 hover:bg-gray-50'}`}
-              >
-                {t('mainImageWorkbench.promptStyleAuto', 'AI 自拟')}
-              </button>
-            )}
-
-            {generationMethod === 'ai' && (
-              <label className="inline-flex items-center gap-1 text-xs text-gray-600">
-                <span>{t('mainImageWorkbench.aiModelLabel', '模型：')}</span>
-                <select
-                  data-testid="ai-model-select"
-                  value={aiModel}
-                  onChange={e => setAiModel(e.target.value)}
-                  className="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                >
-                  <option value="">
-                    {defaultGenerationModel
-                      ? t('mainImageWorkbench.aiModelDefaultNamed', '默认（{{model}}）', { model: defaultGenerationModel })
-                      : t('mainImageWorkbench.aiModelDefault', '默认（gpt-image-2.6）')}
-                  </option>
-                  {(generationModelIds && generationModelIds.length > 0
-                    ? generationModelIds
-                    : [
-                        'gptfree-pool/gpt-image-2.6-sunburst',
-                        'gptfree-pool/gpt-image-2.6-flare',
-                        'gptfree-pool/gpt-image-2',
-                        'auto/MiniMax-Image',
-                      ]
-                  ).map(id => (
-                    <option key={id} value={id}>{id}</option>
-                  ))}
-                </select>
-              </label>
-            )}
 
             <label className="inline-flex items-center gap-1 text-xs text-gray-600">
               <span>{t('mainImageWorkbench.reviewModelLabel', '审核模型：')}</span>
               <select
                 data-testid="review-model-select"
-                value={reviewModel}
+                value={reviewOptions.length > 0 ? reviewModel : ''}
                 onChange={e => setReviewModel(e.target.value)}
                 className="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               >
-                {REVIEW_MODEL_OPTIONS.map(opt => (
-                  <option key={opt.value} value={opt.value}>
-                    {t(`mainImageWorkbench.reviewModels.${opt.key}`, opt.label)}
+                {reviewOptions.length === 0 ? (
+                  <option value="">
+                    {modelsLoading
+                      ? t('mainImageWorkbench.modelsLoading', '正在加载模型…')
+                      : t('mainImageWorkbench.reviewModelDefaultServer', '默认（服务端默认）')}
                   </option>
-                ))}
+                ) : (
+                  reviewOptions.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))
+                )}
               </select>
             </label>
+
+            {onRefreshModels && (
+              <button
+                type="button"
+                data-testid="refresh-models-btn"
+                disabled={modelsLoading}
+                onClick={onRefreshModels}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs text-gray-700 bg-white border border-gray-300 rounded hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                {modelsLoading && <SpinnerIcon />}
+                {modelsLoading
+                  ? t('mainImageWorkbench.refreshingModels', '刷新中…')
+                  : t('mainImageWorkbench.refreshModels', '刷新模型')}
+              </button>
+            )}
+
+            {onManageModels && (
+              <button
+                type="button"
+                data-testid="manage-models-btn"
+                onClick={onManageModels}
+                className="px-2 py-1 text-xs text-indigo-700 border border-indigo-200 rounded hover:bg-indigo-50 whitespace-nowrap"
+              >
+                {t('mainImageWorkbench.manageModels', '管理模型')}
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 ml-auto">
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
             <span className="text-xs text-gray-500 whitespace-nowrap" data-testid="selected-count-label">
               {selectedCount > 0
                 ? t('mainImageWorkbench.selectedCountCrossPage', {
@@ -573,10 +581,36 @@ export function WorkbenchToolbar({
                 {t('mainImageWorkbench.batchClearCandidates', '清空所选候选图')}
               </button>
             )}
+            {selectedCount === 0 && <span className="text-[11px] text-gray-600">{t('mainImageWorkbench.guidance.selectFirst')}</span>}
+            {selectedCount > 0 && onBatchApprove && (
+              <button
+                type="button"
+                data-testid="batch-approve-btn"
+                onClick={onBatchApprove}
+                disabled={loading || isBatchRunning}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-emerald-600 text-white rounded-md hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-sm"
+              >
+                {t('mainImageWorkbench.batchApprove', '批量确认')}
+              </button>
+            )}
+            {selectedCount > 0 && onBatchWriteback && (
+              <button
+                type="button"
+                data-testid="batch-writeback-btn"
+                onClick={onBatchWriteback}
+                disabled={loading || isBatchRunning}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-orange-600 text-white rounded-md hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-sm"
+              >
+                {t('mainImageWorkbench.batchWriteback', '批量补到千牛')}
+              </button>
+            )}
+            {selectedCount > 0 && directWritebackBatch && (
+              <DirectWritebackBatch batch={directWritebackBatch} disabled={loading || isBatchRunning} />
+            )}
             <button
               type="button"
               onClick={onBatchGenerate}
-              disabled={selectedCount === 0 || loading || isBatchRunning}
+              disabled={loading || isBatchRunning}
               className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-sm"
             >
               {isBatchRunning && <SpinnerIcon />}
@@ -584,6 +618,7 @@ export function WorkbenchToolbar({
             </button>
           </div>
         </div>
+        <p className={`text-xs ${sizeHint.blocked ? 'text-amber-800' : 'text-gray-600'}`}>{sizeHint.text} {t('imageSizes.taobaoPortrait', '3:4 主图推荐 1440×1920（最低 750×1000），1:1 主图推荐 1440×1440（最低 750×750），≤ 20 MB；当前工作台按推荐 1440×1920 / 1440×1440 输出。')}</p>
       </div>
     </>
   )

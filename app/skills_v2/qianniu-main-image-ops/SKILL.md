@@ -10,8 +10,22 @@ requires: [qianniu-main-image]
 ## 在软件任务里使用
 
 从店铺下新建任务。`vibe_seller_taobao_workbench` 使用任务已经绑定的店铺，
-生成和审核结果会出现在该店的「素材中心」。先用 `action='list'` 确认商品和
-空位，`action='models'` 查看模型。按格生成传 `item_id` 和 `options`，例如：
+不传 `store_id`。这里补商品主图格位；白底、透明、场景图和文案用 `qianniu-material-center`。
+
+| 用户说 | 用哪个 MCP 动作 |
+|---|---|
+| 「列一下缺主图的商品」「有哪些模型」 | `list`（可传 `options.status`、`q`、`limit`、`offset`）或 `models`。 |
+| 「从千牛扫描库存」 | `scan_start`，固定走 CDP；可传 `options.start_page`，有断点时可传 `options.resume: true`。 |
+| 「看看扫描到哪了／停掉这次扫描」 | `scan_latest` / `scan_status`；需要停止时用 `scan_cancel`。后两个动作传顶层 `job_id`。 |
+| 「生成／重做／审核这一件」 | `generate` / `retry` / `review`，传顶层 `item_id`。 |
+| 「批量补几件主图」 | `batch_start`，传 `options.item_ids`（列表里已有的商品），可带批次生图和审核选项。 |
+| 「查批次进度／停掉／续跑中断批次」 | `batch_latest` 或传 `job_id` 用 `batch_status`；停止用 `batch_cancel`，仅最新中断批次可 `batch_resume`，不要新开同一批。 |
+| 「这件卡住了」 | 核对批次和商品状态后传 `item_id` 用 `reset_stuck`；服务会检查超时，也可能同时恢复同店其他已超时的商品。 |
+| 「看看已由人工确认的写回计划」 | `writeback_plan` + `item_id`，只读。 |
+
+扫描若返回已有 `job_id`，先查那条任务，不要反复启动。碰到登录或安全验证时
+交给人工接管，不调用滑块脚本；确认人已完成后才续扫。
+按格生成传 `item_id` 和 `options`，例如：
 
 ```json
 {
@@ -20,22 +34,22 @@ requires: [qianniu-main-image]
   "options": {
     "slot_indices": [5],
     "target_aspect": "1:1",
-    "reference_slots": [1, 3, 2, 4],
-    "generation_method": "ai"
+    "reference_slots": [1, 3, 2, 4]
   }
 }
 ```
 
 竖图用 `target_aspect='3:4'`。用 `action='review'` 和 `options.candidate_id`
 审核选中的新图。需要重做用 `action='retry'`。`action='writeback_plan'` 可看
-当前已确认清单。人工在素材中心对照图片，确认后点击「补到千牛」，查看逐格回读。
+当前已确认清单。人工在主图补齐工作台对照图片，确认后点击「补到千牛」，查看逐格回读。
 
 `vibe_seller_taobao_collection` 提供 `collect_item`、`list_records`、`preview_publish`。
 采集传 `options.url`，发布预览传 `options.collected_item_id` 和目标表单选项。
 在「采集发布」里打开同一条记录确认提交。
 
-下面的短命令也可在本机调用。每次返回一个 JSON，退出码 `0` 表示服务端接受，
-`1` 表示失败，原因见 `detail`。千牛页面手工步骤见 `qianniu-main-image`。
+AI 任务优先使用上述 MCP。下面是供本机操作者使用的短命令，不是 agent 的审批、
+写回或发布备选入口。每次返回一个 JSON，退出码 `0` 表示服务端接受，`1` 表示失败，
+原因见 `detail`。千牛页面手工步骤见 `qianniu-main-image`。
 
 ## 何时用哪个命令
 
@@ -43,8 +57,8 @@ requires: [qianniu-main-image]
 |---|---|
 | 「看看还有多少商品缺主图」 | `status` |
 | 「列一下缺图的商品」 | `list --status missing_3_4` |
-| 「给这几件生成 3:4 主图」 | `gen ITEM --method ai --style extend` |
-| 「这一格重做一下」 | `gen ITEM --slots 2 --method ai --style extend` |
+| 「给这几件生成 3:4 主图」 | `gen ITEM` |
+| 「这一格重做一下」 | `gen ITEM --slots 2` |
 | 「审核一下」 | `review ITEM` |
 | 「审核这一格，用 Grok」 | `review ITEM --slots 1 --model auto/grok-4.7` |
 | 「这件卡住了」 | 先 `status` 看 `stuck`，再 `reset ITEM` |
@@ -64,8 +78,8 @@ requires: [qianniu-main-image]
 M34=.claude/skills/qianniu-main-image-ops/scripts/main34.py
 python3 $M34 status
 python3 $M34 list --status missing_3_4 --limit 20
-python3 $M34 gen 100000000001 --method ai --style extend --ai-mode outpaint
-python3 $M34 gen 100000000001 --slots 2 --method ai --style extend
+python3 $M34 gen 100000000001
+python3 $M34 gen 100000000001 --slots 2
 python3 $M34 review 100000000001 --slots 1 --model auto/grok-4.7
 python3 $M34 reset 100000000001
 python3 $M34 models --kind review
@@ -104,12 +118,9 @@ python3 $M34 publish-list --record <record_id>
 
 ## 三条必须知道的规矩
 
-**1. 生成风格优先用它自己判断的那个。**
+**1. 生成提示词全部由视觉模型看图自拟（auto）。**
 
-`--style auto` 交给视觉模型看原图、自己写编辑指令，再拿这条指令去生图。
-写死的 `extend` / `white` / `scene` 是模板；模板对「白底商品图」合适，
-对「布料特写+大字卖点」这种就不合适——那种图必须保住已有文案。
-不确定用哪个时用 `auto`，它会先看清图里有什么。
+工作台一律走纯 AI 全图重绘，不提供扩边拼接或写死提示词模板。视觉模型先看原图、写编辑指令（保留商品特征与已有卖点文字），再交给生图模型按目标比例出图（推荐 `1440×1920` 3:4 / `1440×1440` 1:1，最低 `750×1000` / `750×750`）：仅当原图大于推荐目标时在本地等比无裁切缩放到推荐尺寸，小于推荐目标且高于最低规格时保留原始像素不放大。
 
 **2. 文字是卖点，不是杂物。**
 
@@ -142,8 +153,7 @@ python3 $M34 publish-list --record <record_id>
 
 批量生成和审核由工作台后台执行，不要在 agent 脚本里循环代跑。服务中断后，
 在工作台点击「继续未完成」或用 `batch-resume JOB_ID`。`review` 默认在拒绝后
-生成新候选，最多两次；`--no-auto-retry` 可关闭。AI 生图默认 `outpaint`，
-`--ai-mode full_image` 会重绘原图，可能改变商品或文字。
+生成新候选，最多两次；`--no-auto-retry` 可关闭。生成一律走纯 AI 整图重绘。
 
 ## 边界
 

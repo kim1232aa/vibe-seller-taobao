@@ -292,22 +292,47 @@ async def test_missing_usage_is_image_not_ingested(tmp_path):
     assert 'image_not_ingested' in out.reasons
 
 
-async def test_http_base_url_raises_before_any_request(tmp_path):
+@pytest.mark.parametrize(
+    'base_url,expected_url',
+    [
+        ('http://magpie.test', 'http://magpie.test/v1/chat/completions'),
+        ('http://127.0.0.1:34251/v1', 'http://127.0.0.1:34251/v1/chat/completions'),
+    ],
+)
+async def test_http_base_url_is_accepted(tmp_path, base_url, expected_url):
+    client = _FakeClient(
+        response=_chat(json.dumps(_SEEN, ensure_ascii=False), prompt_tokens=2678)
+    )
+    reviewer = MagpieVisionReviewer(
+        api_key=_KEY, base_url=base_url, client=client
+    )
+    out = await reviewer.inspect(_vin(tmp_path))
+    assert out.verdict is AV.PASS
+    assert len(client.calls) == 1
+    assert client.calls[0]['url'] == expected_url
+
+
+@pytest.mark.parametrize(
+    'bad_url',
+    ['ftp://magpie.test', 'magpie.test', 'https://magpie.test?token=leak'],
+)
+async def test_invalid_scheme_base_url_raises_before_any_request(
+    tmp_path, bad_url
+):
     client = _FakeClient(response=_chat(json.dumps(_SEEN)))
-    with pytest.raises(vision.VisionConfigError, match='https'):
-        MagpieVisionReviewer(
-            api_key=_KEY, base_url='http://magpie.test', client=client
-        )
+    with pytest.raises(vision.VisionConfigError):
+        MagpieVisionReviewer(api_key=_KEY, base_url=bad_url, client=client)
     assert client.calls == []
 
 
-async def test_http_base_url_from_config_raises_before_request(
-    tmp_path, vision_cfg, monkeypatch
+@pytest.mark.parametrize('bad_url', ['ftp://x.test', 'x.test'])
+async def test_invalid_scheme_base_url_from_config_raises_before_request(
+    tmp_path, vision_cfg, monkeypatch, bad_url
 ):
-    monkeypatch.setattr(vision, 'get_magpie_base_url', lambda: 'http://x.test')
+    monkeypatch.setattr(vision, 'get_magpie_base_url', lambda: bad_url)
     client = _FakeClient(response=_chat(json.dumps(_SEEN)))
     reviewer = MagpieVisionReviewer(api_key=_KEY, client=client)
-    with pytest.raises(vision.VisionConfigError, match='https'):
+    with pytest.raises(vision.VisionConfigError):
         await reviewer.inspect(_vin(tmp_path))
     assert client.calls == []
 

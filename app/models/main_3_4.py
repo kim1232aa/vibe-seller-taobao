@@ -57,6 +57,10 @@ class Main34Item(Base):
     shelf_status: Mapped[str | None] = mapped_column(
         String, nullable=True, index=True
     )
+    # unknown / missing / present. Unknown means the scan did not observe it.
+    video_status: Mapped[str] = mapped_column(
+        String, nullable=False, default='unknown'
+    )
     status: Mapped[str] = mapped_column(
         String, nullable=False, default='unscanned', index=True
     )

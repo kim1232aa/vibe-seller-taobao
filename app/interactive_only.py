@@ -68,6 +68,33 @@ class InteractiveOnlyRoute:
 
 
 INTERACTIVE_ONLY_ROUTES: tuple[InteractiveOnlyRoute, ...] = (
+    InteractiveOnlyRoute(
+        {'POST'}, '/api/marketing/drafts/{draft_id}/confirm',
+        '商家工具 → 营销活动 → 人工确认',
+    ),
+    InteractiveOnlyRoute(
+        {'POST'}, '/api/stores/{store_id}/item-manage/plans/{plan_id}/execute',
+        '商家工具 → 商品管理 → 确认执行',
+    ),
+    InteractiveOnlyRoute(
+        {'POST'}, '/api/stores/{store_id}/item-manage/plans/{plan_id}/import',
+        '商家工具 → 商品管理 → 确认导入',
+    ),
+    InteractiveOnlyRoute(
+        {'POST'},
+        '/api/stores/{store_id}/item-manage/growth/titles/plans/{plan_id}/execute',
+        '商家工具 → 商品管理 → 标题两轮评审 → 提交千牛编辑页',
+    ),
+    InteractiveOnlyRoute(
+        {'POST'},
+        '/api/stores/{store_id}/item-manage/growth/guanghe/drafts/{draft_id}/submit',
+        '商家工具 → 商品管理 → 光合内容草稿 → 走本店光合页提交',
+    ),
+    InteractiveOnlyRoute(
+        {'POST'},
+        '/api/stores/{store_id}/item-manage/growth/comments/{comment_id}/submit',
+        '商家工具 → 商品管理 → 评论巡检回复 → 提交单条回复',
+    ),
     # The per-mailbox send gate (app/email/sender.py). An agent that
     # could flip it would make the gate moot.
     InteractiveOnlyRoute(

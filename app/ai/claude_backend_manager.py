@@ -7,6 +7,7 @@ import shutil
 
 from app import ads_routing, task_owners
 from app.ai.base import AIAgentBackend
+from app.ai.chatgpt_pool_profiles import is_pool_profile
 from app.ai.claude_backend import AgentSession
 from app.ai.claude_backend_persist import session_matches_task
 from app.ai.claude_backend_utils import claude_binary_available
@@ -39,7 +40,9 @@ def _has_direct_credentials(profile_id: str) -> bool:
         or env.get('OPENAI_API_KEY')
         or ''
     ).strip()
-    return bool(base and key)
+    from app.vision_magpie import magpie_is_loopback  # noqa: PLC0415
+
+    return bool(base and (key or magpie_is_loopback(base)))
 
 
 def resolve_backend(profile_id: str) -> str:
@@ -52,6 +55,8 @@ def resolve_backend(profile_id: str) -> str:
     """
     if Options.MOCK_CLI.get():
         return 'claude'
+    if is_pool_profile(profile_id):
+        return 'direct'
     backend = ProfileManager.get_backend(profile_id)
     if backend in ('claude', 'kimi', 'direct'):
         return backend

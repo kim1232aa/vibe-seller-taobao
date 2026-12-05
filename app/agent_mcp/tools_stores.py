@@ -12,9 +12,8 @@ Payload parity with the web UI (read from
 
 * create sends ``name``, ``browser_backend``, and — only when
   relevant — ``browser_config`` (chrome proxy), ``ziniao_account_id``
-  and ``browser_oauth`` (ziniao). Platforms/countries default
-  server-side (``['amazon']`` / ``['US']``), exactly as they do for
-  the UI, which does not send them either;
+  and ``browser_oauth`` (ziniao). If omitted, StoreCreate supplies
+  marketplace defaults; an unspecified store starts as Taobao CN;
 * update sends only the fields the ``StoreUpdate`` schema honours
   (the UI also posts ``browser_backend``, which the route ignores —
   the tool does not offer it, so no argument is silently dropped);
@@ -91,19 +90,19 @@ _ACTIONS = ('list', 'get', 'create', 'update', 'delete', 'bookmarks')
                 'type': ['array', 'null'],
                 'items': {'type': 'string'},
                 'description': (
-                    "Marketplaces (create/update). Default ['amazon']."
+                    'Marketplaces: taobao (default), tmall, pdd, amazon, noon.'
                 ),
             },
             'countries': {
                 'type': ['array', 'null'],
                 'items': {'type': 'string'},
-                'description': "Countries (create/update). Default ['US'].",
+                'description': 'Countries; defaults follow the marketplace.',
             },
             'platform_countries': {
                 'type': ['object', 'null'],
                 'description': (
                     'Per-marketplace countries, e.g. '
-                    "{'amazon': ['US', 'AE']} (create/update)."
+                    "{'taobao': ['CN'], 'pdd': ['CN']} (create/update)."
                 ),
                 'additionalProperties': {
                     'type': 'array',
@@ -147,9 +146,11 @@ async def manage_store(ctx: McpContext, args: dict) -> dict:
             browser_config=args.get('browser_config') or {},
             ziniao_account_id=opt_str(args, 'ziniao_account_id'),
             browser_oauth=opt_str(args, 'browser_oauth'),
-            platforms=args.get('platforms') or ['taobao'],
-            countries=args.get('countries') or ['US'],
-            platform_countries=args.get('platform_countries') or {},
+            **{
+                key: args[key]
+                for key in ('platforms', 'countries', 'platform_countries')
+                if args.get(key) is not None
+            },
         )
         store = await call_route(
             stores_route.create_store, data, db=ctx.db, _user=ctx.user

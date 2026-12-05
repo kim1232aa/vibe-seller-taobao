@@ -33,6 +33,7 @@ python3 .claude/skills/qianniu-growth/scripts/video_carousel.py \
   --caption "304不锈钢快装结构" --font /path/to/cjk-font.ttc
 ```
 
+- CLI 默认保持 1080×1080，`--size` 可指定其他正方形大小；3:4 画布用 `--width 1080 --height 1440`。
 - 建议默认**不加文字字幕**（保持干净白底产品画面，彻底规避文字遮挡或牛皮癣判定）。
 - 如 `ffmpeg` 未安装：macOS 用 `brew install ffmpeg`，Ubuntu/Debian 用 `apt install ffmpeg`，Windows 用 `winget install Gyan.FFmpeg`。
 

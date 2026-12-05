@@ -23,12 +23,15 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from unittest.mock import MagicMock, patch
 
 from PIL import Image
 import pytest
 import yaml
+
+from app.video_studio.media import resolve_ffmpeg_bin, resolve_ffprobe_bin
 
 pytestmark = pytest.mark.unit
 
@@ -380,6 +383,48 @@ class TestVideoCarousel:
         assert '-b:v' in cmd and cmd[cmd.index('-b:v') + 1] == '2500k'
         assert '-an' in cmd
         assert 'yuv420p' in cmd
+
+    def test_portrait_canvas_encodes_silent_h264_at_the_quality_cap(
+        self, tmp_path
+    ):
+        ffmpeg = resolve_ffmpeg_bin()
+        cover = tmp_path / 'cover.png'
+        Image.new('RGB', (120, 160), 'red').save(cover)
+        out = tmp_path / 'portrait.mp4'
+        preview = tmp_path / 'frame-zero.png'
+
+        result = video_carousel.main([
+            str(cover), '-o', str(out), '--width', '1080', '--height', '1440',
+            '--hold-sec', '0.1', '--preview-frame', str(preview),
+            '--ffmpeg', ffmpeg,
+        ])
+        assert result == 0
+        probe = subprocess.run(
+            [resolve_ffprobe_bin(), '-v', 'error', '-show_streams',
+             '-of', 'json', str(out)],
+            capture_output=True,
+            check=True,
+        )
+        streams = json.loads(probe.stdout)['streams']
+        assert len(streams) == 1
+        assert streams[0]['codec_name'] == 'h264'
+        assert streams[0]['pix_fmt'] == 'yuv420p'
+        assert streams[0]['avg_frame_rate'] == '30/1'
+        assert (streams[0]['width'], streams[0]['height']) == (1080, 1440)
+        mp4 = out.read_bytes()
+        assert 0 < mp4.index(b'moov') < mp4.index(b'mdat')
+
+        with Image.open(preview) as frame:
+            assert frame.size == (1080, 1440)
+            assert frame.getpixel((0, 0)) == (255, 255, 255)
+            assert frame.getpixel((540, 720)) == (255, 0, 0)
+        cmd = video_carousel.build_ffmpeg_command(
+            ffmpeg, out, width=1080, height=1440
+        )
+        assert cmd[cmd.index('-crf') + 1] == '17'
+        assert cmd[cmd.index('-b:v') + 1] == '2500k'
+        assert cmd[cmd.index('-maxrate') + 1] == '2500k'
+        assert cmd[cmd.index('-bufsize') + 1] == '5000k'
 
     def test_prepare_card_and_cover_first_frame_zero(self, tmp_path):
         img1 = tmp_path / 'p1.png'

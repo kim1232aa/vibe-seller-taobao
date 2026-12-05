@@ -1,0 +1,60 @@
+.assistant-sidebar { background: #f4f6f8; color: #26323e; border-right: 1px solid #dce2e7; min-height: 0; }
+.assistant-brand { display: flex; align-items: center; gap: .7rem; padding: 1.1rem 1rem .8rem; }
+.assistant-brand strong { font-size: 1rem; letter-spacing: -.025em; }
+.assistant-brand>div>div { font-size: .72rem; color: #586673; }
+.assistant-brand-icon, .assistant-mark { display: grid; place-items: center; background: #e0eeed; color: #155f5c; border: 1px solid #c6dfdc; }
+.assistant-brand-icon { height: 2.25rem; width: 2.25rem; border-radius: .7rem; }
+.assistant-side-content { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
+.assistant-scope { margin: 0 .65rem .65rem .85rem; }
+.assistant-nav-label, .assistant-section-title { color: #5d6977; font-size: .74rem; font-weight: 600; }
+.assistant-select { display: flex; gap: .5rem; align-items: center; background: white; border: 1px solid #d5dfe1; border-radius: .55rem; padding: .42rem .6rem; }
+.assistant-select select { min-width: 0; width: 100%; font-size: .875rem; color: #24323e; }
+.assistant-sections { padding: 0 .6rem .75rem .75rem; }
+.assistant-nav-row, .assistant-new { display: flex; align-items: center; width: 100%; gap: .65rem; border-radius: .5rem; padding: .48rem .65rem; min-height: 2.2rem; text-align: left; font-size: .87rem; line-height: 1.35; cursor: pointer; }
+.assistant-nav-row { color: #374451; }
+.assistant-nav-row:hover, .assistant-footer-action:hover { background: #e8edf0; }
+.assistant-nav-row.active { background: #d9e9e7; color: #195f5c; font-weight: 600; }
+.assistant-new { background: #244e4e; color: white; font-weight: 600; margin-bottom: .36rem; }
+.assistant-new:hover { background: #173d3c; }
+.assistant-section-title { margin: 1.05rem .65rem .3rem; }
+.assistant-nav-empty { margin: .25rem .65rem .6rem; font-size: .78rem; color: #66747f; }
+.assistant-status { width: .44rem; height: .44rem; border-radius: 50%; margin-inline: .28rem; background: #9ba7ae; flex-shrink: 0; }
+.assistant-status.running, .assistant-status.designing { background: #3276b4; }
+.assistant-status.waiting, .assistant-status.pending_approval { background: #c18013; }
+.assistant-status.failed { background: #b44747; }
+.assistant-status.completed { background: #578679; }
+.assistant-icon-button, .assistant-footer-action { padding: .35rem .45rem; border-radius: .4rem; cursor: pointer; }
+.assistant-side-footer { padding: .45rem .8rem .6rem; margin-top: auto; border-top: 1px solid #dde3e6; font-size: .76rem; }
+.assistant-account { display: flex; align-items: center; gap: .55rem; margin-top: .3rem; cursor: pointer; }
+.assistant-avatar { display: grid; place-items: center; width: 1.65rem; height: 1.65rem; border-radius: 50%; background: #dbe6eb; color: #355162; font-weight: 600; }
+.assistant-topbar { display: flex; align-items: center; flex: 0 0 auto; min-height: 3.15rem; gap: .65rem; padding: .55rem clamp(.75rem,2vw,1.8rem); border-bottom: 1px solid #e3e8ea; background: white; color: #47535e; font-size: .86rem; }
+.assistant-home { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #fdfefd; }
+.assistant-welcome { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 1rem; overflow: auto; }
+.assistant-mark { width: 3.45rem; height: 3.45rem; border-radius: 1.05rem; margin-bottom: .9rem; }
+.assistant-welcome h1 { font-size: clamp(1.5rem,2.4vw,2.15rem); line-height: 1.35; font-weight: 620; letter-spacing: -.035em; color: #172e2e; }
+.assistant-welcome p { margin-top: .55rem; font-size: .9rem; color: #677477; }
+.assistant-dock { flex-shrink: 0; width: min(100%, 58rem); margin: 0 auto; padding: .85rem clamp(.75rem,2vw,1.75rem) max(1.1rem,env(safe-area-inset-bottom)); }
+.assistant-composer { background: white; border: 1px solid #cad5d5; border-radius: 1.1rem; box-shadow: 0 4px 20px #193c3a0d; }
+.assistant-examples { display: flex; flex-wrap: wrap; gap: .4rem; padding: .65rem .85rem 0; min-width: 0; }
+.assistant-examples button { padding: .28rem .65rem; border-radius: 1rem; background: #eef4f3; color: #355653; font-size: .8rem; }
+.assistant-examples button:hover { background: #dfedeb; }
+.assistant-composer:focus-within, .assistant-composer.dragging { border-color: #588882; }
+.assistant-composer textarea { display: block; width: 100%; min-height: 4rem; max-height: 22dvh; resize: vertical; border: 0; outline: 0; padding: .9rem 1.05rem .35rem; color: #223032; font-size: 1rem; line-height: 1.5; }
+.assistant-composer textarea::placeholder { color: #6e7981; }
+.assistant-composer-bar { display: flex; align-items: center; gap: .5rem; padding: .5rem .75rem .65rem; }
+.assistant-attach,.assistant-model,.assistant-send { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; border-radius: .5rem; min-height: 2rem; cursor: pointer; }
+.assistant-attach,.assistant-model { padding: .3rem .5rem; color: #41555b; font-size: .8rem; }
+.assistant-attach { position: relative; overflow: hidden; }
+.assistant-attach input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.assistant-attach:focus-within { outline: 2px solid #397a78; }
+.assistant-model { margin-left: auto; max-width: 55%; overflow-wrap: anywhere; }
+.assistant-send { width: 2.2rem; height: 2.2rem; background: #236761; color: white; border-radius: 50%; }
+.assistant-send:disabled { background: #dce5e4; color: #788784; cursor: default; }
+.assistant-options { padding: .55rem .85rem; border-top: 1px solid #e1e8e8; font-size: .8rem; }
+.assistant-files { display:flex; flex-wrap:wrap; gap:.4rem; padding:.4rem .8rem; }
+.assistant-files li { display:flex; align-items:center; gap:.4rem; border:1px solid #d5dfdf; border-radius:.45rem; padding:.2rem .4rem; font-size:.8rem; max-width:100%; }
+.assistant-files img { width:1.6rem; height:1.6rem; object-fit:cover; }
+.assistant-files span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.assistant-files button { padding:.15rem .35rem; }
+.assistant-sidebar :focus-visible,.assistant-home button:focus-visible,.assistant-home select:focus-visible { outline: 2px solid #397a78; outline-offset: 2px; }
+@media (max-width: 767px) { .assistant-dock { padding-bottom: max(.6rem, env(safe-area-inset-bottom)); } .assistant-sections button { min-height: 2.65rem; } }

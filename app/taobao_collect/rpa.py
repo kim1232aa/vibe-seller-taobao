@@ -35,6 +35,7 @@ from app.taobao_collect.artifacts import (
     unwrap_cdp_eval,
     write_fetch_file,
 )
+from app.taobao_collect.capabilities import CapabilityRunner
 from app.taobao_collect.compiler import compile_execution as compile_execution
 from app.taobao_collect.js_prelude import AUTO_DOWNLOAD_MENU_EXPR
 from app.taobao_collect.models import (
@@ -80,6 +81,9 @@ class _OpRunner:
         self.sleep = sleep
         self.clock = clock
         self.outputs: dict[str, Any] = {}
+        self.capabilities = CapabilityRunner(compiled, self.outputs)
+        self.capabilities.bind_evaluate(self._decode_eval)
+        self.capabilities.bind_sleep(sleep)
         self.trace: list[dict[str, Any]] = []
         self.final_url = ''
         self.dl_dir = Path(download_dir) if download_dir else None
@@ -91,9 +95,7 @@ class _OpRunner:
         )
 
     def _err(self, code: str, msg: str, step_id: str) -> RpaError:
-        return RpaError(
-            msg, code=code, recipe_id=self.recipe_id, step_id=step_id
-        )
+        return RpaError(msg, code=code, recipe_id=self.recipe_id, step_id=step_id)
 
     def _elapsed_ms(self) -> float:
         return max((self.clock() - self.start_t) * 1000.0, self.virtual_ms)
@@ -128,9 +130,7 @@ class _OpRunner:
         rem = self._check_budget(step_id)
         chunk = min(val, rem)
         try:
-            await self._bounded(
-                self.sleep(chunk), step_id=step_id, label='Sleep'
-            )
+            await self._bounded(self.sleep(chunk), step_id=step_id, label='Sleep')
         except RpaError:
             self.virtual_ms += rem
             raise
@@ -180,6 +180,10 @@ class _OpRunner:
                 f'CDP Runtime.evaluate failed at {step_id}: {exc}',
                 step_id,
             ) from exc
+
+    async def _decode_eval(self, expr: str) -> Any:
+        """Evaluate the read-only glyph-decode probe on the live page."""
+        return await self._eval(expr, step_id='after:pdd_decrypt')
 
     async def _read_url(
         self, step_id: str, *, allow_fallback: bool = True
@@ -238,12 +242,8 @@ class _OpRunner:
     ) -> bool:
         if not (isinstance(val, Mapping) and val.get('blocked')):
             return False
-        self._skip_or_target_err(
-            optional,
-            rec,
-            f'Target inside cross-origin iframe: {step_id}',
-            step_id,
-        )
+        msg = f'Target inside cross-origin iframe: {step_id}'
+        self._skip_or_target_err(optional, rec, msg, step_id)
         return True
 
     async def _click(self, op: Mapping[str, Any], rec: dict[str, Any]) -> None:
@@ -358,9 +358,7 @@ class _OpRunner:
         optional = bool(op.get('optional'))
 
         async def _probe(_elapsed: float) -> tuple[bool, Any]:
-            st = str(
-                await self._eval('document.readyState', step_id=step_id) or ''
-            )
+            st = str(await self._eval('document.readyState', step_id=step_id) or '')
             done = (
                 st in {'interactive', 'complete'}
                 if want == 'domcontentloaded'
@@ -404,13 +402,8 @@ class _OpRunner:
                 menu_tried = True
                 for _ in range(3):
                     try:
-                        menu = await self._eval(
-                            AUTO_DOWNLOAD_MENU_EXPR, step_id=step_id
-                        )
-                        if (
-                            isinstance(menu, Mapping)
-                            and menu.get('phase') == 'item'
-                        ):
+                        menu = await self._eval(AUTO_DOWNLOAD_MENU_EXPR, step_id=step_id)
+                        if isinstance(menu, Mapping) and menu.get('phase') == 'item':
                             break
                     except RpaError as exc:
                         if exc.code == RPA_CODES['STEP_TIMEOUT']:
@@ -467,7 +460,10 @@ class _OpRunner:
         if op.get('as_condition'):
             rec['matched'] = bool(extracted)
         if op.get('output_key'):
-            self.outputs[str(op['output_key'])] = extracted
+            key = str(op['output_key'])
+            self.outputs[key] = extracted
+            self.capabilities.reject_protected_output(extracted)
+            self.capabilities.observe(key, extracted)
 
     async def _goto(self, op: Mapping[str, Any], step_id: str) -> None:
         try:
@@ -495,10 +491,7 @@ class _OpRunner:
         try:
             val = await self._eval(op['expr'], step_id=step_id)
         except RpaError as exc:
-            if (
-                op.get('is_login_guard')
-                and exc.code != RPA_CODES['STEP_TIMEOUT']
-            ):
+            if op.get('is_login_guard') and exc.code != RPA_CODES['STEP_TIMEOUT']:
                 raise self._err(
                     RPA_CODES['LOGIN_REQUIRED'],
                     f'Login guard failed at {step_id}: {exc}',
@@ -554,14 +547,18 @@ class _OpRunner:
             raise
 
     async def _eval_cond(self, cond: Mapping[str, Any], step_id: str) -> bool:
+        op = cond.get('op')
+        if op == 'not':
+            return not await self._eval_cond(cond['cond'], step_id)
+        if op in {'allOf', 'anyOf'}:
+            want = op == 'allOf'
+            for sub in cond.get('conditions') or ():
+                if (await self._eval_cond(sub, step_id)) != want:
+                    return not want
+            return want
         idx = len(self.trace)
         await self.exec_ops([
-            {
-                **cond,
-                'as_condition': True,
-                'optional': True,
-                'step_id': f'{step_id}:cond',
-            }
+            {**cond, 'as_condition': True, 'optional': True, 'step_id': f'{step_id}:cond'}
         ])
         return bool(self.trace[idx].get('matched'))
 
@@ -703,6 +700,8 @@ class _OpRunner:
             final_url=self.final_url,
             window=self.window,
             steps=self.trace,
+            preprocess=self.capabilities.preprocess,
+            postprocess=self.capabilities.postprocess,
         )
 
 
@@ -736,7 +735,9 @@ async def run_ops(
         timeout_ms=timeout_ms,
     )
     try:
+        runner.capabilities.before()
         await runner.exec_ops(list(compiled.get('ops') or []))
+        await runner.capabilities.after()
     except RpaError as exc:
         return runner.finish(
             ok=False,

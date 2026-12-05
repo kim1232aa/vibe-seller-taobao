@@ -211,6 +211,47 @@ describe('Main 3:4 Per-Slot Local Image Upload (M39)', () => {
     expect(img.getAttribute('src')).toContain('attachment=false')
   })
 
+  it('uses a gallery asset ID for the open 3:4 slot and preserves the other portrait and square candidates', async () => {
+    const first = makeUploadedCandidate(1, { human_review: { decision: 'approve' } })
+    const square = makeUploadedCandidate(3, { candidate_id: 'square-3', target_aspect: '1:1' })
+    const item = makeItem({ candidates: [first, square], latest_candidate: first })
+    const assetId = 'main34:fixture'
+    const base = '/api/stores/tb-store-1/main-3-4/items/widget-006'
+    const thumbnailUrl = `${base}/library/main34%3Afixture/thumbnail`
+    const requests: Array<{ url: string; method?: string; body?: BodyInit | null }> = []
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      requests.push({ url, method: init?.method, body: init?.body })
+      if (url === `${base}/library?offset=0`) return Response.json({ total: 1, offset: 0, limit: 24, items: [{
+        id: assetId, title: '店内成图', name: 'example.png', item_id: item.item_id,
+        source: 'main34', width: 900, height: 1200, size_bytes: 9000,
+        thumbnail_url: thumbnailUrl,
+      }] })
+      if (url === `${base}/slots/3/from-library`) return Response.json(makeUploadedCandidate(3))
+      throw new Error(`Unexpected request ${url}`)
+    })
+    renderRow(item)
+
+    fireEvent.click(screen.getByTestId('slot-34-3-trigger'))
+    fireEvent.click(screen.getByRole('menuitem', { name: '从图库选成图' }))
+    const dialog = screen.getByRole('dialog', { name: '从图库选择第 #3 格成图' })
+    expect(await within(dialog).findByRole('img', { name: 'example.png' })).toHaveAttribute('src', thumbnailUrl)
+    expect(within(dialog).getByText('本商品')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(dialog).getByRole('button', { name: '使用 example.png' }))
+
+    await waitFor(() => expect(screen.getByTestId('slot-34-3')).toHaveAttribute('data-slot-state', 'candidate'))
+    expect(requests).toHaveLength(2)
+    expect(requests[1]).toEqual({ url: `${base}/slots/3/from-library`, method: 'POST', body: JSON.stringify({ image_id: assetId }) })
+    expect(screen.getByTestId('slot-34-1')).toHaveTextContent('已确认')
+    fireEvent.click(screen.getByTestId('slot-11-stale-3'))
+    expect(within(screen.getByTestId('slot-11-menu-3')).getByRole('img')).toHaveAttribute('src', square.download_url)
+    expect(screen.queryByRole('menuitem', { name: '从图库选成图' })).not.toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.click(screen.getByTestId('slot-34-3-edit'))
+    expect(screen.getByRole('menuitem', { name: '从图库选成图' })).toBeEnabled()
+  })
+
   it('local precheck intercepts non-3:4 image BEFORE upload with two explicit choices (cancel vs confirm upload) and displays server rejection inline on the slot', async () => {
     const item = makeItem()
     const uploadSpy = vi

@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
-from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 import json
 import re
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +23,11 @@ from app.auth import get_current_user
 from app.config import AI_BOT_ROLE
 from app.database import get_db
 from app.main_3_4 import repository as repo
-from app.main_3_4.item_claims import claim_item
+from app.main_3_4.human_direct import (
+    direct_approval_audit,
+    regular_workbench_status,
+)
+from app.main_3_4.item_claims import claim_writeback_item
 from app.main_3_4.scan_jobs import resolve_store_last_scanned_at
 from app.main_3_4.scan_transport import apply_item_filters, build_shelf_counts
 from app.main_3_4.schemas import (
@@ -33,10 +43,10 @@ from app.main_3_4.schemas import (
 )
 from app.main_3_4.slot_state import can_approve_candidate
 from app.main_3_4.state import (
+    HumanDecision,
     RetryLimitExceededError,
     StateTransitionError,
     WorkbenchItemStatus,
-    WritebackStatus,
     start_generation,
     submit_for_ai_review,
     transition,
@@ -83,8 +93,16 @@ from app.models.main_3_4 import (
     Main34Writeback,
 )
 from app.models.user import User
+from app.routers.main_3_4_action_helpers import (
+    build_unlock_writeback_record,
+    idempotent_done_writeback,
+)
 from app.routers.main_3_4_actions import actions_router
 from app.routers.main_3_4_batch import batch_router
+from app.routers.main_3_4_direct import (
+    direct_writeback_router,
+    resolve_direct_readback,
+)
 from app.routers.main_3_4_materials import materials_router
 from app.routers.main_3_4_scan_jobs import scan_jobs_router
 from app.routers.main_3_4_stuck import stuck_router
@@ -98,43 +116,11 @@ router = APIRouter(
 )
 router.include_router(actions_router)
 router.include_router(batch_router)
+router.include_router(direct_writeback_router)
 router.include_router(materials_router)
 router.include_router(scan_jobs_router)
 router.include_router(stuck_router)
 router.include_router(upload_router)
-
-_writeback_locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(
-    asyncio.Lock
-)
-
-
-@asynccontextmanager
-async def _one_writeback_at_a_time(store_id: str, item_id: str):
-    """Serialize writeback per item; a second concurrent request gets 409."""
-    lock = _writeback_locks[(store_id, item_id)]
-    if lock.locked():
-        raise HTTPException(
-            status_code=409, detail='已有写回在进行，请勿重复提交'
-        )
-    async with lock:
-        yield
-
-
-async def _claim_writeback_item(
-    store_id: str, item_id: str, db: AsyncSession = Depends(get_db)
-):
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
-    stack = AsyncExitStack()
-    try:
-        await stack.enter_async_context(
-            _one_writeback_at_a_time(store_id, item.item_id)
-        )
-        stack.enter_context(claim_item(store_id, item.id))
-        await db.refresh(item)
-        yield item
-    finally:
-        await stack.aclose()
 
 
 @router.get('/items', response_model=WorkbenchListResponse)
@@ -309,7 +295,7 @@ async def request_writeback(
     resolve_approved: ApprovedCandidatesResolverFn = Depends(
         get_approved_candidates_resolver
     ),
-    item: Main34Item = Depends(_claim_writeback_item),
+    item: Main34Item = Depends(claim_writeback_item),
 ):
     """Request multi-slot writeback through the verified gate; defaults to HUMAN_REQUIRED."""
     store = await repo.require_taobao_store(db, store_id)
@@ -367,8 +353,23 @@ async def request_writeback(
     lock_state, all_wbs = await resolve_item_readback_lock(
         db, item.id, target_ids
     )
+    review_wbs = [
+        row for row in all_wbs if direct_approval_audit(row) is None
+    ]
+    already_done = idempotent_done_writeback(
+        item, primary, active, review_wbs, target_ids,
+        store_id=store_id, manual_upload_url=contract.manual_upload_url,
+        manual_slots=manual_slots, build_response_fn=build_action_response,
+    )
+    if already_done is not None:
+        return already_done
 
     snap = multi_candidate_snapshot(item, candidates)
+    regular_status = regular_workbench_status(
+        item, all_wbs[-1] if all_wbs else None, active,
+    )
+    if regular_status != item.status:
+        snap = replace(snap, status=WorkbenchItemStatus(regular_status))
     recorded_occ, occ_missing = parse_item_slot_occupancy(item)
     if snap.human_decision and any(not can_approve_candidate(c) for c in candidates):
         raise HTTPException(409, '本次写回包含尚未通过 AI 审核的候选图。')
@@ -492,6 +493,7 @@ async def request_writeback(
     '/items/{item_id}/readback', response_model=WritebackActionResponse
 )
 async def request_readback(
+    request: Request,
     store_id: str,
     item_id: str,
     body: ReadbackRequestBody = Body(default_factory=ReadbackRequestBody),
@@ -548,12 +550,25 @@ async def request_readback(
                 detail=locked_wb.error or 'Inspect HTTP readback in Qianniu',
             )
     snap = multi_candidate_snapshot(item, candidates)
+    direct = await resolve_direct_readback(
+        db,
+        wb,
+        request=request,
+        user=_user,
+        explicit_target_ids=(
+            target_ids if body.candidate_id or body.candidate_ids else []
+        ),
+    )
+    if direct is not None:
+        primary, slot_targets = direct.primary, direct.targets
+        manual_slots = direct.manual_slots
+        snap = replace(snap, human_decision=HumanDecision.APPROVE)
     before_snap = repo.baseline_before_snapshot(store, item, wb)
     expected_url = wb.expected_url if wb is not None else None
     expected_image_id = wb.expected_image_id if wb is not None else None
     expected_slots = extract_expected_slots_from_wb(
         wb,
-        candidate_id=body.candidate_id,
+        candidate_id=None if direct is not None else body.candidate_id,
         targets=slot_targets,
     )
 
@@ -610,9 +625,14 @@ async def request_readback(
         wb.after_snapshot = serialize_after_snapshot(
             outcome,
             manual_slots=manual_slots,
-            archive_link=archive_link,
+            archive_link=archive_link if direct is None else '',
             candidate_ids=[t.candidate_id for t in slot_targets],
         )
+        if direct is not None:
+            wb.after_snapshot = json.dumps(
+                {**json.loads(wb.after_snapshot), **direct.audit},
+                ensure_ascii=False,
+            )
         wb.status = outcome.writeback_status.value
         wb.gate_resolution = outcome.resolution.value
         wb.gate_code = outcome.gate.code.value if outcome.gate else None
@@ -715,33 +735,14 @@ async def unlock_readback_mismatch(
         next_status = WorkbenchItemStatus.PENDING_HUMAN_REVIEW
 
     now = monotonic_iso_clock(all_wbs[-1].created_at if all_wbs else None)()
-    note = body.note.strip()
-    unlock_wb = Main34Writeback(
-        workbench_item_id=item.id,
-        store_id=store_id,
-        item_id=item.item_id,
-        candidate_id=anchor_cand_id,
-        before_snapshot='{}',
-        after_snapshot=json.dumps(
-            {
-                'readback_unlock': {
-                    'unlocked_by': user.id,
-                    'unlocked_username': user.username,
-                    'unlocked_at': now,
-                    'note': note,
-                    'previous_status': item.status,
-                }
-            },
-            ensure_ascii=False,
-        ),
-        status=WritebackStatus.PENDING_WRITEBACK.value,
-        gate_resolution=GateResolution.RESOLVED.value,
-        gate_code=READBACK_UNLOCK_GATE_CODE,
-        manual_upload_url=None,
-        auto_reupload_allowed=False,
-        error=None,
-        created_at=now,
-        updated_at=now,
+    unlock_wb = build_unlock_writeback_record(
+        store_id,
+        item,
+        anchor_cand_id,
+        user,
+        now,
+        body.note.strip(),
+        READBACK_UNLOCK_GATE_CODE,
     )
     db.add(unlock_wb)
     item.status = next_status.value
@@ -758,7 +759,7 @@ async def unlock_readback_mismatch(
         unlocked=True,
         unlocked_by=user.id,
         unlocked_at=now,
-        note=note,
+        note=body.note.strip(),
         readback_locked=True,
         manual_unlock_confirmed=True,
         item=item_out,

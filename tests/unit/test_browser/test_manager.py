@@ -1,5 +1,6 @@
 """Tests for BrowserManager: per-store backends, wrappers, etc."""
 
+import os
 from pathlib import Path
 from unittest import mock
 
@@ -83,9 +84,11 @@ class TestWriteBrowserUseWrapper:
 
         wrapper = tmp_path / 'bin' / 'test-store' / 'browser-use'
         assert wrapper.exists()
-        assert wrapper.stat().st_mode & 0o700 == 0o700
+        if os.name != 'nt':  # NTFS carries no POSIX mode bits
+            assert wrapper.stat().st_mode & 0o700 == 0o700
         content = wrapper.read_text()
-        assert 'REAL_BU="/usr/local/bin/browser-use"' in content
+        real_bu = Path('/usr/local/bin/browser-use').absolute()
+        assert f'REAL_BU="{real_bu}"' in content
         # Per-task session assignment from VIBE_TASK_ID
         assert 'VIBE_TASK_ID' in content
         assert 'SESSION="test-store-${VIBE_TASK_ID:0:8}"' in content

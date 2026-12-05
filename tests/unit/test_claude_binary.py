@@ -13,6 +13,8 @@ what Windows must resolve to. Doing so also keeps ``cmd.exe`` out of the
 spawn, which is what caps a command line at 8191 chars.
 """
 
+import os
+
 import pytest
 
 from app.ai import claude_backend_utils as cbu
@@ -89,6 +91,7 @@ class TestPosix:
         _, dot_bin = _npm_layout(posix)
         assert cbu.resolve_claude_binary() == str(dot_bin / 'claude')
 
+    @pytest.mark.skipif(os.name == 'nt', reason='NTFS has no exec bit')
     def test_non_executable_file_is_skipped(self, posix):
         _, dot_bin = _npm_layout(posix)
         (dot_bin / 'claude').chmod(0o644)

@@ -87,6 +87,7 @@ SECRET_DICT_BODY_ROUTES = {
     ('PUT', '/api/profiles/{profile_id}'),
     ('POST', '/api/profiles/validate'),
     ('PUT', '/api/vision/config'),
+    ('POST', '/api/chatgpt-core/config'),
 }
 
 # The routes that deliberately disclose a credential in plaintext by

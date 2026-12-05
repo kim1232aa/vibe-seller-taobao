@@ -119,6 +119,16 @@ dependencies = [
     # accept/reject behavior matches remark-gfm 1:1, so what we
     # validate locally is what the user sees rendered.
     "mistune>=3.0",
+    # Ported image triptych slicing (app/main_3_4/triptych.py) and acoustic
+    # analysis (app/main_3_4/acoustic.py).
+    "numpy",
+    # Imported at module scope by text_overlay, triptych, preset_profile and
+    # the buyershow gateway/storage modules, all loaded during app startup.
+    # It used to arrive only transitively through browser-use.
+    "Pillow",
+    # Ported voiceover/SRT generation (app/video/tts.py). JianYing draft export
+    # stays optional below because pyJianYingDraft pulls Windows-only helpers.
+    "edge-tts",
     # Statistical language detector. NO CORE CODE IMPORTS IT: the
     # set_task_result language gate this was installed for does not
     # exist — the prompt claimed it did (see the fix in
@@ -130,6 +140,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+video = [
+    # Optional JianYing/CapCut editable-draft export (app/video/jianying_draft.py).
+    # Kept out of the default install: pyJianYingDraft depends on Windows-only
+    # comtypes/uiautomation, which would break macOS/Linux installs.
+    "pyJianYingDraft",
+]
+chatgpt = [
+    # Optional TLS-impersonating transport for the ChatGPT Web same-conversation
+    # bridge (app/chatgpt_core). Without it the pool panel reports the channel
+    # as unavailable instead of failing at request time.
+    "curl_cffi",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

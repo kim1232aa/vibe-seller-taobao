@@ -1,5 +1,5 @@
 ---
-description: "Examples: five complete seller scenarios, step by step — where to click, what to paste, and what the finished run looks like. A daily inbox digest to WeCom, an ad ACOS analysis whose fixes you approve, a listing sweep across every store, a monthly sales report, and exporting a Ziniao store's financial data with Codex for analysis."
+description: "Start with Taobao main image review, Pinduoduo refund analysis, or inventory checks. Cross-border examples cover listings, ads, and financial reporting."
 ---
 
 # Examples
@@ -13,7 +13,17 @@ Before you start, this machine needs a working AI profile and at least one
 store. If it doesn't have those yet, go through the [Quickstart](quickstart.md)
 first.
 
-## The five examples
+## Mainland China store workflows
+
+| Store | Start here | What to review |
+|---|---|---|
+| Taobao or Tmall | Select the store → New conversation → Find missing images | The missing 3:4 slots by product. Review candidates in Main images before submitting to Qianniu. |
+| Pinduoduo | Select the store → New conversation → Analyze refund reasons; attach an anonymized returns export | Counts and amounts by product, reason and status. The assistant does not issue refunds. |
+| Any store | Select Check inventory and attach inventory and sales reports | Stockouts and replenishment recommendations by SKU. Stock levels are not changed. |
+
+The shortcut fills an editable draft. Nothing is sent until you click Send. Qianniu uploads and publishing are not Pinduoduo capabilities.
+
+## Cross-border and collaboration examples
 
 - [Check the mailbox every day and send what matters to the WeCom group](example-email-wecom.md)
   No more digging through the inbox first thing: mail that needs a reply,
@@ -45,7 +55,7 @@ first.
 
 | Capability | What it does here | Where to set it up | Details |
 |---|---|---|---|
-| One-off tasks | Create one under a store and it runs right away | **Tasks** in the sidebar → select the store → **New Task** | [Tasks](using-tasks.md) |
+| One-off tasks | Create one under a store and it runs right away | Select the store → **New conversation** → type and send | [Tasks](using-tasks.md) |
 | Scheduled tasks | Creates a task on time, every time, from the same frozen plan | **Tasks** in the sidebar → **Scheduled** | [Scheduled Tasks](schedules.md) |
 | Mailboxes | The AI reads, sorts and drafts, per mailbox send permission | **Settings → Email** | [Email integration](email.md) |
 | Chat bots | Posts conclusions and files to a group (out only) | **Settings → Integrations → Chat bots** | [Chat bots](chat-bots.md) |

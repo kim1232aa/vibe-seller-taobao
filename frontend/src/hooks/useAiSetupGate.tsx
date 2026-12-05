@@ -19,18 +19,18 @@ export function useAiSetupGate() {
   const [promptOpen, setPromptOpen] = useState(false)
   const checking = useRef(false)
 
-  /** Open a create form, or the dialog when no AI is set up. */
-  const guardOpen = async (open: () => void) => {
-    if (checking.current) return  // double click while asking
+  const ensureReady = async () => {
+    if (checking.current) return false
     checking.current = true
     try {
-      const r = await fetchAiReadiness()
-      if (r && !r.ready) setPromptOpen(true)
-      else open()
+      const result = await fetchAiReadiness()
+      if (result?.ready === false) setPromptOpen(true)
+      return result?.ready !== false
     } finally {
       checking.current = false
     }
   }
+  const guardOpen = async (open: () => void) => { if (await ensureReady()) open() }
 
   const prompt = promptOpen ? (
     <AiSetupPrompt
@@ -45,5 +45,5 @@ export function useAiSetupGate() {
     />
   ) : null
 
-  return { guardOpen, prompt }
+  return { guardOpen, ensureReady, prompt }
 }

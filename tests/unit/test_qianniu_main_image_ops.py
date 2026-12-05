@@ -108,26 +108,27 @@ def test_unknown_store_names_the_ones_that_exist():
 def test_gen_whole_item_hits_generate_not_retry(monkeypatch):
     code, calls = _run(
         monkeypatch,
-        ['gen', 'item-1', '--method', 'ai', '--style', 'extend'],
+        ['gen', 'item-1'],
         [(200, [STORE]), (200, {'status': 'ai_reviewing'})],
     )
     assert code == 0
     gen = calls[-1]
     assert gen['method'] == 'POST'
     assert gen['path'].endswith('/items/item-1/generate')
-    assert gen['body'] == {'generation_method': 'ai', 'prompt_style': 'extend'}
+    assert gen['body'] == {}
 
 
 def test_gen_with_slots_is_a_retry_of_those_slots(monkeypatch):
     code, calls = _run(
         monkeypatch,
-        ['gen', 'item-1', '--slots', '3,1', '--method', 'ai'],
+        ['gen', 'item-1', '--slots', '3,1,3'],
         [(200, [STORE]), (200, {'status': 'ai_reviewing'})],
     )
     assert code == 0
     gen = calls[-1]
+    assert gen['method'] == 'POST'
     assert gen['path'].endswith('/items/item-1/retry')
-    assert gen['body']['slot_indices'] == [1, 3], 'slots are sorted and deduped'
+    assert gen['body'] == {'slot_indices': [1, 3]}
 
 
 def test_review_sends_model_and_slot_scope(monkeypatch):
@@ -416,10 +417,17 @@ def test_models_lists_come_from_the_server_allow_lists():
     ('command', 'method', 'tail', 'body', 'status'),
     [
         (
-            ['gen', 'item-1', '--ai-mode', 'outpaint'],
+            [
+                'gen',
+                'item-1',
+                '--model',
+                'example-gen',
+                '--prompt-model',
+                'example-brief',
+            ],
             'POST',
             '/items/item-1/generate',
-            {'ai_mode': 'outpaint'},
+            {'ai_model': 'example-gen', 'prompt_model': 'example-brief'},
             200,
         ),
         (

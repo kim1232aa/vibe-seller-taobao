@@ -3,8 +3,8 @@
 <h1 align="center">Vibe Seller</h1>
 
 <p align="center">
-  <b>AI automation framework for cross-border sellers (supports Amazon, Noon, Mercado Libre, Qianniu and more; Ziniao, Yuehulian, Chrome and other browsers). Freely connect any LLM.</b><br/>
-  Runs on macOS, Linux, or Windows (native installer). Local-first — code on your machine, data on your disk. Works with Claude, DeepSeek, GLM, Qwen, Kimi, MiniMax — any Anthropic-compatible provider.
+  <b>Your AI store management assistant. Choose a store, start a conversation and review products, images and video in the workbench.</b><br/>
+  Supports Qianniu, Amazon, Noon and other marketplaces with Chrome, Ziniao or Yuehulian. Run the server on your own Windows, macOS or Linux computer.
 </p>
 
 <p align="center">
@@ -34,12 +34,9 @@
 
 ## What is Vibe Seller?
 
-A local-first **browser-automation framework**. AI agents drive your
-real browser — Ziniao for fingerprint isolation, or plain Chrome —
-through CDP (Chrome's low-level remote-control protocol), the same
-way you'd click through pages yourself. Ad tuning, listing launches, inventory checks, invoicing,
-returns, warehouse setup, logistics lookup — whatever you can do in
-a browser, the agent can do too.
+Vibe Seller is a local **AI store management assistant**. Choose a store in the left sidebar and start a conversation in the main pane. Attach product images or a spreadsheet, or reopen an earlier conversation. Main images, product media and product video each open their own workbench. More tools includes detail images, promotions and price monitoring.
+
+In a Taobao or Tmall store, ask which products need a 3:4 image, then review candidates in Main images. In a Pinduoduo store, attach an anonymized returns export and choose Analyze refund reasons to compare counts and amounts by product. This does not issue refunds or require Qianniu. Amazon and Noon stores keep their own marketplace suggestions.
 
 Each store gets its own agent — **think of it as hiring a different
 ops person for each store**. The Store A agent only sees Store A's
@@ -71,30 +68,15 @@ You and your team open the web UI from any device on the same LAN.
 
 ## Why Vibe Seller?
 
-Compared to existing automation tools, Vibe Seller is built around
-what cross-border sellers actually need and what today's AI models
-can actually do well: AI-driven by design, with built-in Skills,
-per-store isolation, and fully local deployment. Browser control
-runs on [browser-use](https://github.com/browser-use/browser-use)
-instead of blind screenshot-clicking — faster, and far cheaper in
-tokens, than an agent that has to feel out every page from
-scratch.
+Manage several stores on your own computer, with separate operating tasks, media reviews and store notes. A task that needs a seller console uses the store’s browser; analyzing an uploaded spreadsheet does not require another store’s login.
 
-- **Batteries-included, no hand-holding.** Amazon (every marketplace),
-  Noon, and more ship with built-in Skills for the jobs sellers
-  actually do — report / statement export, listing creation & updates,
-  ad tuning. Create a task and the system opens the browser (Ziniao or
-  Chrome) and the agent operates it directly — usually right on the
-  first try, no step-by-step guidance needed.
+- **Marketplace-specific suggestions.** Taobao and Tmall get Qianniu workbenches. Pinduoduo gets refund and inventory analysis. Cross-border stores keep their own listing, reporting and advertising skills.
 - **Native Ziniao control.** CDP, not Playwright on vanilla Chrome,
   not UI-coordinate clicks. Lower risk-control risk, more stable.
 - **Multi-browser by design.** Ziniao, Yuehulian and plain Chrome are
   all first-class backends — pick per store. Downloads, setup and how to
   choose: [Browsers](https://docs.vibe-sellers.com/en/browsers/).
-- **Multi-LLM by design.** Built on top of the Claude Code CLI, so
-  any Anthropic-compatible provider works — Claude, DeepSeek, Kimi,
-  MiniMax, GLM, Qwen. Switch in Settings, no code changes. Your key,
-  your bill.
+- **Choose your AI service.** Settings → AI supports a direct API, Claude Code CLI and Kimi Code CLI. Manage your gateways there and choose the models you want for conversation and image generation.
 - **No SaaS lock-in.** Code on your machine, data on your disk, no
   account required.
 - **Auditable.** Every step, every prompt, every screenshot is logged
@@ -135,9 +117,7 @@ illustrated walkthrough is the [Quickstart](https://docs.vibe-sellers.com/en/qui
    Yuehulian, pick that browser; otherwise pick Chrome. Using Ziniao? Its
    main account has to grant access first; see
    [Ziniao: Prerequisites](https://docs.vibe-sellers.com/en/ziniao/#prerequisites-developer-mode-and-webdriver-login);
-3. **Create a task**: select the store, click **+ New Task**, say what you
-   want in one sentence, e.g. “Export the last 7 days' sales report”, and
-   click **Create & Run**.
+3. **Start a conversation.** Select a store and click **New conversation** in the sidebar. Type “List the main images awaiting review in this store” in the bottom message box and send it. Reopen the thread from the conversation history.
 
 ## What you can do with it
 
@@ -208,20 +188,10 @@ review next week" todo into TickTick. Start at the
 
 ## Platforms
 
-Any marketplace you can work in a browser — Amazon, Noon, Mercado Libre, Qianniu (Taobao /
-Tmall), AliExpress, Shopee, TikTok Shop… **If it runs in a browser, Vibe Seller can work it.**
-At its core it is **an AI agent + the Ziniao browser (or plain Chrome) + built-in tools**: the
-agent opens the store's back office and storefront the way you would — clicking, reading,
-filling in forms, downloading.
-
-Built-in tools for Amazon, Noon, and Qianniu include:
-
-- **Amazon** (every marketplace): built-in Skills for ads, reports, listings, FBA inbound,
-  invoices and product images, plus the [Amazon Ads API](https://docs.vibe-sellers.com/en/ads-api/) connection so ad work
-  goes through the API — faster and steadier;
-- **Noon**: built-in Skills for ads, report exports, listings and FBN;
-- **Qianniu** (Taobao / Tmall): built-in Skills for ads, listings, 3:4 main-image completion,
-  and collection, plus a main-image workbench and a product collection and publishing UI.
+- **Taobao / Tmall**: Qianniu workbenches for 3:4 main images, product media and video, with review and readback. Operating skills cover reporting, traffic and advertising.
+- **Pinduoduo (mainland China)**: review refunds and inventory using anonymized exports, or draft Chinese selling points from product specifications. Authorized apps can query categories and specifications in Open Platforms. Qianniu uploads and automatic refunds are not Pinduoduo features.
+- **Amazon**: advertising, reports, listings, FBA inbound, invoices and images, plus the [Amazon Ads API](https://docs.vibe-sellers.com/en/ads-api/).
+- **Noon**: advertising, report exports, listings and FBN.
 
 Other platforms have no dedicated Skill, and the agent still does back-office and storefront
 work through Ziniao or a plain browser. The first runs may take a few extra tries; the paths

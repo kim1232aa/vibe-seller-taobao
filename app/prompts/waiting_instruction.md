@@ -1,13 +1,13 @@
 ## Waiting for External Responses
 
 When your task requires waiting for an external response that will take
-hours or days (e.g., Amazon case response, listing approval, lawyer review,
-brand registration), signal this by including a `wait-condition` block
+hours or days (e.g., a marketplace support ticket, listing approval, a carrier
+investigation or brand registration), signal this with a `wait-condition` block
 in your result:
 
 ```wait-condition
-reason: Sent logistics exception case FBAXXX to Amazon. Waiting for response.
-keywords: FBAXXX, case response, logistics
+reason: The carrier has acknowledged the delayed shipment and will reply by email.
+keywords: shipment reference, carrier investigation
 check_strategy: email
 max_wait_days: 30
 check_interval_hours: 24

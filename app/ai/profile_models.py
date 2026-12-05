@@ -1,10 +1,4 @@
-"""Discover selectable models for one AI profile.
-
-The Settings picker only had the configured model id and the static
-provider catalog. A custom OpenAI/Anthropic-compatible profile (Magpie,
-for example) exposes its live model list at ``/v1/models``; this module
-reads it server-side so the browser never receives the API key.
-"""
+"""Discover selectable models for one AI profile or gateway."""
 
 from __future__ import annotations
 
@@ -12,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 import httpx
+
+from app.vision_magpie import magpie_is_loopback
 
 _TIMEOUT_S = 10.0
 _MAX_MODELS = 2000
@@ -32,13 +28,14 @@ def _models_url(base_url: str) -> str:
     return f'{base}/v1/models'
 
 
-def _models(payload: Any) -> list[dict[str, str]]:
+def extract_gateway_model_entries(payload: Any) -> list[dict[str, Any]]:
+    """Parse ``/v1/models`` JSON payload keeping modality & display metadata."""
     if not isinstance(payload, Mapping):
         return []
     rows = payload.get('data')
     if not isinstance(rows, list):
         return []
-    models: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in rows:
         if not isinstance(row, Mapping):
@@ -50,12 +47,35 @@ def _models(payload: Any) -> list[dict[str, str]]:
         if model_id in seen:
             continue
         seen.add(model_id)
-        raw_label = row.get('name') or row.get('label') or model_id
-        label = raw_label.strip() if isinstance(raw_label, str) else model_id
-        models.append({'id': model_id, 'label': label or model_id})
-        if len(models) >= _MAX_MODELS:
+        raw_label = (
+            row.get('display_name')
+            or row.get('name')
+            or row.get('label')
+            or model_id
+        )
+        label = (
+            raw_label.strip()
+            if isinstance(raw_label, str) and raw_label.strip()
+            else model_id
+        )
+        modalities = row.get('modalities')
+        entries.append({
+            'id': model_id,
+            'label': label,
+            'modalities': modalities if isinstance(modalities, Mapping) else None,
+            'type': str(row.get('type') or '').strip().lower(),
+            'owned_by': str(row.get('owned_by') or '').strip(),
+        })
+        if len(entries) >= _MAX_MODELS:
             break
-    return models
+    return entries
+
+
+def _models(payload: Any) -> list[dict[str, str]]:
+    return [
+        {'id': entry['id'], 'label': entry['label']}
+        for entry in extract_gateway_model_entries(payload)
+    ]
 
 
 async def list_profile_models(
@@ -81,19 +101,21 @@ async def list_profile_models(
             'KIMI_API_KEY',
         ),
     )
-    if not api_key:
+    is_loopback = magpie_is_loopback(base_url)
+    if not api_key and not is_loopback:
         return {'models': [], 'error': 'no_api_key'}
 
-    headers = {
-        'Accept': 'application/json',
-        'Authorization': f'Bearer {api_key}',
-        'x-api-key': api_key,
-    }
+    headers = {'Accept': 'application/json'}
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+        headers['x-api-key'] = api_key
     if (profile or {}).get('api_format') in ('anthropic', 'auto', None):
         headers['anthropic-version'] = '2023-06-01'
 
     owns_client = client is None
-    active = client or httpx.AsyncClient(timeout=_TIMEOUT_S)
+    active = client or httpx.AsyncClient(
+        timeout=_TIMEOUT_S, trust_env=not is_loopback
+    )
     try:
         response = await active.get(_models_url(base_url), headers=headers)
     except Exception as exc:  # noqa: BLE001 - surfaced as a UI state

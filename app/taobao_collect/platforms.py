@@ -1,4 +1,4 @@
-"""Multi-platform detail parsers (Tmall, 1688, Douyin) and CDP mojibake repair.
+"""Multi-platform parsers (Tmall, 1688, Douyin, JD, Kuaishou) + mojibake repair.
 
 Keeps ``detail.py`` under the 800-line ceiling by housing the shared 47-field
 normalisation, Windows cp936/GBK surrogateescape repair, and platform parsers.
@@ -14,6 +14,8 @@ from app.taobao_collect import (
     detail,
     douyin_capture,
     field_extractors,
+    jd_capture,
+    kuaishou_capture,
     regexes,
 )
 from app.taobao_collect.field_extractors import (
@@ -605,5 +607,85 @@ async def collect_douyin_detail(
         item_id,
         source_url=source_url,
         pack_payload=pack_payload,
+        guard_fn=_guard_html_fallback,
+    )
+
+
+def parse_jd_detail(
+    html_or_data: Any,
+    item_id: str | int | None = None,
+    *,
+    source_url: str | None = None,
+    ware_payload: Any = None,
+    desc_payload: Any = None,
+    comment_payload: Any = None,
+    extra_ssr: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse JD detail from the page's own signed ware XHR, or HTML."""
+    return jd_capture.parse_jd_detail(
+        html_or_data,
+        item_id,
+        source_url=source_url,
+        ware_payload=ware_payload,
+        desc_payload=desc_payload,
+        comment_payload=comment_payload,
+        extra_ssr=extra_ssr,
+        guard_fn=_guard_html_fallback,
+    )
+
+
+async def collect_jd_detail(
+    page_or_html: Any,
+    item_id: str | int | None = None,
+    *,
+    source_url: str | None = None,
+    ware_payload: Any = None,
+) -> dict[str, Any]:
+    """Collect a JD item via live passive XHR capture, URL, or HTML."""
+    return await jd_capture.collect_jd_detail(
+        page_or_html,
+        item_id,
+        source_url=source_url,
+        ware_payload=ware_payload,
+        guard_fn=_guard_html_fallback,
+    )
+
+
+def parse_kuaishou_detail(
+    html_or_data: Any,
+    item_id: str | int | None = None,
+    *,
+    source_url: str | None = None,
+    detail_payload: Any = None,
+    extra_ssr: Mapping[str, Any] | None = None,
+    price_unit: str = 'yuan',
+) -> dict[str, Any]:
+    """Parse KS detail from the page's own componentized XHR, or HTML."""
+    return kuaishou_capture.parse_kuaishou_detail(
+        html_or_data,
+        item_id,
+        source_url=source_url,
+        detail_payload=detail_payload,
+        extra_ssr=extra_ssr,
+        price_unit=price_unit,
+        guard_fn=_guard_html_fallback,
+    )
+
+
+async def collect_kuaishou_detail(
+    page_or_html: Any,
+    item_id: str | int | None = None,
+    *,
+    source_url: str | None = None,
+    detail_payload: Any = None,
+    price_unit: str = 'yuan',
+) -> dict[str, Any]:
+    """Collect a KS item via live passive XHR capture, URL, or HTML."""
+    return await kuaishou_capture.collect_kuaishou_detail(
+        page_or_html,
+        item_id,
+        source_url=source_url,
+        detail_payload=detail_payload,
+        price_unit=price_unit,
         guard_fn=_guard_html_fallback,
     )

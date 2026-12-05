@@ -25,6 +25,7 @@ import re
 
 from sqlalchemy import update
 
+from app.ai.chatgpt_pool_profiles import is_pool_profile
 from app.ai.claude_backend_utils import resolve_claude_binary
 from app.ai.claude_isolation import isolation_settings, setting_sources_flags
 from app.ai.profiles import ProfileManager
@@ -129,8 +130,7 @@ def _parse_title(raw: str) -> str | None:
 
 async def generate_title(text: str, profile_id: str | None) -> str | None:
     """Ask the profile's small model for a title; None on any failure."""
-    if Options.MOCK_CLI.get():
-        # Test runs have no model credits; the placeholder stands.
+    if Options.MOCK_CLI.get() or is_pool_profile(profile_id or ''):
         return None
     env = await asyncio.to_thread(
         ProfileManager.get_env_for_profile, profile_id or 'default'

@@ -10,7 +10,7 @@ import { TasksView, type TasksViewProps } from '../views/TasksView'
 import { MainImageWorkbench } from '../views/MainImageWorkbench'
 import { makeStore } from '../test/factories'
 import { createDraftStore } from '../lib/draftStore'
-import { main34Api } from '../api'
+import { api, main34Api } from '../api'
 import type { CandidateOut, Main34Item, WorkbenchListResponse } from '../types'
 
 // Setup i18n instance for testing
@@ -469,8 +469,7 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
 
     // Must be rendered as "待补图" status badge
     expect(screen.getByTestId('item-status-badge')).toHaveTextContent('待补图')
-    // Must be rendered with "需要人工补图" badge from persisted gate_resolution
-    expect(screen.getByTestId('human-required-badge')).toHaveTextContent('需要人工补图')
+    expect(screen.getByTestId('human-required-badge')).toHaveTextContent('等待商家验证')
 
     // Must NOT render as "已完成"
     expect(screen.getByTestId('item-status-badge')).not.toHaveTextContent('已完成')
@@ -890,6 +889,7 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
       .spyOn(main34Api, 'openChallenge')
       .mockResolvedValue({ opened: false, reason: null })
     const statusSpy = vi.spyOn(main34Api, 'challengeStatus')
+    const browserPostSpy = vi.spyOn(api, 'post')
 
     render(wrap(<MainImageWorkbench store={store} />))
 
@@ -906,6 +906,7 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
 
       expect(openSpy).toHaveBeenCalledWith('tb-9b')
       expect(statusSpy).not.toHaveBeenCalled()
+      expect(browserPostSpy).not.toHaveBeenCalled()
       expect(screen.getByText('当前页面没有验证挑战')).toBeInTheDocument()
       expect(button).toBeEnabled()
     } finally {
@@ -957,7 +958,7 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
     }
   })
 
-  it('the AI prompt style offers three choices and marks the picked one', async () => {
+  it('uses pure AI full-image generation without extend/template controls and refreshes models from gateways', async () => {
     const store = makeStore({ id: 'tb-10', name: 'TB Store 10', platforms: ['taobao'] })
     vi.spyOn(main34Api, 'getItems').mockResolvedValue({
       store_id: 'tb-10',
@@ -975,19 +976,241 @@ describe('Main 3:4 Workbench Frontend (Tab and Core Workflow)', () => {
       },
       items: [],
     })
+    const getAiModelsSpy = vi.spyOn(main34Api, 'getAiModels').mockResolvedValue({
+      generation_models: ['gptfree-pool/gpt-image-2.6'],
+      default_generation_model: 'gptfree-pool/gpt-image-2.6',
+      review_models: ['auto/gemini-4-hydrogen'],
+      default_review_model: 'auto/gemini-4-hydrogen',
+      model_labels: {
+        'gptfree-pool/gpt-image-2.6': 'Magpie / GPT Image 2.6',
+        'auto/gemini-4-hydrogen': 'Magpie / Gemini 4 Hydrogen',
+      },
+    })
 
     render(wrap(<MainImageWorkbench store={store} />))
 
-    fireEvent.change(screen.getByTestId('generation-method-select'), {
-      target: { value: 'ai' },
+    await waitFor(() => expect(getAiModelsSpy).toHaveBeenCalledWith('tb-10', false))
+    expect(screen.queryByTestId('generation-method-select')).toBeNull()
+    expect(screen.queryByTestId('ai-mode-select')).toBeNull()
+    expect(screen.queryByTestId('prompt-style-group')).toBeNull()
+    expect(screen.queryByTestId('prompt-style-auto')).toBeNull()
+
+    expect(await screen.findByRole('option', { name: 'Magpie / GPT Image 2.6' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Magpie / Gemini 4 Hydrogen' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('refresh-models-btn'))
+    await waitFor(() => expect(getAiModelsSpy).toHaveBeenCalledWith('tb-10', true))
+  })
+
+  it('automatically opens slider challenge and polls status when writeback hits security_check_required', async () => {
+    const store = makeStore({ id: 'tb-auto-chal', name: 'TB Auto Challenge', platforms: ['taobao'] })
+    const item: Main34Item = {
+      id: 'm-auto-1',
+      store_id: 'tb-auto-chal',
+      item_id: 'item-auto-1',
+      title: '自动过验证测试外套',
+      source_images: ['https://example.com/coat.jpg'],
+      current_3_4_images: [],
+      status: 'pending_writeback',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: 'cand-auto-1',
+        item_id: 'item-auto-1',
+        task_id: null,
+        image_path: '/tasks/t/coat_3x4.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: { verdict: 'pass', reasons: [] },
+        human_review: { decision: 'approve' },
+        download_url: '/api/stores/tb-auto-chal/main-3-4/candidates/cand-auto-1/download',
+        created_at: new Date().toISOString(),
+      },
+      latest_writeback: null,
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-auto-chal',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_writeback: 1 },
+      items: [item],
+    })
+    vi.spyOn(main34Api, 'getWritebackPlan').mockResolvedValue({ item_id: 'item-auto-1', slots: [] })
+    const writebackSpy = vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      gate: {
+        code: 'security_check_required',
+        resolution: 'human_required',
+        detail: '千牛触发滑块验证',
+      },
+      manual_upload_url: 'https://myseller.taobao.com',
+      writeback: null,
+      item,
+    })
+    const openSpy = vi.spyOn(main34Api, 'openChallenge').mockResolvedValue({ opened: true })
+    const statusSpy = vi
+      .spyOn(main34Api, 'challengeStatus')
+      .mockResolvedValueOnce({ challenged: true, cleared: false })
+      .mockResolvedValueOnce({ challenged: false, cleared: true })
+    const browserPostSpy = vi.spyOn(api, 'post')
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    const writebackBtn = await screen.findByTestId('action-writeback-btn')
+    const captchaBtn = screen.getByRole('button', { name: '过验证' })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(writebackBtn)
+      })
+
+      expect(writebackSpy).toHaveBeenCalledWith('tb-auto-chal', 'item-auto-1', {
+        candidate_id: 'cand-auto-1',
+      })
+      expect(openSpy).toHaveBeenCalledWith('tb-auto-chal')
+      expect(browserPostSpy).not.toHaveBeenCalled()
+      expect(
+        screen.getByText('千牛触发滑块验证 · 已打开验证页，请在浏览器里拖动滑块，我会自动检测结果'),
+      ).toBeInTheDocument()
+      expect(captchaBtn).toBeDisabled()
+      expect(captchaBtn).toHaveTextContent('等待滑块…')
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(statusSpy).toHaveBeenCalledTimes(1)
+      expect(screen.queryByText('验证已通过，可以重试上传')).toBeNull()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(statusSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('验证已通过，可以重试上传')).toBeInTheDocument()
+      expect(captchaBtn).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('falls back to opening store browser without clobbering gate detail when openChallenge does not open or gate is session_unavailable', async () => {
+    const makeItem = (storeId: string, itemId: string, candId: string): Main34Item => ({
+      id: `row-${itemId}`,
+      store_id: storeId,
+      item_id: itemId,
+      title: `回退测试-${itemId}`,
+      source_images: ['https://example.com/a.jpg'],
+      current_3_4_images: [],
+      status: 'pending_writeback',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: {
+        candidate_id: candId,
+        item_id: itemId,
+        task_id: null,
+        image_path: '/tasks/t/a.png',
+        prompt_version: 'v1',
+        model: 'gemini-3.1',
+        reference_images: [],
+        ai_review: { verdict: 'pass', reasons: [] },
+        human_review: { decision: 'approve' },
+        download_url: `/api/stores/${storeId}/main-3-4/candidates/${candId}/download`,
+        created_at: new Date().toISOString(),
+      },
+      latest_writeback: null,
     })
 
-    expect(await screen.findByTestId('prompt-style-extend')).toBeInTheDocument()
-    expect(screen.getByTestId('prompt-style-white')).toBeInTheDocument()
-    expect(screen.getByTestId('prompt-style-scene')).toBeInTheDocument()
+    // Case A: security_check_required but openChallenge returns { opened: false } -> falls back to browser/start
+    const storeA = makeStore({ id: 'tb-fb-a', name: 'TB Fallback A', platforms: ['taobao'] })
+    const itemA = makeItem('tb-fb-a', 'item-fb-a', 'cand-fb-a')
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-fb-a',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_writeback: 1 },
+      items: [itemA],
+    })
+    vi.spyOn(main34Api, 'getWritebackPlan').mockResolvedValue({ item_id: 'item-fb-a', slots: [] })
+    vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      gate: {
+        code: 'security_check_required',
+        resolution: 'human_required',
+        detail: '千牛安全验证需要人工处理',
+      },
+      manual_upload_url: 'https://myseller.taobao.com',
+      writeback: null,
+      item: itemA,
+    })
+    const openSpyA = vi.spyOn(main34Api, 'openChallenge').mockResolvedValue({ opened: false, reason: null })
+    const statusSpyA = vi.spyOn(main34Api, 'challengeStatus')
+    const postSpyA = vi.spyOn(api, 'post').mockResolvedValue({ ok: true })
 
-    fireEvent.click(screen.getByTestId('prompt-style-white'))
-    expect(screen.getByTestId('prompt-style-white').className).toContain('bg-indigo-600')
-    expect(screen.getByTestId('prompt-style-extend').className).not.toContain('bg-indigo-600')
+    const { unmount } = render(wrap(<MainImageWorkbench store={storeA} />))
+    fireEvent.click(await screen.findByTestId('action-writeback-btn'))
+
+    await waitFor(() => {
+      expect(openSpyA).toHaveBeenCalledWith('tb-fb-a')
+      expect(postSpyA).toHaveBeenCalledWith('/api/stores/tb-fb-a/browser/start?open_home=1')
+    })
+    expect(statusSpyA).not.toHaveBeenCalled()
+    const bannerA = screen.getByText('千牛安全验证需要人工处理').closest('div')!
+    expect(bannerA.className).toContain('bg-red-50')
+
+    unmount()
+    vi.restoreAllMocks()
+
+    // Case B: session_unavailable login wall -> skips openChallenge and opens browser directly
+    const storeB = makeStore({ id: 'tb-fb-b', name: 'TB Fallback B', platforms: ['taobao'] })
+    const itemB = makeItem('tb-fb-b', 'item-fb-b', 'cand-fb-b')
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-fb-b',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_writeback: 1 },
+      items: [itemB],
+    })
+    vi.spyOn(main34Api, 'getWritebackPlan').mockResolvedValue({ item_id: 'item-fb-b', slots: [] })
+    vi.spyOn(main34Api, 'writeback').mockResolvedValue({
+      gate_resolution: 'human_required',
+      readback_status: 'not_run',
+      auto_reupload_allowed: true,
+      gate: {
+        code: 'session_unavailable',
+        resolution: 'human_required',
+        detail: '千牛登录已失效，请重新扫码登录',
+      },
+      manual_upload_url: 'https://myseller.taobao.com',
+      writeback: null,
+      item: itemB,
+    })
+    const openSpyB = vi.spyOn(main34Api, 'openChallenge')
+    const postSpyB = vi.spyOn(api, 'post').mockResolvedValue({ ok: true })
+
+    render(wrap(<MainImageWorkbench store={storeB} />))
+    fireEvent.click(await screen.findByTestId('action-writeback-btn'))
+
+    await waitFor(() => {
+      expect(postSpyB).toHaveBeenCalledWith('/api/stores/tb-fb-b/browser/start?open_home=1')
+    })
+    expect(openSpyB).not.toHaveBeenCalled()
+    const bannerB = screen.getByText('千牛登录已失效，请重新扫码登录').closest('div')!
+    expect(bannerB.className).toContain('bg-red-50')
   })
 })

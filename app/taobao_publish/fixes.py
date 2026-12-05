@@ -19,6 +19,10 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.taobao_collect.detail import strip_cdn_suffix
+from app.taobao_publish.category_fallback import (
+    CategoryFallbackConfig,
+    apply_category_fallback,
+)
 from app.taobao_publish.payload_dto import (
     GoodsState,
     serialize_goods_payload,
@@ -95,6 +99,9 @@ class FixConfig(BaseModel):
     )
     taobao_category_map: dict[str | int, str | int | dict[str, Any]] = Field(
         default_factory=dict
+    )
+    category_fallback: CategoryFallbackConfig | None = Field(
+        default=None, alias='categoryFallback'
     )
     outer_id: str | int | None = None
     strip_cdn_suffix: bool = False
@@ -706,6 +713,11 @@ def apply_fix_chain(
         if updated != current:
             applied.append(name)
         current = updated
+    if config.category_fallback is not None:
+        updated = apply_category_fallback(current, config.category_fallback)
+        if updated != current:
+            applied.append('fixCatFallback')
+            current = updated
     return FixChainResult(
         current,
         fixSubmitData(current, config),

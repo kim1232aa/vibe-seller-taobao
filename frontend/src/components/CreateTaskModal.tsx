@@ -1,4 +1,5 @@
-import { useRef, useCallback, useState, type DragEvent } from 'react'
+import { useRef, useCallback, useEffect, useState, type DragEvent } from 'react'
+import { ShellIcon } from './assistant/ShellIcon'
 import { useTranslation } from 'react-i18next'
 import type { PendingFile, Profile, Store } from '../types'
 import { TaskModelPicker, type TaskAISelection, type TaskModelPresets } from './TaskModelPicker'
@@ -6,6 +7,7 @@ import { usePasteFiles } from '../hooks/usePasteFiles'
 import { formatUploadLimit, getMaxUploadSize } from '../uploadLimits'
 import { uuid } from '../uuid'
 import { fileBadge, isPreviewImage } from '../lib/attachmentKind'
+import { operationPreset, promptExamples, storeMarkets } from '../lib/storeMarkets'
 
 const EXT_BY_TYPE: Record<string, string> = {
   'image/png': 'png',
@@ -41,7 +43,10 @@ function dragHasFiles(e: DragEvent): boolean {
   return Array.from(e.dataTransfer?.types ?? []).includes('Files')
 }
 
-interface CreateTaskModalProps {
+export interface CreateTaskModalProps {
+  inline?: boolean
+  beforeSubmit?: () => Promise<boolean>
+  draftKey?: string
   showAllTasks: boolean
   storeName: string | undefined
   selectedStore: Store | null
@@ -56,9 +61,22 @@ interface CreateTaskModalProps {
   onSubmit: (title: string, description: string, files: PendingFile[], platform?: string, country?: string, ai?: TaskAISelection) => Promise<void>
 }
 
-export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit, profiles, defaultProfileId = 'default', modelPresets, initialPrompt = '' }: CreateTaskModalProps) {
+const homeDrafts = new Map<string, string>()
+
+export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClose, onSubmit, profiles, defaultProfileId = 'default', modelPresets, initialPrompt = '', inline = false, beforeSubmit, draftKey }: CreateTaskModalProps) {
   const { t } = useTranslation()
-  const [modalPrompt, setModalPrompt] = useState(initialPrompt)
+  const [modalPrompt, setModalPrompt] = useState(() => initialPrompt || (draftKey && homeDrafts.get(draftKey)) || '')
+  function editPrompt(text: string) {
+    setModalPrompt(text)
+    if (draftKey) { if (text.trim()) homeDrafts.set(draftKey, text); else homeDrafts.delete(draftKey) }
+  }
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const submitting = useRef(false)
+  const previews = useRef(new Set<string>())
+  useEffect(() => {
+    const held = previews.current
+    return () => { held.forEach(url => URL.revokeObjectURL(url)); held.clear() }
+  }, [])
   const [modalFiles, setModalFiles] = useState<PendingFile[]>([])
   const [modalCreating, setModalCreating] = useState(false)
   const [aiDraft, setAiDraft] = useState<TaskAISelection>()
@@ -90,11 +108,12 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
       // Any type is accepted. Name it before staging: `file.name` is
       // what gets uploaded.
       const file = withFilename(original)
+      const preview = isPreviewImage(file.name, file.type) ? URL.createObjectURL(file) : ''
+      if (preview) previews.current.add(preview)
       newPending.push({
         id: uuid(),
         file,
-        // Only raster images get a thumbnail; the rest show a file chip.
-        preview: isPreviewImage(file.name, file.type) ? URL.createObjectURL(file) : '',
+        preview,
         name: file.name,
       })
     }
@@ -105,12 +124,12 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
   // Ctrl/Cmd+V anywhere in the dialog — including right after clicking
   // the drop zone, which leaves focus on `document.body` and so never
   // reaches a React `onPaste`. See `usePasteFiles`.
-  usePasteFiles(addFiles)
+  usePasteFiles(addFiles, !inline)
 
   const removeFile = (id: string) => {
     setModalFiles(prev => {
       const f = prev.find(p => p.id === id)
-      if (f?.preview) URL.revokeObjectURL(f.preview)
+      if (f?.preview) { URL.revokeObjectURL(f.preview); previews.current.delete(f.preview) }
       return prev.filter(p => p.id !== id)
     })
   }
@@ -144,27 +163,60 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
   }
 
   const handleClose = () => {
-    modalFiles.forEach(f => { if (f.preview) URL.revokeObjectURL(f.preview) })
+    previews.current.forEach(url => URL.revokeObjectURL(url))
+    previews.current.clear()
     onClose()
   }
 
   const handleSubmit = async () => {
-    if (!modalPrompt.trim() || modalCreating) return
+    if (!modalPrompt.trim() || submitting.current) return
+    submitting.current = true
     setModalCreating(true)
     setSubmitError('')
     try {
+      if (beforeSubmit && !await beforeSubmit()) return
       await onSubmit(
         '', modalPrompt.trim(), modalFiles, selectedPlatform || undefined,
         selectedCountry || undefined,
         aiDraft ? { ...ai, model: ai.model?.trim() || null } : undefined,
       )
+      if (draftKey) homeDrafts.delete(draftKey)
       handleClose()
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : t('common.error'))
     } finally {
+      submitting.current = false
       setModalCreating(false)
     }
   }
+
+  const markets = storeMarkets(selectedStore)
+  const preset = showAllTasks ? 'general' : operationPreset(selectedStore, selectedPlatform)
+  const exampleKey = preset === 'general' ? 'tasks.promptPlaceholderStore' : `marketPrompts.hints.${preset}`
+  const messageRef = useRef<HTMLTextAreaElement>(null)
+  if (inline) return <form className={`assistant-composer${dragOver ? ' dragging' : ''}`} onSubmit={e => { e.preventDefault(); void handleSubmit() }}
+    onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
+    {selectedStore && !modalPrompt && <fieldset className="assistant-examples"><legend className="sr-only">{t('marketPrompts.examples')}</legend>
+      {promptExamples[preset].map(id => <button type="button" key={id} onClick={() => { editPrompt(t(`marketPrompts.${id}.prompt`)); messageRef.current?.focus() }}>{t(`marketPrompts.${id}.label`)}</button>)}
+    </fieldset>}
+    <textarea ref={messageRef} id="assistant-message" aria-label={t('storeAssistant.prompt')} value={modalPrompt} rows={3}
+      placeholder={t(showAllTasks ? 'storeAssistant.allPlaceholder' : exampleKey)}
+      onChange={e => editPrompt(e.target.value)} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); addFiles(files) } }}
+      onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) { e.preventDefault(); void handleSubmit() } }} />
+    {modalFiles.length > 0 && <ul className="assistant-files">{modalFiles.map(f => <li key={f.id}>{f.preview && <img src={f.preview} alt="" />}<span>{f.name}</span><button type="button" aria-label={`${t('common.delete')} ${f.name}`} onClick={() => removeFile(f.id)}>×</button></li>)}</ul>}
+    {rejected.map((message,i) => <p role="alert" key={i} className="px-4 text-sm text-red-700">{message}</p>)}
+    {submitError && <p role="alert" className="px-4 text-sm text-red-700">{submitError}</p>}
+    {optionsOpen && <div className="assistant-options">
+      {profiles && <TaskModelPicker profiles={profiles} presets={modelPresets} selection={ai} onChange={setAiDraft} disabled={modalCreating} />}
+      {markets.length > 0 && <div className="flex flex-wrap gap-2"><label>{t('stores.platform')} <select value={selectedPlatform} onChange={e => { setSelectedPlatform(e.target.value); setSelectedCountry('') }}><option value="">{t('stores.anyPlatform')}</option>{markets.map(p => <option key={p} value={p}>{t(`settings.platform_${p}`, { defaultValue: p })}</option>)}</select></label>
+        {selectedPlatform && <label>{t('stores.country')} <select value={selectedCountry} onChange={e => setSelectedCountry(e.target.value)}><option value="">{t('stores.anyCountry')}</option>{selectedStore?.platform_countries?.[selectedPlatform]?.map(c => <option key={c}>{c}</option>)}</select></label>}</div>}
+    </div>}
+    <div className="assistant-composer-bar"><label className="assistant-attach" title={t('storeAssistant.attach')}><ShellIcon name="attach" size={17} /><span>{t('storeAssistant.attach')}</span>
+      <input type="file" multiple aria-label={t('storeAssistant.attach')} onChange={e => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }} /></label>
+      <button type="button" className="assistant-model" aria-label={t('storeAssistant.options')} aria-expanded={optionsOpen} title={t('storeAssistant.options')} onClick={() => setOptionsOpen(!optionsOpen)}>{ai.model || profiles?.find(p => p.id === ai.profileId)?.name || t('chat.taskModel')} <ShellIcon name="down" size={13} /></button>
+      <button type="submit" className="assistant-send" aria-label={t('storeAssistant.send')} title={t('storeAssistant.send')} disabled={!modalPrompt.trim() || modalCreating}><ShellIcon name="send" /></button>
+    </div>
+  </form>
 
   return (
     <div
@@ -198,7 +250,7 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
                   void handleSubmit()
                 }
               }}
-              placeholder={showAllTasks ? t('tasks.promptPlaceholderAll') : t('tasks.promptPlaceholderStore')}
+              placeholder={t(showAllTasks ? 'tasks.promptPlaceholderAll' : exampleKey)}
               rows={6}
               className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-y min-h-[8rem]"
               autoFocus
@@ -207,7 +259,7 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
           </div>
           {profiles && <TaskModelPicker profiles={profiles} presets={modelPresets} selection={ai} onChange={setAiDraft} disabled={modalCreating} />}
           {submitError && <p role="alert" className="text-sm text-red-600">{submitError}</p>}
-          {selectedStore && selectedStore.platform_countries && Object.keys(selectedStore.platform_countries).length > 0 && (
+          {selectedStore && markets.length > 0 && (
             <div className="flex gap-3">
               <div className="flex-1">
                 <label className="block text-sm font-medium text-gray-700 mb-1">{t('stores.platform')} <span className="text-gray-400 font-normal">({t('common.optional')})</span></label>
@@ -217,8 +269,8 @@ export function CreateTaskModal({ showAllTasks, storeName, selectedStore, onClos
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
                 >
                   <option value="">{t('stores.anyPlatform')}</option>
-                  {Object.keys(selectedStore.platform_countries).map(p => (
-                    <option key={p} value={p}>{p}</option>
+                  {markets.map(p => (
+                    <option key={p} value={p}>{t(`settings.platform_${p}`, { defaultValue: p })}</option>
                   ))}
                 </select>
               </div>

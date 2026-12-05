@@ -1,30 +1,34 @@
 import { useTranslation } from 'react-i18next'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { main34Api } from '../../api'
-import type { BatchJobItem, CandidateOut, Main34Item, WritebackPlanSlot } from '../../types'
+import type { BatchJobItem, Main34Item, WritebackPlanSlot } from '../../types'
 import { HintTooltip } from './HintTooltip'
+import { ItemSkipAction } from './ItemSkipAction'
 import { WritebackPlanFilesList } from './ManualFallbackBanner'
 import { SlotStrip } from './SlotStrip'
+import { formatSlotBreakdownLines, formatSlotSummaryParts } from './slotCardHelpers'
+import { actionHint, canClearCandidates, localizeReviewReason, reviewProgress, reviewableSlots } from './workbenchGuidance'
 import {
   DEFAULT_MANUAL_UPLOAD_URL,
   computeSlotSummary,
   extractImageUrl,
   getCandidateImageUrl,
   getStatusDescriptionMeta,
+  manualGateKind,
 } from './statusConfig'
-import {
-  applyUploadedCandidateToItem,
-  type LocalPrecheckResult,
-} from './slotUploadHelpers'
+import type { LocalPrecheckResult } from './slotUploadHelpers'
+import { useWorkbenchRowActions } from './useWorkbenchRowActions'
 
 export interface WorkbenchRowProps {
   item: Main34Item
   storeId: string
   writebackPlanSlots?: WritebackPlanSlot[]
+  writebackBlocker?: string
   isChecked: boolean
   onToggleSelect: (id: string) => void
   actionLoading: boolean
   onGenerateOrRetry: (item: Main34Item) => void
+  onSkip?: (item: Main34Item) => void
   onRetrySlot: (
     item: Main34Item,
     slotIndex: number,
@@ -32,14 +36,17 @@ export interface WorkbenchRowProps {
       borrowSourceSlot?: number
       referenceSlots?: number[]
       targetAspect?: '3:4' | '1:1'
+      feedback?: string
     },
   ) => void
   onResetItem: (item: Main34Item) => void
   onOpenTask?: (taskId: string) => void
+  onOpenVideoStudio?: (item: Main34Item) => void
   onViewReason: (item: Main34Item) => void
   onOpenReview: (item: Main34Item, slotIndex?: number) => void
   onOpenLightbox: (item: Main34Item, slotIndex: number) => void
   onWriteback: (item: Main34Item) => void
+  onDirectWriteback?: (item: Main34Item) => void
   onReadback: (item: Main34Item) => void
   onUnlockReadback?: (item: Main34Item) => void
   onViewEvidence: (item: Main34Item) => void
@@ -60,10 +67,12 @@ function BusySpinner() {
 
 // An item may legitimately sit in "generating" while its slots are made
 // one after another, so the reset button waits until no live job could
-// still own it. Must match RESET_MIN_AGE_S on the server, which refuses a
-// reset before this age; keeping them equal means the button appears at
-// the very moment the server starts accepting it.
-export const STUCK_RESET_AFTER_MS = 25 * 60 * 1000
+// still own it. Must equal RESET_MIN_AGE_S on the server
+// (app/routers/main_3_4_stuck.py), which refuses a reset before this age;
+// keeping them equal means the button appears at the very moment the
+// server starts accepting it. The server rounds its derived bound up to
+// whole minutes, so this stays a whole number too.
+export const STUCK_RESET_AFTER_MS = 17 * 60 * 1000
 
 function ResetButton({ onClick, busy }: { onClick: () => void; busy: boolean }) {
   const { t } = useTranslation()
@@ -99,17 +108,21 @@ export function WorkbenchRow({
   item,
   storeId,
   writebackPlanSlots,
+  writebackBlocker,
   isChecked,
   onToggleSelect,
   actionLoading,
   onGenerateOrRetry,
+  onSkip,
   onRetrySlot,
   onResetItem,
   onOpenTask,
+  onOpenVideoStudio,
   onViewReason,
   onOpenReview,
   onOpenLightbox,
   onWriteback,
+  onDirectWriteback,
   onReadback,
   onUnlockReadback,
   onViewEvidence,
@@ -118,16 +131,16 @@ export function WorkbenchRow({
   batchItemProgress,
 }: WorkbenchRowProps) {
   const { t } = useTranslation()
-  const [localOverride, setLocalOverride] = useState<{
-    baseItem: Main34Item
-    value: Main34Item
-  } | null>(null)
-  const effectiveItem =
-    localOverride && localOverride.baseItem === item ? localOverride.value : item
+  const {
+    effectiveItem, isBusy, takingOver, clearError, takeoverError,
+    handleUploadSlot, handleUseLibraryImage, handleWithdrawSlot,
+    handleHumanTakeover, handleClearCandidates, handleSlotHumanReview,
+  } = useWorkbenchRowActions(item, storeId, actionLoading, onItemUpdated)
   const candidate = effectiveItem.latest_candidate || effectiveItem.current_candidate || effectiveItem.candidates?.[0]
   const isHumanRequired = effectiveItem.latest_writeback?.gate_resolution === 'human_required'
   const taskId = candidate?.task_id
-  const isBusy = actionLoading
+  const showTakeover = effectiveItem.status === 'ai_reviewing' &&
+    reviewableSlots(effectiveItem).some(({ candidate }) => candidate.ai_review?.verdict == null)
 
   // A reset is only meaningful for an item nothing is driving any more.
   const nowMinute = useNowEveryMinute()
@@ -154,142 +167,17 @@ export function WorkbenchRow({
 
   const statusMeta = getStatusDescriptionMeta(effectiveItem.status)
   const statusDesc = statusMeta ? t(statusMeta.i18nKey, statusMeta.defaultDesc) : ''
-
-  // Async slot actions (several can be in flight after a multi-file drop)
-  // must build on the newest row, not the snapshot of the render that
-  // started them, or the later result would erase the earlier one.
-  const latestItemRef = useRef(effectiveItem)
-  useEffect(() => {
-    latestItemRef.current = effectiveItem
-  }, [effectiveItem])
-
-  const commitItemUpdate = (updated: Main34Item) => {
-    latestItemRef.current = updated
-    setLocalOverride({ baseItem: item, value: updated })
-    onItemUpdated?.(updated)
-  }
-
-  const handleUploadSlot = async (
-    targetItem: Main34Item,
-    slotIndex: number,
-    file: File,
-    onProgress: (percent: number) => void,
-    options?: { targetAspect?: '1:1' | '3:4'; referenceSlots?: number[] },
-  ): Promise<CandidateOut> => {
-    const uploaded = await main34Api.uploadSlotImage(
-      storeId, targetItem.item_id, slotIndex, file, { ...options, onProgress },
-    )
-    commitItemUpdate(applyUploadedCandidateToItem(latestItemRef.current, slotIndex, uploaded))
-    return uploaded
-  }
-
-  const handleWithdrawSlot = async (
-    targetItem: Main34Item, slotIndex: number, aspect?: '1:1' | '3:4',
-  ) => {
-    const updated = aspect
-      ? await main34Api.withdrawSlotCandidate(storeId, targetItem.item_id, slotIndex, aspect)
-      : await main34Api.withdrawSlotCandidate(storeId, targetItem.item_id, slotIndex)
-    if (updated) commitItemUpdate(updated)
-  }
-
+  const reviewHint = effectiveItem.status === 'pending_human_review' ? reviewProgress(effectiveItem, t).message : ''
+  const statusError = effectiveItem.last_error || clearError || (
+    effectiveItem.status === 'ai_rejected' ? rejectReason
+      : effectiveItem.status === 'readback_failed' ? effectiveItem.latest_writeback?.error : null
+  )
+  const canClear = canClearCandidates(effectiveItem)
   const hasAnyCandidates =
     (effectiveItem.candidates?.length ?? 0) > 0 || !!effectiveItem.latest_candidate
 
-  const handleClearCandidates = async () => {
-    if (!window.confirm(t(
-      'mainImageWorkbench.actions.clearCandidatesConfirm',
-      '确定清空这件商品的全部候选图吗？清空后可重新生成。',
-    ))) return
-    const updated = await main34Api.clearItemCandidates(storeId, effectiveItem.item_id)
-    if (updated) commitItemUpdate(updated)
-  }
-
-  const handleSlotHumanReview = (decision: 'approve' | 'reject') =>
-    async (_targetItem: Main34Item, candidateId: string, _slotIndex: number, note?: string) => {
-      const updated = await main34Api.submitHumanReview(storeId, latestItemRef.current.item_id, {
-        decision,
-        note: note || undefined,
-        candidate_id: candidateId,
-        candidate_ids: [candidateId],
-      })
-      if (updated) commitItemUpdate(updated)
-    }
-
-  const slotBreakdownLines = slots.map(s => {
-    if (s.state === 'filled_on_qianniu') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotQianniuFilled', '千牛已有')}`
-    }
-    if (s.state === 'unverified') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotUnverified', '已填 · 规格待确认')}`
-    }
-    if (s.state === 'no_source') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotNoSource', '无原图')}`
-    }
-    if (s.state === 'empty') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotEmptyShort', '空位')}`
-    }
-    if (s.humanDecision === 'approve') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotApproved', '已确认')}`
-    }
-    if (s.humanDecision === 'reject') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotRejected', '已退回')}${s.humanNote ? ` (${s.humanNote})` : ''}`
-    }
-    if (s.aiVerdict === 'pass') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiPassedPrefix', 'AI：通过')}`
-    }
-    if (s.aiVerdict === 'reject') {
-      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotAiReject', 'AI驳回')}${s.aiReasons.length ? ` (${s.aiReasons.join(', ')})` : ''}`
-    }
-    return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiNeedsHumanPrefix', 'AI：需要人工检查')}`
-  })
-
-  const slotSummaryParts: string[] = [
-    t('mainImageWorkbench.table.slotSummaryFilled', {
-      filled: summary.covered,
-      total: summary.total,
-      defaultValue: `已补 ${summary.covered}/${summary.total} 格`,
-    }),
-  ]
-  if (summary.aiPassedCount > 0) {
-    slotSummaryParts.push(
-      t('mainImageWorkbench.table.slotSummaryAiPass', {
-        count: summary.aiPassedCount,
-        defaultValue: `AI 通过 ${summary.aiPassedCount}`,
-      }),
-    )
-  }
-  if (summary.aiNeedsHumanCount > 0) {
-    slotSummaryParts.push(
-      t('mainImageWorkbench.table.slotSummaryNeedsHuman', {
-        count: summary.aiNeedsHumanCount,
-        defaultValue: `需人工 ${summary.aiNeedsHumanCount}`,
-      }),
-    )
-  }
-  if (summary.aiRejectedCount > 0) {
-    slotSummaryParts.push(
-      t('mainImageWorkbench.table.slotSummaryAiReject', {
-        count: summary.aiRejectedCount,
-        defaultValue: `AI 驳回 ${summary.aiRejectedCount}`,
-      }),
-    )
-  }
-  if (summary.humanRejectedCount > 0) {
-    slotSummaryParts.push(
-      t('mainImageWorkbench.table.slotSummaryHumanReject', {
-        count: summary.humanRejectedCount,
-        defaultValue: `已退回 ${summary.humanRejectedCount}`,
-      }),
-    )
-  }
-  if (summary.approvedCount > 0) {
-    slotSummaryParts.push(
-      t('mainImageWorkbench.table.slotSummaryApproved', {
-        count: summary.approvedCount,
-        defaultValue: `已确认 ${summary.approvedCount}`,
-      }),
-    )
-  }
+  const slotBreakdownLines = formatSlotBreakdownLines(slots, t)
+  const slotSummaryParts = formatSlotSummaryParts(summary, t)
 
   const renderStatusPill = () => {
     switch (effectiveItem.status) {
@@ -327,14 +215,17 @@ export function WorkbenchRow({
   }
 
   const renderStatusCell = () => {
-    const hasSpecificDetail =
-      (effectiveItem.status === 'ai_rejected' && !!rejectReason) ||
-      effectiveItem.status === 'pending_human_review' ||
-      (effectiveItem.status === 'readback_failed' && !!(effectiveItem.last_error || effectiveItem.latest_writeback?.error))
+    const hasSpecificDetail = Boolean(statusError || reviewHint)
 
     return (
       <div className="flex flex-col gap-1 items-start min-w-0">
         <div className="flex flex-col gap-0.5 items-start">
+          {effectiveItem.video_status === 'missing' && (
+            <span data-testid="item-video-status" className="px-2 py-0.5 rounded text-xs font-medium bg-amber-50 text-amber-800 whitespace-nowrap">缺视频</span>
+          )}
+          {effectiveItem.video_status === 'present' && (
+            <span data-testid="item-video-status" className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-50 text-emerald-800 whitespace-nowrap">已有视频</span>
+          )}
           <HintTooltip
             text={statusDesc}
             showTriggerIcon={!!statusDesc}
@@ -344,7 +235,7 @@ export function WorkbenchRow({
           </HintTooltip>
           {effectiveItem.status === 'pending_writeback' && isHumanRequired && (
             <span data-testid="human-required-badge" className="px-1.5 py-0.5 rounded text-[10px] bg-red-100 text-red-700 font-normal">
-              {t('mainImageWorkbench.honest.humanRequiredTitle', '需要人工补图')}
+              {t(`mainImageWorkbench.honest.gate.${manualGateKind(effectiveItem.latest_writeback?.gate_code)}`)}
             </span>
           )}
         </div>
@@ -389,16 +280,13 @@ export function WorkbenchRow({
           </div>
         )}
 
-        {effectiveItem.status === 'ai_rejected' && rejectReason && (
-          <div className="text-[11px] text-rose-600 line-clamp-2">
-            {t('mainImageWorkbench.table.reasonPrefix', '原因：')}{rejectReason}
+        {statusError && (
+          <div data-testid="item-status-error" className="text-[11px] text-rose-700 break-words">
+            {t(effectiveItem.status === 'readback_failed' ? 'mainImageWorkbench.table.evidencePrefix' : 'mainImageWorkbench.table.reasonPrefix')}{localizeReviewReason(statusError, t)}
           </div>
         )}
-        {effectiveItem.status === 'readback_failed' && (effectiveItem.last_error || effectiveItem.latest_writeback?.error) && (
-          <div className="text-[11px] text-red-600 line-clamp-2">
-            {t('mainImageWorkbench.table.evidencePrefix', '证据：')}{effectiveItem.last_error || effectiveItem.latest_writeback?.error}
-          </div>
-        )}
+        {reviewHint && <p className="text-[11px] text-purple-800 break-words">{reviewHint}</p>}
+        {effectiveItem.status === 'readback_failed' && <p className="text-[11px] text-red-700">{actionHint(effectiveItem, t)}</p>}
         {!hasSpecificDetail && statusDesc && (
           <div data-testid="item-status-desc" className="text-[11px] text-gray-500 leading-snug line-clamp-2">
             {statusDesc}
@@ -412,6 +300,30 @@ export function WorkbenchRow({
     const legacyCandUrl = getCandidateImageUrl(candidate)
     return (
       <div className="flex items-center gap-1.5 flex-wrap">
+        {onDirectWriteback && (
+          <button
+            type="button"
+            onClick={() => onDirectWriteback(effectiveItem)}
+            disabled={isBusy}
+            aria-busy={isBusy}
+            className="min-h-6 rounded border border-orange-600 px-2.5 py-1 text-xs font-medium text-orange-800 hover:bg-orange-50 disabled:opacity-50 whitespace-nowrap"
+          >
+            {t('mainImageWorkbench.directWriteback.rowAction')}
+          </button>
+        )}
+        {onOpenVideoStudio && (
+          <button
+            type="button"
+            onClick={() => onOpenVideoStudio(effectiveItem)}
+            data-testid="item-video-button"
+            disabled={isBusy}
+            aria-busy={isBusy}
+            title={t('mainImageWorkbench.actions.videoHandoffHint', '沿用这件商品已确认的 3:4 主图；有视频项目时继续制作')}
+            className="px-2.5 py-1 text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-300 rounded hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap"
+          >
+            {t('mainImageWorkbench.actions.openVideoStudio', '建视频')}
+          </button>
+        )}
         {(effectiveItem.status === 'missing_3_4' || effectiveItem.status === 'unscanned') && (
           <button
             type="button"
@@ -439,7 +351,11 @@ export function WorkbenchRow({
             ) : (
               <span className="text-xs text-blue-600 animate-pulse whitespace-nowrap">{t('mainImageWorkbench.status.generating', '生成中')}</span>
             )}
-            {showReset && <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} />}
+            {showReset ? <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} /> : (
+              <p className="basis-full text-[11px] text-gray-600">{t('mainImageWorkbench.guidance.resetWait', {
+                minutes: Math.max(1, Math.ceil((STUCK_RESET_AFTER_MS - Math.max(stuckMs, 0)) / 60_000)) || STUCK_RESET_AFTER_MS / 60_000,
+              })}</p>
+            )}
           </div>
         )}
 
@@ -449,7 +365,23 @@ export function WorkbenchRow({
               <span className="animate-spin inline-block">⟳</span>
               {t('mainImageWorkbench.status.ai_reviewing', 'AI 审核中')}
             </span>
-            {showReset && <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} />}
+            {showTakeover && (
+              <button
+                type="button"
+                onClick={() => void handleHumanTakeover()}
+                disabled={isBusy}
+                aria-busy={takingOver}
+                className="px-2.5 py-1 text-xs font-medium bg-purple-600 text-white rounded hover:bg-purple-700 disabled:opacity-50 whitespace-nowrap"
+              >
+                {t(takingOver ? 'mainImageWorkbench.actions.takingOver' : 'mainImageWorkbench.actions.humanTakeover')}
+              </button>
+            )}
+            {takeoverError && <p role="alert" className="basis-full text-[11px] text-rose-700">{takeoverError}</p>}
+            {showReset ? <ResetButton onClick={() => onResetItem(effectiveItem)} busy={isBusy} /> : !showTakeover && (
+              <p className="basis-full text-[11px] text-gray-600">{t('mainImageWorkbench.guidance.resetWait', {
+                minutes: Math.max(1, Math.ceil((STUCK_RESET_AFTER_MS - Math.max(stuckMs, 0)) / 60_000)) || STUCK_RESET_AFTER_MS / 60_000,
+              })}</p>
+            )}
           </div>
         )}
 
@@ -461,6 +393,14 @@ export function WorkbenchRow({
               className="px-2.5 py-1 text-xs font-medium bg-rose-50 text-rose-700 rounded border border-rose-200 hover:bg-rose-100 whitespace-nowrap"
             >
               {t('mainImageWorkbench.actions.viewReason', '查看原因')}
+            </button>
+            <button
+              type="button"
+              data-testid="action-review-btn"
+              onClick={() => onOpenReview(effectiveItem)}
+              className="px-2.5 py-1 text-xs font-medium bg-purple-600 text-white rounded hover:bg-purple-700 whitespace-nowrap"
+            >
+              {t('mainImageWorkbench.actions.review', '去看图')}
             </button>
             <button
               type="button"
@@ -506,7 +446,7 @@ export function WorkbenchRow({
                 type="button"
                 data-testid="action-writeback-btn"
                 onClick={() => onWriteback(effectiveItem)}
-                disabled={isBusy}
+                disabled={isBusy || Boolean(writebackBlocker)}
                 aria-busy={isBusy}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
               >
@@ -545,6 +485,7 @@ export function WorkbenchRow({
                 </a>
               </div>
             )}
+            {writebackBlocker && <p className="text-[11px] text-amber-800">{writebackBlocker}</p>}
             <WritebackPlanFilesList item={effectiveItem} planSlots={writebackPlanSlots} />
           </div>
         )}
@@ -652,17 +593,21 @@ export function WorkbenchRow({
           </button>
         )}
 
+        <ItemSkipAction item={effectiveItem} busy={isBusy} onSkip={onSkip} onResume={onGenerateOrRetry} />
         {hasAnyCandidates && (
           <button
             type="button"
             data-testid="action-clear-candidates-btn"
-            onClick={handleClearCandidates}
-            disabled={isBusy}
+            onClick={() => void handleClearCandidates(canClear)}
+            disabled={isBusy || !canClear}
             className="px-2.5 py-1 text-xs font-medium bg-rose-50 text-rose-700 rounded border border-rose-200 hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap"
           >
             {t('mainImageWorkbench.actions.clearCandidates', '清空候选图')}
           </button>
         )}
+        {hasAnyCandidates && !canClear && <p className="basis-full text-[11px] text-amber-800">
+          {t(`mainImageWorkbench.guidance.clearWhen.${effectiveItem.status}`, { defaultValue: actionHint(effectiveItem, t) })}
+        </p>}
       </div>
     )
   }
@@ -745,16 +690,11 @@ export function WorkbenchRow({
       {/* 3. 1:1 Main Images (5 square horizontal slots) */}
       <td className="py-2.5 px-2 align-middle">
         <SlotStrip
-          variant="1-1"
-          item={effectiveItem}
-          slots={slots}
-          busy={isBusy}
-          onOpenLightbox={onOpenLightbox}
-          onRetrySlot={onRetrySlot}
-          onGenerateSlot={onRetrySlot}
-          onUploadSlot={handleUploadSlot}
-          onWithdrawSlot={handleWithdrawSlot}
+          variant="1-1" item={effectiveItem} slots={slots} busy={isBusy}
+          onOpenLightbox={onOpenLightbox} onRetrySlot={onRetrySlot} onGenerateSlot={onRetrySlot}
+          onUploadSlot={handleUploadSlot} onWithdrawSlot={handleWithdrawSlot}
           onApproveSlot={handleSlotHumanReview('approve')}
+          onOverrideSlot={handleSlotHumanReview('override')}
           onRejectSlot={handleSlotHumanReview('reject')}
           precheckFile={precheckFile}
         />
@@ -763,16 +703,12 @@ export function WorkbenchRow({
       {/* 4. 3:4 Main Images (5 vertical 3:4 horizontal slots) */}
       <td className="py-2.5 px-2 align-middle">
         <SlotStrip
-          variant="3-4"
-          item={effectiveItem}
-          slots={slots}
-          busy={isBusy}
-          onOpenLightbox={onOpenLightbox}
-          onRetrySlot={onRetrySlot}
-          onGenerateSlot={onRetrySlot}
-          onUploadSlot={handleUploadSlot}
-          onWithdrawSlot={handleWithdrawSlot}
+          variant="3-4" item={effectiveItem} slots={slots} busy={isBusy}
+          onOpenLightbox={onOpenLightbox} onRetrySlot={onRetrySlot} onGenerateSlot={onRetrySlot}
+          onUploadSlot={handleUploadSlot} onWithdrawSlot={handleWithdrawSlot}
+          onUseLibraryImage={handleUseLibraryImage}
           onApproveSlot={handleSlotHumanReview('approve')}
+          onOverrideSlot={handleSlotHumanReview('override')}
           onRejectSlot={handleSlotHumanReview('reject')}
           precheckFile={precheckFile}
         />

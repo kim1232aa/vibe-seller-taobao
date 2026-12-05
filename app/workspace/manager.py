@@ -344,7 +344,7 @@ class WorkspaceManager(SkillsMixin):
                             continue
                         rel = f.relative_to(self.root)
                         files.append({
-                            'path': str(rel),
+                            'path': rel.as_posix(),
                             'name': f.name,
                             'size': stat.st_size,
                         })
@@ -361,7 +361,7 @@ class WorkspaceManager(SkillsMixin):
                                 pass
                 return {
                     'slug': skill_path.name,
-                    'path': str(skill_path.relative_to(self.root)),
+                    'path': skill_path.relative_to(self.root).as_posix(),
                     'files': files,
                     'file_count': len(files),
                     'description': description,
@@ -407,7 +407,7 @@ class WorkspaceManager(SkillsMixin):
                     continue
                 rel = f.relative_to(self.root)
                 entry = {
-                    'path': str(rel),
+                    'path': rel.as_posix(),
                     'name': f.name,
                     'size': stat.st_size,
                 }
@@ -458,7 +458,7 @@ class WorkspaceManager(SkillsMixin):
             scaffold_store_profile, self.root, slug, name, backend
         )
         await self._auto_commit(f'Create store profile: {name}')
-        return str(store_dir.relative_to(self.root))
+        return store_dir.relative_to(self.root).as_posix()
 
     def _get_repo(self) -> gitlib.Repo:
         """Get or create GitPython Repo for the workspace."""
@@ -706,7 +706,7 @@ def reset_task_runtime_state(task_id: str) -> None:
        retry inherits them too unless we delete the store here. Claude Code
        keeps it at ``$CLAUDE_CONFIG_DIR|~/.claude / tasks/<task-list-id>/``.
     3. Claude Code's project transcripts, keyed by the workspace CWD
-       (each ``/`` and ``.`` → ``-``), under ``.../projects/<cwd>/``.
+       (see ``_claude_project_dir``).
     """
     task_dir = VIBE_SELLER_DIR / 'tasks' / task_id
     try:
@@ -720,8 +720,7 @@ def reset_task_runtime_state(task_id: str) -> None:
     shutil.rmtree(
         claude_home / 'tasks' / f'vibe-{task_id[:8]}', ignore_errors=True
     )
-    cwd_key = str(task_dir).replace('/', '-').replace('.', '-')
-    shutil.rmtree(claude_home / 'projects' / cwd_key, ignore_errors=True)
+    shutil.rmtree(_claude_project_dir(task_dir), ignore_errors=True)
 
 
 # A background shell command's launch marker in the transcript (the same
@@ -736,18 +735,25 @@ _BG_START_RE = re.compile(
 _TASK_NOTIFY_ID_RE = re.compile(r'<task-id>([\w-]+)</task-id>')
 
 
-def _session_transcript_path(task_id: str, session_id: str) -> Path:
-    """Where Claude Code stores this session's transcript.
+def _claude_project_dir(task_dir: Path) -> Path:
+    """Where Claude Code keeps the transcripts of a CWD.
 
-    Keyed by the workspace CWD (each ``/`` and ``.`` → ``-``), matching
-    ``reset_task_runtime_state``.
+    The dir is named after the path with every non-alphanumeric turned
+    into ``-``, so the name is never itself a path: a half-converted
+    Windows path stays absolute and would name the task workspace.
     """
-    task_dir = VIBE_SELLER_DIR / 'tasks' / task_id
     claude_home = Path(
         os.environ.get('CLAUDE_CONFIG_DIR') or (Path.home() / '.claude')
     )
-    cwd_key = str(task_dir).replace('/', '-').replace('.', '-')
-    return claude_home / 'projects' / cwd_key / f'{session_id}.jsonl'
+    return (
+        claude_home / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(task_dir))
+    )
+
+
+def _session_transcript_path(task_id: str, session_id: str) -> Path:
+    """Where Claude Code stores this session's transcript."""
+    task_dir = VIBE_SELLER_DIR / 'tasks' / task_id
+    return _claude_project_dir(task_dir) / f'{session_id}.jsonl'
 
 
 def session_has_orphaned_bg_task(task_id: str, session_id: str | None) -> bool:

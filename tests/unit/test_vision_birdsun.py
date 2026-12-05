@@ -66,7 +66,7 @@ async def test_multipart_edit_sends_verified_size_and_reference(tmp_path):
     call = client.calls[0]
     assert call['url'] == 'https://birdsun.example/v1/images/edits'
     assert call['data']['model'] == 'gpt-image-2.5-sunburst'
-    assert call['data']['size'] == '768x1024'
+    assert call['data']['size'] == '1440x1920'
     assert call['data']['n'] == '1'
     assert call['files']['image'][0] == 'ref.jpg'
     assert call['files']['image'][1] == b'jpeg-bytes'
@@ -87,8 +87,17 @@ async def test_generations_without_reference_uses_json_and_1_1_size():
     assert out
     call = client.calls[0]
     assert call['url'].endswith('/images/generations')
-    assert call['json']['size'] == '1024x1024'
+    assert call['json']['size'] == '1440x1440'
     assert call['json']['response_format'] == 'b64_json'
+
+
+def test_birdsun_size_respects_gpt_image_1_fallback():
+    assert vision_birdsun.birdsun_size('3:4') == '1440x1920'
+    assert vision_birdsun.birdsun_size('1:1') == '1440x1440'
+    assert (
+        vision_birdsun.birdsun_size('1:1', model='gpt-image-1') == '1024x1024'
+    )
+    assert vision_birdsun.birdsun_size('3:4', model='gpt-image-1') == 'auto'
 
 
 async def test_rejected_key_fails_over_to_the_next_key(tmp_path):

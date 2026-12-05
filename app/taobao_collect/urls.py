@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import json
 import re
 from typing import Any, Literal
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import ParseResult, parse_qs, unquote, urlparse
 
 Platform = Literal['taobao', 'tmall', '1688', 'douyin']
 
@@ -54,6 +54,21 @@ _ITEM_HOST_PARTS = (
 
 class ItemUrlError(ValueError):
     """The pasted text is not a link this collector can resolve."""
+
+
+def public_web_host(parsed: ParseResult) -> str:
+    ports = {'http': 80, 'https': 443}
+    try:
+        if (
+            parsed.scheme in ports
+            and parsed.username is None and parsed.password is None
+            and parsed.port in (None, ports[parsed.scheme])
+            and '\\' not in parsed.netloc
+        ):
+            return parsed.hostname or ''
+    except ValueError:
+        pass
+    return ''
 
 
 @dataclass(frozen=True)

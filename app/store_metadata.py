@@ -7,7 +7,7 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.browser.manager import store_slug as _store_slug
+from app.browser.manager import atomic_write_json, store_slug
 from app.models.store import Store
 from app.models.task import Task
 from app.workspace.manager import workspace_manager
@@ -15,90 +15,111 @@ from app.workspace.manager import workspace_manager
 logger = logging.getLogger(__name__)
 
 
-def _record_platform(meta_path: Path, platform: str, country: str) -> None:
-    """Add one platform/country to a store's metadata.json."""
+class _LoopLocalLock:
+    """An asyncio.Lock per running loop: a module-level Lock binds to the
+    first loop that contends for it and then fails on any other loop."""
+
+    def __init__(self) -> None:
+        self._locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            for old in [k for k in self._locks if k.is_closed()]:
+                del self._locks[old]
+            lock = self._locks[loop] = asyncio.Lock()
+        return lock
+
+    async def __aenter__(self) -> None:
+        await self._lock().acquire()
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._lock().release()
+
+
+store_write_lock = _LoopLocalLock()
+
+
+def store_metadata_path(slug: str) -> Path:
+    return workspace_manager.root / 'stores' / slug / 'metadata.json'
+
+
+def read_store_metadata(path: Path) -> dict:
     try:
-        data = json.loads(meta_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict) or not isinstance(
-        data.get('platforms'), dict
-    ):
-        data = {'platforms': {}}
-    countries = data['platforms'].setdefault(platform, [])
-    if country and country not in countries:
-        countries.append(country)
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError('metadata.json must contain an object')
+    return data
+
+
+def save_market_edit(path: Path, platforms: dict[str, list[str]]) -> dict:
+    previous = read_store_metadata(path)
+    atomic_write_json(path, {**previous, 'platforms': platforms})
+    return previous
+
+
+def _merge_learned_markets(
+    path: Path,
+    stored: dict[str, list[str]],
+    task_market: tuple[str, str] | None,
+) -> dict[str, list[str]]:
+    data = read_store_metadata(path)
+    if not data and not task_market:
+        return stored
+    learned = data.get('platforms', {})
+    if not isinstance(learned, dict):
+        raise ValueError('metadata.json platforms must contain an object')
+
+    merged = dict(stored)
+    for raw_platform, countries in list(learned.items())[:50]:
+        platform = raw_platform.strip().lower()
+        if not platform or not isinstance(countries, list):
+            continue
+        sites = {
+            c.strip().upper()
+            for c in countries[:100]
+            if isinstance(c, str) and c.strip()
+        }
+        merged[platform] = sorted(set(merged.get(platform, [])) | sites)
+    if task_market and task_market[0]:
+        platform, country = task_market
+        sites = set(merged.get(platform, []))
+        if country:
+            sites.add(country)
+        merged[platform] = sorted(sites)
+    if learned != merged:
+        atomic_write_json(path, {**data, 'platforms': merged})
+    return merged
 
 
 async def sync_store_metadata(
     store_id: str, db: AsyncSession, task_id: str | None = None
 ):
-    """Keep the store's platform list current after a task.
-
-    The server owns ``metadata.json``: the task's own platform/country
-    is recorded here, then the file is merged into
-    ``Store.platform_countries``. Agents never write it -- that duty once
-    kept a trivial task running minutes past its answer.
-    """
-    try:
-        store = await db.get(Store, store_id)
-        if not store:
-            return
-        slug = _store_slug(store.name, store.id)
-        meta_path = workspace_manager.root / 'stores' / slug / 'metadata.json'
-        task = await db.get(Task, task_id) if task_id else None
-        if task is not None and task.platform:
-            await asyncio.to_thread(
-                _record_platform,
-                meta_path,
-                task.platform.strip().lower(),
-                (task.country or '').strip().upper(),
+    """Merge the server's observed marketplace into the saved store map."""
+    async with store_write_lock:
+        try:
+            store = await db.get(Store, store_id)
+            if not store:
+                return
+            path = store_metadata_path(store_slug(store.name, store.id))
+            task = await db.get(Task, task_id) if task_id else None
+            task_market = None
+            if task is not None and task.platform:
+                task_market = (
+                    task.platform.strip().lower(),
+                    (task.country or '').strip().upper(),
+                )
+            stored = json.loads(store.platform_countries or '{}')
+            merged = await asyncio.to_thread(
+                _merge_learned_markets, path, stored, task_market
             )
-        if not meta_path.exists():
-            return
-        raw = await asyncio.to_thread(meta_path.read_text, encoding='utf-8')
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            logger.warning('metadata.json not a dict for %s', slug)
-            return
-        file_platforms = data.get('platforms', {})
-        if not isinstance(file_platforms, dict):
+            if merged != stored:
+                store.platform_countries = json.dumps(merged)
+                await db.commit()
+        except Exception as e:
             logger.warning(
-                'metadata.json platforms not a dict for %s',
-                slug,
+                'Metadata sync failed for store %s: %s', store_id, e
             )
-            return
-
-        # Sanitize + merge
-        existing = (
-            json.loads(store.platform_countries)
-            if store.platform_countries
-            else {}
-        )
-        count = 0
-        for platform, countries in file_platforms.items():
-            if not isinstance(countries, list):
-                continue
-            p = platform.strip().lower()
-            if not p or count >= 50:
-                break
-            cs = []
-            for c in countries:
-                if isinstance(c, str):
-                    cv = c.strip().upper()
-                    if cv and len(cs) < 100:
-                        cs.append(cv)
-            existing.setdefault(p, [])
-            existing[p] = sorted(set(existing[p]) | set(cs))
-            count += 1
-
-        store.platform_countries = json.dumps(existing)
-        await db.commit()
-    except Exception as e:
-        logger.warning(
-            'Metadata sync failed for store %s: %s',
-            store_id,
-            e,
-        )

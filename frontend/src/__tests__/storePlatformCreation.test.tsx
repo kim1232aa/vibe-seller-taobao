@@ -55,6 +55,15 @@ describe('StoreForm platform switching', () => {
     })
   })
 
+  it('can add a Pinduoduo CN shop without changing an existing overseas market', () => {
+    const save = vi.fn()
+    render(<I18nextProvider i18n={i18nZh}><StoreForm mode="edit" initialValues={{ ...amazonStore, countries: ['JP'], platform_countries: { amazon: ['JP'] } }} onSubmit={save} onCancel={() => {}} /></I18nextProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '拼多多' }))
+    expect(screen.getByRole('button', { name: '拼多多', pressed: true })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(save.mock.calls[0][0]).toMatchObject({ platforms: ['amazon', 'pdd'], countries: ['JP', 'CN'], platform_countries: { amazon: ['JP'], pdd: ['CN'] } })
+  })
+
   it('defaults new stores to taobao while keeping amazon and noon selectable', () => {
     const onSubmit = vi.fn()
     render(

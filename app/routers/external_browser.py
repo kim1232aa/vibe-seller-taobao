@@ -18,7 +18,7 @@ from app.browser.external_cdp import (
     ExternalCdpProbeResult,
     OwnershipInspector,
     build_external_cdp_meta,
-    is_taobao_store,
+    is_external_cdp_store,
     probe_external_cdp,
     sanitize_external_cdp_meta,
     store_managed_profile_dir,
@@ -79,14 +79,14 @@ async def _require_store(db: AsyncSession, store_id: str) -> Store:
     return store
 
 
-async def _require_taobao_store(db: AsyncSession, store_id: str) -> Store:
+async def _require_supported_store(db: AsyncSession, store_id: str) -> Store:
     store = await _require_store(db, store_id)
-    if not is_taobao_store(store):
+    if not is_external_cdp_store(store):
         raise HTTPException(
             status_code=400,
             detail=(
                 'External CDP browser attachment is only supported for '
-                'taobao or tmall stores'
+                'taobao, tmall, or pdd stores'
             ),
         )
     return store
@@ -193,7 +193,7 @@ async def probe_store_external_browser(
 ):
     """Read-only probe of a local 127.0.0.1 CDP port without saving."""
     _refuse_ai_bot(user)
-    store = await _require_taobao_store(db, store_id)
+    store = await _require_supported_store(db, store_id)
     target_port = (
         body.cdp_port if body.cdp_port is not None else store.external_cdp_port
     )
@@ -273,10 +273,10 @@ async def bind_store_external_browser(
         get_ownership_inspector
     ),
 ):
-    """Bind a local 127.0.0.1 CDP port to a Taobao/Tmall store."""
+    """Bind a local 127.0.0.1 CDP port to a supported store."""
     _refuse_ai_bot(user)
     async with _EXTERNAL_BIND_LOCK:
-        store = await _require_taobao_store(db, store_id)
+        store = await _require_supported_store(db, store_id)
         clean_host, clean_port = _validate_target(body.cdp_port, body.host)
         await _refuse_binding_conflicts(db, store, clean_port, manager)
 

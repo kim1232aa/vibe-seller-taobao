@@ -17,6 +17,7 @@ exit status, and assert what the wrapper *did* at each step.
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 import pytest
@@ -34,7 +35,7 @@ TIMEOUT_RC = 142
 
 
 @pytest.fixture
-def wedged(tmp_path):
+def wedged(tmp_path, posix_bash):
     """A generated wrapper whose browser-use always times out.
 
     Only two things are substituted: the line that execs the real
@@ -52,7 +53,7 @@ def wedged(tmp_path):
     # above it insist on a reachable CDP proxy and a valid API token, and
     # standing those up would test the auto-start arm instead of this one.
     # The text under test is copied verbatim from the shipped wrapper.
-    full = generated.read_text()
+    full = generated.read_text(encoding='utf-8')
     marker = '_vs_wedge_file='
     assert marker in full, 'recovery ladder not found in the wrapper'
     ladder = full[full.index(marker) :]
@@ -62,17 +63,20 @@ def wedged(tmp_path):
     # The stub records every recovery lever the wrapper pulls, so a test
     # asserts on actions rather than on log wording.
     log = tmp_path / 'calls.log'
+    log_target = shlex.quote(log.as_posix())
     ladder = re.sub(
         r"perl -e 'alarm shift.*",
         # A subshell, so the status lands in ``$?`` the way the alarm's
         # would instead of exiting the script.
-        f'( echo "run" >> {log}; exit "${{STUB_RC:-{TIMEOUT_RC}}}" )',
+        lambda _: (
+            f'( echo "run" >> {log_target}; exit "${{STUB_RC:-{TIMEOUT_RC}}}" )'
+        ),
         ladder,
         count=1,
     )
     ladder = ladder.replace(
         'BU_NAME="$SESSION" "$REAL_BU" --reload >/dev/null 2>&1 || true',
-        f'echo "reload" >> {log}',
+        f'echo "reload" >> {log_target}',
     )
     # The ladder must not reach for the shared browser at all.
     assert 'force=1' not in ladder, (
@@ -83,10 +87,12 @@ def wedged(tmp_path):
     script = tmp_path / 'ladder.sh'
     script.write_text(
         'set -euo pipefail\n'
-        f'export BH_RUNTIME_DIR="{runtime}"\n'
+        f'export BH_RUNTIME_DIR={shlex.quote(runtime.as_posix())}\n'
         'SESSION="acme-deadbeef"\n'
         'REAL_BU="/nonexistent"\n'
-        'PASSTHROUGH=()\n' + ladder
+        'PASSTHROUGH=()\n' + ladder,
+        encoding='utf-8',
+        newline='\n',
     )
     script.chmod(0o755)
 
@@ -95,7 +101,7 @@ def wedged(tmp_path):
         for key in ('BU_NAME', 'BU_CDP_WS', 'BU_CDP_URL', 'BU_AUTOSPAWN'):
             env.pop(key, None)
         proc = subprocess.run(
-            ['bash', str(script)],
+            [posix_bash, str(script)],
             capture_output=True,
             text=True,
             env=env,

@@ -585,7 +585,7 @@ Core settings in `config.py`:
 | `VIBE_MAIN_3_4_BATCH_CONCURRENCY` | `5` | Shared limit on active batch item workers. Each batch starts at most five workers. |
 | `VIBE_MAIN_3_4_GEN_CONCURRENCY` | `25` | Shared limit on concurrent Magpie workbench generation calls. |
 | `VIBE_MAIN_3_4_REVIEW_CONCURRENCY` | `8` | Shared limit on concurrent Magpie workbench review calls. |
-| `MAGPIE_REVIEW_MODEL` | `vision.json` `review_model`, then the built-in default | Workbench review model when no explicit model is selected. `review_model` in the file is not a field of `PUT /api/vision/config`. |
+| `MAGPIE_REVIEW_MODEL` | `vision.json` `review_model`, then the built-in default | Workbench review model when no explicit model is selected. `review_model` in the file is not a field of `PUT /api/vision/config`; below both comes the default of the editable review list (`PUT /api/vision/workbench-models`). |
 
 The concurrency limits accept positive integers. The browser idle threshold
 (`VIBE_BROWSER_IDLE_S`) is documented in [Browser Management](browser.md).

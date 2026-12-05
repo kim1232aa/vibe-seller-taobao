@@ -23,6 +23,7 @@ Run:
   .venv/bin/python -m pytest --e2e tests/e2e/test_vision_image_ui.py
 """
 
+import re
 import threading
 import time
 
@@ -111,12 +112,18 @@ def test_vision_settings_panel_saves_key(authenticated_page):
     # Open Settings, then the AI tab (via stable testids, locale-agnostic).
     page.locator('[data-testid="nav-settings"]').click()
     page.locator('[data-testid="settings-tab-aiAgent"]').click()
-    panel = page.locator('[data-testid="vision-panel"]')
+    panel = page.locator('[data-testid="unified-gateways-panel"]')
     panel.wait_for(timeout=10000)
-    page.locator('[data-testid="vision-key-input"]').fill('sk-e2e-test-4242')
-    page.locator('[data-testid="vision-key-save"]').click()
-    status = page.locator('[data-testid="vision-key-status"]')
-    expect(status).to_contain_text('4242', timeout=10000)
+    key_input = page.locator('[data-testid="unified-magpie-key"]')
+    key_input.fill('sk-e2e-test-4242')
+    page.locator('[data-testid="unified-gateways-save"]').click()
+    expect(
+        page.locator('[data-testid="unified-gateways-notice"]')
+    ).to_be_visible(timeout=10000)
+    # The saved key comes back masked in the placeholder's last-4 hint.
+    expect(key_input).to_have_attribute(
+        'placeholder', re.compile('4242'), timeout=10000
+    )
 
 
 def test_confirm_card_edit_and_inline_image(authenticated_page):

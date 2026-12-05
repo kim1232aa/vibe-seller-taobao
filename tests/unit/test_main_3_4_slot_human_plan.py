@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 from pathlib import Path
 
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import vision
 from app.auth import create_token
 from app.config import AI_BOT_ROLE, AI_BOT_USER_ID
 from app.main_3_4 import repository as repo
@@ -41,6 +45,31 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _stub_pure_ai_generation(monkeypatch):
+    async def _stub_brief(*_args, **_kwargs) -> str:
+        return (
+            'Recompose the product photo into a full-bleed 3:4 main image '
+            'while keeping the product and all existing copy intact.'
+        )
+
+    async def _stub_gen(**kwargs) -> bytes:
+        aspect = kwargs.get('aspect_ratio', '3:4')
+        w, h = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+        img = Image.new('RGB', (w, h), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([w // 5, h // 5, 4 * w // 5, 4 * h // 5], fill=(45, 110, 190))
+        draw.rectangle([w // 4, 4 * h // 5 + 20, 3 * w // 4, h - 40], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
+    monkeypatch.setattr(vision, 'generate_image', _stub_gen)
 
 
 @pytest.mark.parametrize(
@@ -234,7 +263,7 @@ async def test_per_slot_human_confirm_missing_slots_prompt_and_writeback_plan(
     assert [s['source_image_url'] for s in p2['slots']] == urls[2:]
     for entry in p2['slots']:
         slot = entry['slot_index']
-        assert entry['filename'] == f'1_{ITEM_1}_{slot}.jpg'
+        assert entry['filename'] == f'1_{ITEM_1}_{slot}_ai.jpg'
         assert await asyncio.to_thread(Path(entry['image_path']).is_file)
         assert entry['download_url'].endswith(
             f'/candidates/{entry["candidate_id"]}/download'
@@ -316,7 +345,7 @@ async def test_partial_human_reject_and_targeted_retry_by_slot_indices_and_candi
     assert by_slot[2]['human_review']['decision'] == 'reject'
     assert by_slot[3]['human_review']['decision'] == 'approve'
 
-    # Targeted /retry with slot_indices=[2] redoes ONLY slot 2 (and switches method).
+    # Targeted /retry with slot_indices=[2] redoes ONLY slot 2 via pure AI.
     fetcher.called_urls.clear()
     with dep_overrides(
         get_source_fetcher=lambda: fetcher,
@@ -334,7 +363,11 @@ async def test_partial_human_reject_and_targeted_retry_by_slot_indices_and_candi
         assert after_ret[3]['candidate_id'] == cands[3]['candidate_id']
         assert after_ret[3]['human_review']['decision'] == 'approve'
         assert after_ret[2]['candidate_id'] != cands[2]['candidate_id']
-        assert 'extend:blurred_cover' in after_ret[2]['generation_note']
+        assert after_ret[2]['generation_method'] == 'ai'
+        note = json.loads(after_ret[2]['generation_note'])
+        assert note['generation_method'] == 'ai'
+        assert note['ai_mode'] == 'full_image'
+        assert note['prompt_style'] == 'auto'
 
         # Re-review only touches slot 2; then human confirms slot 2 -> pending_writeback!
         ar2 = await authenticated_client.post(

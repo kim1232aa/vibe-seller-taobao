@@ -1020,7 +1020,9 @@ records may predate image receipts.
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/vision/config` | Read masked key status and model catalogs for kie.ai and Magpie, plus `magpie_base_url` and `default_provider`. |
-| PUT | `/api/vision/config` | Admin-only update of `kie_api_key`, `magpie_api_key`, `magpie_base_url` (HTTPS), and `default_provider` (`kie` or `magpie`). Omitted fields stay unchanged; returns the configuration summary without raw keys. |
+| PUT | `/api/vision/config` | Admin-only update of `kie_api_key`, `magpie_api_key`, `magpie_base_url` (http or https), `default_provider` (`kie` or `magpie`), the Birdsun / Nano Banana gateway keys and HTTPS URLs, `image_providers` (admin-added gateways, each `{id, name, base_url, api_key}`), and `clear_secrets`. Omitted fields stay unchanged; returns the configuration summary without raw keys. |
+| GET | `/api/vision/workbench-models` | The 3:4 workbench's generation and review model lists (with defaults, built-ins and `customized`). |
+| PUT | `/api/vision/workbench-models` | Admin-only: replace either list, set a default, or reset to the built-ins. Refuses ids with no callable route and ids measured unusable. |
 | POST | `/api/tasks/{id}/image/generate` | MCP-tool entry; confirm-gated generation |
 | POST | `/api/tasks/{id}/image/confirm` | Resolve a pending image request (confirm/edit/cancel) |
 | GET | `/api/tasks/{id}/image/pending` | Recover a still-pending confirm card (for clients that connect after `image_request` fired) |

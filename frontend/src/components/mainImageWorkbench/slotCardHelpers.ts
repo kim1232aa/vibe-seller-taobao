@@ -1,5 +1,11 @@
 import type { TFunction } from 'i18next'
-import { hasCandidateRisk, type ResolvedSlot } from './statusConfig'
+import {
+  formatGenerationNoteSummary,
+  hasCandidateRisk,
+  type ResolvedSlot,
+  type SlotSummary,
+} from './statusConfig'
+import { hasHumanTakeover, localizeReviewReason, needsAiReview } from './workbenchGuidance'
 
 export function renderSlotBadgeText(
   slot: ResolvedSlot,
@@ -136,7 +142,101 @@ export function slotTooltipText(
   }
   if (rejectReason) parts.push(`#${slot.slotIndex}: ${rejectReason}`)
   if (hasCandidateRisk(slot.candidate?.risk) && slot.candidate?.generation_note) {
-    parts.push(slot.candidate.generation_note)
+    const summary = formatGenerationNoteSummary(slot.candidate.generation_note)
+    if (summary) parts.push(summary)
   }
   return parts.join(' · ')
+}
+
+export function formatSlotBreakdownLines(
+  slots: ResolvedSlot[],
+  t: TFunction<'translation'>,
+): string[] {
+  return slots.map(s => {
+    if (s.state === 'filled_on_qianniu') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotQianniuFilled', '千牛已有')}`
+    }
+    if (s.state === 'unverified') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotUnverified', '已填 · 规格待确认')}`
+    }
+    if (s.state === 'no_source') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotNoSource', '无原图')}`
+    }
+    if (s.state === 'empty') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotEmptyShort', '空位')}`
+    }
+    if (s.humanDecision === 'approve') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotApproved', '已确认')}`
+    }
+    if (s.humanDecision === 'reject') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotRejected', '已退回')}${s.humanNote ? ` (${s.humanNote})` : ''}`
+    }
+    if (s.aiVerdict === 'pass') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiPassedPrefix', 'AI：通过')}`
+    }
+    if (s.aiVerdict === 'reject') {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.table.slotAiReject', 'AI驳回')}${s.aiReasons.length ? ` (${localizeReviewReason(s.aiReasons.join(', '), t)})` : ''}`
+    }
+    if (s.candidate && needsAiReview(s.candidate)) {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.guidance.aiReviewMissingTitle')}`
+    }
+    if (s.candidate && hasHumanTakeover(s.candidate)) {
+      return `#${s.slotIndex}: ${t('mainImageWorkbench.guidance.humanTookOver')}`
+    }
+    return `#${s.slotIndex}: ${t('mainImageWorkbench.table.aiNeedsHumanPrefix', 'AI：需要人工检查')}`
+  })
+}
+
+export function formatSlotSummaryParts(
+  summary: SlotSummary,
+  t: TFunction<'translation'>,
+): string[] {
+  const parts: string[] = [
+    t('mainImageWorkbench.table.slotSummaryFilled', {
+      filled: summary.covered,
+      total: summary.total,
+      defaultValue: `已补 ${summary.covered}/${summary.total} 格`,
+    }),
+  ]
+  if (summary.aiPassedCount > 0) {
+    parts.push(
+      t('mainImageWorkbench.table.slotSummaryAiPass', {
+        count: summary.aiPassedCount,
+        defaultValue: `AI 通过 ${summary.aiPassedCount}`,
+      }),
+    )
+  }
+  if (summary.aiNeedsHumanCount > 0) {
+    parts.push(
+      t('mainImageWorkbench.table.slotSummaryNeedsHuman', {
+        count: summary.aiNeedsHumanCount,
+        defaultValue: `需人工 ${summary.aiNeedsHumanCount}`,
+      }),
+    )
+  }
+  if (summary.aiRejectedCount > 0) {
+    parts.push(
+      t('mainImageWorkbench.table.slotSummaryAiReject', {
+        count: summary.aiRejectedCount,
+        defaultValue: `AI 驳回 ${summary.aiRejectedCount}`,
+      }),
+    )
+  }
+  if (summary.humanRejectedCount > 0) {
+    parts.push(
+      t('mainImageWorkbench.table.slotSummaryHumanReject', {
+        count: summary.humanRejectedCount,
+        defaultValue: `已退回 ${summary.humanRejectedCount}`,
+      }),
+    )
+  }
+  if (summary.approvedCount > 0) {
+    parts.push(
+      t('mainImageWorkbench.table.slotSummaryApproved', {
+        count: summary.approvedCount,
+        defaultValue: `已确认 ${summary.approvedCount}`,
+      }),
+    )
+  }
+  return parts
 }

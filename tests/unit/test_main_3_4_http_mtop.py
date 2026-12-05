@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from app.main_3_4 import http_mtop
 from app.main_3_4.http_mtop import (
     MtopErrorKind,
     browser_client_headers,
@@ -194,3 +195,103 @@ async def test_call_mtop_refreshes_expired_token_when_set_cookie_present():
     assert len(calls) == 2
     assert cookies['_m_h5_tk'] == 'fresh_1700000000000'
     assert cookies['_m_h5_tk_enc'] == 'fresh-enc'
+
+
+PUNISH_PATH = '/h5/_____tmd_____/punish?x5secdata=fixture&step=2'
+PUNISH_URL = 'https://h5api.m.taobao.com' + PUNISH_PATH
+
+
+@pytest.mark.parametrize(
+    'wire',
+    [
+        httpx.Response(302, headers={'location': PUNISH_PATH}),
+        httpx.Response(200, json={'data': {'url': PUNISH_PATH}}),
+        httpx.Response(200, json={'url': PUNISH_URL}),
+        httpx.Response(200, text=f'<iframe src="{PUNISH_URL}"></iframe>'),
+    ],
+    ids=['location', 'data-url', 'url', 'html'],
+)
+def test_mtop_challenge_retains_response_url(wire):
+    result = http_mtop.classify_mtop_response(wire)
+    assert result.error_kind is MtopErrorKind.HUMAN_REQUIRED
+    assert result.punish_url == PUNISH_URL
+    assert PUNISH_URL not in result.error
+
+
+async def test_call_mtop_with_missing_token_never_posts():
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: pytest.fail('Signed calls must not bootstrap')
+        )
+    ) as client:
+        result = await call_mtop(
+            'mtop.example', '1.0', {}, {'cookie2': 'fixture'}, client=client
+        )
+    assert result.error_kind is MtopErrorKind.MISSING_SESSION_COOKIE
+
+
+@pytest.mark.parametrize('login_cookie', [None, 'bad;value', 'fixture'])
+async def test_mtop_bootstrap_sends_only_an_unsigned_read_only_probe(
+    login_cookie,
+):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert request.url.host == 'h5api.m.taobao.com'
+        assert request.url.path == (
+            '/h5/mtop.taobao.sell.pc.manage.async/1.0/'
+        )
+        assert 'sign' not in request.url.params
+        assert request.headers['cookie'] == 'cookie2=fixture'
+        data = http_mtop.parse_jsonp_or_json(request.url.params['data'])
+        assert 'optType=queryTabNum' in data['url']
+        return httpx.Response(
+            200,
+            headers=[
+                ('set-cookie', '_m_h5_tk=fresh_1700000000000; Path=/'),
+                ('set-cookie', '_m_h5_tk_enc=fresh-enc; Path=/'),
+            ],
+            json={'ret': ['FAIL_SYS_TOKEN_EMPTY::令牌为空']},
+        )
+
+    cookies = {'cookie2': login_cookie} if login_cookie is not None else {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), follow_redirects=True
+    ) as client:
+        await http_mtop.bootstrap_mtop_tokens(cookies, client=client)
+        await http_mtop.bootstrap_mtop_tokens(cookies, client=client)
+    if login_cookie == 'fixture':
+        assert len(calls) == 1
+        assert cookies == {
+            'cookie2': 'fixture',
+            '_m_h5_tk': 'fresh_1700000000000',
+            '_m_h5_tk_enc': 'fresh-enc',
+        }
+    else:
+        assert not calls
+        assert '_m_h5_tk' not in cookies
+
+
+async def test_mtop_bootstrap_neither_follows_redirects_nor_saves_half_pair():
+    calls = []
+
+    def respond(request):
+        calls.append(request.url)
+        return httpx.Response(
+            302,
+            headers={
+                'location': PUNISH_URL,
+                'set-cookie': '_m_h5_tk=fresh_1700000000000; Path=/',
+            },
+        )
+
+    cookies = {'cookie2': 'fixture'}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), follow_redirects=True
+    ) as client:
+        result = await http_mtop.bootstrap_mtop_tokens(cookies, client=client)
+    assert len(calls) == 1
+    assert cookies == {'cookie2': 'fixture'}
+    assert result.error_kind is MtopErrorKind.HUMAN_REQUIRED
+    assert result.punish_url == PUNISH_URL

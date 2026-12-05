@@ -34,6 +34,16 @@ def _decide(monkeypatch, reaches):
     monkeypatch.setattr(sp, 'reaches', reaches)
 
 
+def _as_spelled(name):
+    return name.upper() if os.name == 'nt' else name  # Windows folds case
+
+
+def _assert_only_lowercase(env, value):
+    assert env[_as_spelled('https_proxy')] == value
+    if os.name != 'nt':  # there the two spellings are one variable
+        assert 'HTTPS_PROXY' not in env
+
+
 def _proxy_vars(env):
     return {k: env[k] for k in sp.PROXY_VARS if k in env}
 
@@ -58,8 +68,7 @@ def test_exported_proxy_wins_over_the_os_proxy(monkeypatch):
     monkeypatch.setenv('https_proxy', 'http://mine:3128')
     _os_proxy(monkeypatch, {'https': 'sys:1'})
     assert sp.proxy_env() == {}
-    assert sp.download_env()['https_proxy'] == 'http://mine:3128'
-    assert 'HTTPS_PROXY' not in sp.download_env()
+    _assert_only_lowercase(sp.download_env(), 'http://mine:3128')
 
 
 def test_no_proxy_anywhere_changes_nothing():
@@ -113,8 +122,7 @@ def test_a_live_exported_proxy_is_kept_as_set(monkeypatch):
     _os_proxy(monkeypatch, {'https': 'sys:1'})
     _decide(monkeypatch, lambda url, proxy: proxy == 'http://mine:3128')
     env = sp.checked_download_env((sp.GITHUB,))
-    assert env['https_proxy'] == 'http://mine:3128'
-    assert 'HTTPS_PROXY' not in env
+    _assert_only_lowercase(env, 'http://mine:3128')
 
 
 def test_a_dead_export_falls_back_to_a_live_os_proxy(monkeypatch):
@@ -167,7 +175,7 @@ def test_a_socks_proxy_is_trusted_unprobed(monkeypatch):
         raise AssertionError('probed a socks proxy')
 
     _decide(monkeypatch, boom)
-    assert sp.checked_download_env((sp.GITHUB,))['all_proxy'] == (
+    assert sp.checked_download_env((sp.GITHUB,))[_as_spelled('all_proxy')] == (
         'socks5://127.0.0.1:7891'
     )
 

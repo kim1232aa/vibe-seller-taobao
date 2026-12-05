@@ -131,16 +131,16 @@ export function StoresPanel({ stores, loadStores, emailAccounts, loadEmailAccoun
                       ? 'bg-indigo-100 text-indigo-700'
                       : 'bg-indigo-100 text-indigo-700'
                   }`}>
-                    {store.browser_backend === 'chrome' ? 'Chrome' : t('tasks.ziniao')}
+                    {store.browser_backend === 'chrome' ? 'Chrome' : store.browser_backend === 'yuehulian' ? t('tasks.yuehulian') : t('tasks.ziniao')}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-3 text-xs text-gray-500">
                   {store.platform_countries && Object.keys(store.platform_countries).length > 0 ? (
                     <span>
-                      {Object.entries(store.platform_countries).map(([p, cs]) => `${p}: ${cs.join(', ')}`).join(' | ')}
+                      {Object.entries(store.platform_countries).map(([p, cs]) => `${t(`settings.platform_${p}`, { defaultValue: p })}: ${cs.join(', ')}`).join(' | ')}
                     </span>
                   ) : store.platforms && store.platforms.length > 0 ? (
-                    <span>{store.platforms.join(', ')}</span>
+                    <span>{store.platforms.map(p => t(`settings.platform_${p}`, { defaultValue: p })).join(', ')}</span>
                   ) : (
                     <span className="text-gray-400 italic">{t('stores.noPlatformsLearned')}</span>
                   )}

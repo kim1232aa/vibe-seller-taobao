@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+import json
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
@@ -15,6 +16,8 @@ from app.database import get_db
 from app.main_3_4 import repository as repo
 from app.main_3_4.ai_generator import extract_generation_request_kwargs
 from app.main_3_4.ai_orchestration import (
+    extract_slot_feedback_from_candidates,
+    extract_slot_previous_prompts,
     merge_retry_generation_kwargs,
     resolve_candidate_generation_method,
     run_orchestrator_with_ai,
@@ -44,6 +47,7 @@ from app.main_3_4.schemas import (
 )
 from app.main_3_4.slot_state import (
     can_approve_candidate,
+    candidate_ai_verdict,
     candidate_human_decision,
     compute_human_review_item_outcome,
     missing_unfilled_slots_for_resume,
@@ -53,6 +57,7 @@ from app.main_3_4.slot_state import (
     select_active_candidates_by_slot,
     select_primary_candidate,
 )
+from app.main_3_4.slot_state_candidates import candidate_human_takeover
 from app.main_3_4.slot_utils import (
     build_human_review_record,
     candidate_reference_slots,
@@ -101,11 +106,12 @@ from app.routers.main_3_4_action_helpers import (
     merge_retry_plan as _merge_retry_plan,
     resolve_retry_target_slots as _resolve_retry_target_slots,
 )
+from app.routers.main_3_4_video_status import apply_scanned_video_status
 
 actions_router = APIRouter()
 
 
-def _refuse_task_agent(user: User) -> None:
+async def _human_review_operator(user: User = Depends(get_current_user)) -> User:
     if user.role == AI_BOT_ROLE:
         raise HTTPException(
             status_code=403,
@@ -114,6 +120,7 @@ def _refuse_task_agent(user: User) -> None:
                 'a 3:4 candidate image'
             ),
         )
+    return user
 
 
 async def _call_orchestrator(
@@ -227,16 +234,21 @@ async def trigger_scan(
     manager: Any = Depends(get_browser_manager),
 ):
     """Scan Qianniu inventory progressively via MTOP or CDP fallback."""
-    return await execute_store_scan(
+    manager = _unwrap_dep(manager, get_browser_manager)
+    scan = await execute_store_scan(
         db,
         store_id,
         body,
         scan_driver=scan_driver,
         mtop_transport=_unwrap_dep(mtop_transport, get_mtop_scan_transport),
-        manager=_unwrap_dep(manager, get_browser_manager),
+        manager=manager,
         cookies_resolver=resolve_managed_mtop_cookies,
         error_formatter=format_scan_error_detail,
     )
+    if body.items or not scan.ok or not scan.items:
+        return scan
+    store = await repo.require_taobao_store(db, store_id)
+    return await apply_scanned_video_status(db, store, manager, scan)
 
 
 @actions_router.post(
@@ -313,6 +325,19 @@ async def start_item_generation(
                 else None
             )
         if slot_opts is not None:
+            gen_kwargs = extract_generation_request_kwargs(body)
+            slot_feedback = extract_slot_feedback_from_candidates(
+                all_cands,
+                explicit_feedback=getattr(body, 'feedback', None),
+                target_aspect=slot_opts.get('target_aspect'),
+            )
+            if slot_feedback:
+                gen_kwargs['slot_feedback'] = slot_feedback
+            slot_prev_prompts = extract_slot_previous_prompts(
+                all_cands, target_aspect=slot_opts.get('target_aspect')
+            )
+            if slot_prev_prompts:
+                gen_kwargs['slot_previous_prompts'] = slot_prev_prompts
             return await _run_generation_step(
                 db,
                 store_id,
@@ -325,7 +350,7 @@ async def start_item_generation(
                 allow_retry=False,
                 automatic=False,
                 slot_opts=slot_opts,
-                generation_kwargs=extract_generation_request_kwargs(body),
+                generation_kwargs=gen_kwargs,
             )
     raise HTTPException(
         status_code=409,
@@ -471,12 +496,20 @@ async def trigger_ai_review(
     reviewer = reviewer_for_model(reviewer, body.review_model)
     all_cands = await repo.list_candidates(db, item.id)
     active = select_active_candidates_by_slot(all_cands)
+    human_owned = {
+        cand.candidate_id for cand in active
+        if candidate_ai_verdict(cand) is None and candidate_human_takeover(cand)
+    }
+    ai_targets = [cand for cand in active if cand.candidate_id not in human_owned]
 
     scoped = bool(body.candidate_id or body.slot_indices)
     if body.candidate_id:
-        to_review = [await repo.target_candidate(db, item, body.candidate_id)]
+        candidate = await repo.target_candidate(db, item, body.candidate_id)
+        if candidate.candidate_id in human_owned:
+            raise HTTPException(409, 'This candidate is awaiting human review')
+        to_review = [candidate]
     else:
-        to_review = review_targets(active, body.slot_indices)
+        to_review = review_targets(ai_targets, body.slot_indices)
 
     snap = repo.snapshot_from_records(item, to_review[0])
     try:
@@ -526,7 +559,7 @@ async def trigger_ai_review(
 
     review_entries, verdicts, rejected_cands, has_unreviewed = (
         collect_active_ai_review_summary(
-            active or to_review, fresh_results, repo.parse_json_dict
+            ai_targets or to_review, fresh_results, repo.parse_json_dict
         )
     )
 
@@ -619,7 +652,9 @@ async def retry_item_generation(
         slot_opts['reference_slots'] = list(body.reference_slots)
     if resolved_aspect is not None:
         slot_opts['target_aspect'] = resolved_aspect
-    gen_kwargs = merge_retry_generation_kwargs(body, all_cands)
+    gen_kwargs = merge_retry_generation_kwargs(
+        body, all_cands, target_aspect=resolved_aspect
+    )
     if resolved_aspect is not None:
         gen_kwargs['target_aspect'] = resolved_aspect
     if body.reference_slots is not None:
@@ -670,16 +705,13 @@ async def skip_item(
     '/items/{item_id}/human-review', response_model=WorkbenchItemOut
 )
 async def record_human_review(
-    store_id: str,
-    item_id: str,
+    request: Request,
     body: HumanReviewRequest,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(_human_review_operator),
+    item: Main34Item = Depends(claim_workbench_item),
 ):
     """Record explicit per-slot human approval or rejection (never writes)."""
-    _refuse_task_agent(user)
-    await repo.require_taobao_store(db, store_id)
-    item = await repo.find_item(db, store_id, item_id)
 
     targeted: list[Main34Candidate] = []
     if body.candidate_ids is not None:
@@ -703,9 +735,14 @@ async def record_human_review(
     eligible = reviewable_candidates(sources, occupancy, active)
     if any(c not in eligible for c in targeted):
         raise HTTPException(409, '候选图已被替换或该比例的格位已有图片，请刷新后核对。')
+    takeovers = {c.candidate_id: candidate_human_takeover(c) for c in targeted}
     for cand in targeted:
         if body.decision == 'approve' and not can_approve_candidate(cand):
             raise HTTPException(409, '请先完成这张候选图的 AI 审核，已驳回的图需重做。')
+        if takeovers[cand.candidate_id] and getattr(
+            request.state, 'auth_via', ''
+        ) not in ('session', 'no_auth'):
+            raise HTTPException(403, 'Takeover review requires a human web session')
         try:
             apply_human_review(
                 repo.snapshot_from_records(item, cand),
@@ -719,7 +756,11 @@ async def record_human_review(
         body.decision, note, body.checklist, user.id, now
     )
     for cand in targeted:
-        cand.human_review = payload
+        takeover = takeovers[cand.candidate_id]
+        cand.human_review = (
+            json.dumps({**json.loads(payload), 'takeover': takeover}, ensure_ascii=False)
+            if takeover else payload
+        )
     item.status, item.last_error = compute_human_review_item_outcome(
         body.decision, note, sources, occupancy, eligible
     )

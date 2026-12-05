@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+import io
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy import select
 
+from app import vision
 from app.main_3_4 import orchestrator, wiring
 from app.main_3_4.review import (
     AIReviewVerdict as AV,
@@ -36,6 +39,31 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _stub_pure_ai_generation(monkeypatch):
+    async def _stub_brief(*_args, **_kwargs) -> str:
+        return (
+            'Recompose the product photo into a full-bleed 3:4 main image '
+            'while keeping the product and all existing copy intact.'
+        )
+
+    async def _stub_gen(**kwargs) -> bytes:
+        aspect = kwargs.get('aspect_ratio', '3:4')
+        w, h = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+        img = Image.new('RGB', (w, h), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([w // 5, h // 5, 4 * w // 5, 4 * h // 5], fill=(45, 110, 190))
+        draw.rectangle([w // 4, 4 * h // 5 + 20, 3 * w // 4, h - 40], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
+    monkeypatch.setattr(vision, 'generate_image', _stub_gen)
 
 
 @pytest.mark.parametrize('review_body', [{}, {'auto_retry': True}])
@@ -140,8 +168,10 @@ async def test_ai_reject_auto_retry_passes_allow_retry_to_injected_orchestrator(
 
     async def _spy_orchestrate(db, store_id, item_id, **kwargs):
         calls.append({'store_id': store_id, 'item_id': item_id, **kwargs})
+        sig = inspect.signature(orchestrator.generate_candidates_for_item)
+        supported = {k: v for k, v in kwargs.items() if k in sig.parameters}
         return await orchestrator.generate_candidates_for_item(
-            db, store_id, item_id, **kwargs
+            db, store_id, item_id, **supported
         )
 
     with dep_overrides(
@@ -248,8 +278,10 @@ async def test_vision_reviewer_wiring_and_none_fallback_keeps_needs_human(
     assert built._api_key is None
     assert built._base_url is None
 
-    # Non-https base falls back safely to None.
-    monkeypatch.setenv('MAGPIE_BASE_URL', 'http://insecure.test')
+    # http(s) base URLs construct MagpieVisionReviewer; non-http(s) falls back to None.
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'http://127.0.0.1:34251')
+    assert isinstance(r_m34.get_vision_reviewer(), MagpieVisionReviewer)
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'ftp://insecure.test')
     assert r_m34.get_vision_reviewer() is None
 
 
@@ -350,7 +382,7 @@ async def test_retry_endpoint_regenerates_candidates_and_reverts_typed_failures(
     assert 'no_usable_images' in (fail_body['last_error'] or '')
     assert fail_body['latest_candidate']['candidate_id'] == old_cand_id
 
-    # 2. Successful /retry from ai_rejected fetches & generates 1440x1920 candidate.
+    # 2. Successful /retry from ai_rejected fetches & generates 1086x1448 candidate (never upscaled).
     good_fetcher = FakeFetcher({url: make_square_png(800, label='RETRY1')})
     with dep_overrides(get_source_fetcher=lambda: good_fetcher):
         ok_ai = await authenticated_client.post(
@@ -365,7 +397,7 @@ async def test_retry_endpoint_regenerates_candidates_and_reverts_typed_failures(
     new_cand = ok_body['latest_candidate']
     assert new_cand['candidate_id'] != old_cand_id
     with Image.open(Path(new_cand['image_path'])) as im:
-        assert im.size == (1440, 1920)
+        assert im.size == (1086, 1448)
 
     # 3. Pass AI review -> human reject -> typed failure on /retry stays human_rejected.
     pass_rev = FakeReviewer(
@@ -443,8 +475,10 @@ async def test_full_generate_ai_review_auto_retry_park_and_manual_recovery_loop(
 
     async def _spy_orchestrate(db, store_id, item_id, **kwargs):
         orch_calls.append({'store_id': store_id, 'item_id': item_id, **kwargs})
+        sig = inspect.signature(orchestrator.generate_candidates_for_item)
+        supported = {k: v for k, v in kwargs.items() if k in sig.parameters}
         return await orchestrator.generate_candidates_for_item(
-            db, store_id, item_id, **kwargs
+            db, store_id, item_id, **supported
         )
 
     with dep_overrides(

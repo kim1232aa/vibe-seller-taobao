@@ -15,6 +15,7 @@ Nothing else: no per-user rule, no cache, no re-probing.
 """
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime
 import json
 import logging
@@ -30,7 +31,9 @@ from app.ai.claude_backend_utils import (
 )
 from app.ai.kimi_backend import kimi_binary_available
 from app.ai.profiles import DEFAULT_PROFILE_ID, ProfileManager
+from app.browser.process_utils import taskkill_tree
 from app.env_options import Options
+from app.platform import IS_WINDOWS
 from app.utils.timezone import get_server_timezone
 from app.workspace.manager import VIBE_SELLER_DIR
 
@@ -75,7 +78,10 @@ async def _cli_logged_in() -> bool:
         return False
     finally:
         if proc.returncode is None:
-            proc.kill()
+            if IS_WINDOWS:  # a .cmd shim: the CLI is its child
+                await taskkill_tree(proc.pid)
+            with suppress(ProcessLookupError):
+                proc.kill()
             await proc.wait()
     try:
         data = json.loads(out.decode('utf-8', errors='replace'))
@@ -143,9 +149,13 @@ async def ai_ready() -> bool:
     """False means: show the set-up-AI prompt."""
     if Options.MOCK_CLI.get():
         return True  # test mode: tasks run a mock CLI
+    if _claude_logged_in or _kimi_logged_in:
+        return True
     if await asyncio.to_thread(_other_ai_configured):
         return True
-    return _claude_logged_in or _kimi_logged_in
+    from app.ai.chatgpt_pool_profiles import list_pool_profiles  # noqa: PLC0415
+
+    return bool(await asyncio.to_thread(list_pool_profiles))
 
 
 def reset() -> None:

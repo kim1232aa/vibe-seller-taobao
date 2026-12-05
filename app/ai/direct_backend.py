@@ -14,6 +14,7 @@ from app import ads_routing
 from app.ai import claude_backend_persist, claude_backend_stream, direct_tools
 from app.ai.bash_safety import check_skill_file_write, first_bash_deny
 from app.ai.catalog_read import should_mark_catalog_read
+from app.ai.chatgpt_pool_profiles import complete_pool_chat
 from app.ai.direct_tools import Endpoint, ToolCall, ToolError, ToolOutput
 from app.ai.image_guards import check_generated_image_write
 from app.ai.profiles import DEFAULT_PROFILE_ID
@@ -23,6 +24,7 @@ from app.ai.stop_gates import record_skill_load
 from app.ai.tool_call_guards import tool_call_deny
 from app.browser.bh_daemons import kill_bh_daemons
 from app.browser.manager import atomic_write_json
+from app.chatgpt_core.errors import ChatGPTCoreError
 from app.config import VIBE_SELLER_DIR
 from app.database import async_session
 from app.events.bus import event_bus
@@ -395,10 +397,16 @@ class DirectApiSession(
         body = direct_tools.request_body(
             protocol, endpoint.model, self.system_prompt_extra, history, tools
         )
-        response = await self._post(client, endpoint, body)
-        status = response.status_code
+        status = 200
         try:
-            data = sanitize_json(response.json()) if response.is_success else {}
+            if endpoint.account_id is not None:
+                data = await complete_pool_chat(
+                    body, endpoint.account_id, self._api_timeout
+                )
+            else:
+                response = await self._post(client, endpoint, body)
+                status = response.status_code
+                data = sanitize_json(response.json()) if response.is_success else {}
             if self._alternate is not None and (
                 status == 404
                 or (
@@ -413,7 +421,7 @@ class DirectApiSession(
                     None,
                 )
                 return await self._request(client, tools)
-            if not response.is_success:
+            if not 200 <= status < 300:
                 category = {429: 'rate_limit'}.get(
                     status,
                     'server_error' if status >= 500 else 'invalid_request',
@@ -424,6 +432,10 @@ class DirectApiSession(
                     'Check the profile endpoint and model.',
                 )
             reply = direct_tools.parse_reply(protocol, data)
+        except ChatGPTCoreError as exc:
+            raise _RunError('invalid_request', str(exc)) from exc
+        except TimeoutError as exc:
+            raise _RunError('connection_error', 'ChatGPT 号池请求超时') from exc
         except (ValueError, LookupError, TypeError, AttributeError) as exc:
             raise _RunError(
                 'invalid_request',

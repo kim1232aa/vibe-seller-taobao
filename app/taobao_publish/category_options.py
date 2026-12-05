@@ -5,6 +5,11 @@ from typing import Any
 
 from app.main_3_4.http_mtop import BASE_URL as MTOP_BASE_URL
 from app.taobao_publish import submit_endpoints as endpoints
+from app.taobao_publish.category_fallback import (
+    parse_grant_brands_result,
+    parse_grant_categories_result,
+)
+from app.taobao_publish.private_status import endpoint_status
 
 _READ_JSON_JS = """
 async (url) => {
@@ -93,41 +98,75 @@ async def category_children(
     return result
 
 
-async def read_grant_status(page: Any) -> dict[str, Any]:
-    """Query grantcat/grantbrand MTOP lists when session cookies are present.
+_GRANT_ENDPOINTS = ('grantcat.list', 'grantbrand.list')
 
-    The exact MTOP response schema is unverified in the reverse notes, so raw
-    key names are never relied on for blocking publish decisions.
-    """
+
+def _grants_not_called(reason: str) -> dict[str, Any]:
+    return endpoint_status(
+        'grant_permissions', 'not_called', fallback_reason=reason,
+        verified=False, reason=reason,
+        categories=endpoint_status(_GRANT_ENDPOINTS[0], 'not_called',
+                                   fallback_reason=reason),
+        brands=endpoint_status(_GRANT_ENDPOINTS[1], 'not_called',
+                               fallback_reason=reason),
+    )
+
+
+async def _read_grant(fetch, parse, endpoint, jar):
+    try:
+        response = await fetch(jar)
+    except Exception as exc:
+        return False, endpoint_status(
+            endpoint, 'request_failed', called=True,
+            fallback_reason=f'grant_request_failed:{type(exc).__name__}',
+        )
+    if not response.ok:
+        kind = str(getattr(response, 'error_kind', None) or 'grant_request_failed')
+        return False, endpoint_status(
+            endpoint,
+            'unverified_shape' if kind == 'parse_error' else 'request_failed',
+            called=kind != 'missing_session_cookie',
+            fallback_reason=kind,
+        )
+    return True, parse(getattr(response, 'data', None), called=True,
+                       redactions=jar)
+
+
+async def read_grant_status(page: Any) -> dict[str, Any]:
+    """Query both lists. The legacy verified field reports MTOP transport success."""
     ctx = getattr(page, 'context', None)
     cookies_fn = getattr(ctx, 'cookies', None)
     if not callable(cookies_fn):
-        return {
-            'verified': False,
-            'reason': '未提供浏览器 Cookie 上下文，未查询授权白名单',
-        }
+        return _grants_not_called('missing_browser_session')
     try:
         rows = await cookies_fn([MTOP_BASE_URL])
-    except Exception:
-        return {
-            'verified': False,
-            'reason': '读取 MTOP Cookie 失败，未查询授权白名单',
-        }
+    except Exception as exc:
+        return _grants_not_called(
+            f'grant_session_unavailable:{type(exc).__name__}',
+        )
     jar = {
         str(c['name']): str(c['value'])
         for c in rows or ()
         if isinstance(c, Mapping) and c.get('name') and c.get('value')
     }
     if '_m_h5_tk' not in jar:
-        return {
-            'verified': False,
-            'reason': '页面缺少 _m_h5_tk Cookie，未查询授权白名单',
-        }
-    cats = await endpoints.fetch_grant_categories(jar)
-    brands = await endpoints.fetch_grant_brands(jar)
-    return {
-        'verified': bool(cats.ok and brands.ok),
-        'grant_categories_ok': cats.ok,
-        'grant_brands_ok': brands.ok,
-        'error': cats.error or brands.error or None,
-    }
+        return _grants_not_called('missing_mtop_session')
+    cats_ok, cats = await _read_grant(
+        endpoints.fetch_grant_categories, parse_grant_categories_result,
+        _GRANT_ENDPOINTS[0], jar,
+    )
+    brands_ok, brands = await _read_grant(
+        endpoints.fetch_grant_brands, parse_grant_brands_result,
+        _GRANT_ENDPOINTS[1], jar,
+    )
+    failure = next(
+        (result for result in (cats, brands) if result['unverified']), None,
+    )
+    reason = failure['fallback_reason'] if failure else None
+    return endpoint_status(
+        'grant_permissions', failure['status'] if failure else 'parsed',
+        called=cats['called'] or brands['called'], fallback_reason=reason,
+        verified=cats_ok and brands_ok,
+        grant_categories_ok=cats_ok, grant_brands_ok=brands_ok,
+        error=reason, categories=cats, brands=brands,
+    )

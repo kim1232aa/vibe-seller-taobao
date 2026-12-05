@@ -205,7 +205,12 @@ describe('main34Api & runMain34GenerateAndReview per-slot contract', () => {
       { slotIndices: [2] },
     )
 
-    expect(retrySpy).toHaveBeenCalledWith('s1', 'item-slot-1', { slot_indices: [2] })
+    expect(retrySpy).toHaveBeenCalledWith('s1', 'item-slot-1', {
+      slot_indices: [2],
+      generation_method: 'ai',
+      ai_mode: 'full_image',
+      prompt_style: 'auto',
+    })
     expect(aiReviewSpy).toHaveBeenCalledWith('s1', 'item-slot-1', { auto_retry: true, slot_indices: [2] })
     expect(dispatched).toEqual([1])
   })

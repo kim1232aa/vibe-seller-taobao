@@ -21,12 +21,17 @@ import { useTaskModelPresets } from './hooks/useTaskModelPresets'
 import { CreateScheduleModal } from './components/CreateScheduleModal'
 import { UpdateFlow } from './components/UpdateFlow'
 import { TasksView } from './views/TasksView'
+import { WorkspaceModeBar } from './components/WorkspaceModeBar'
+import { SellerToolsView } from './views/SellerToolsView'
+import { AssistantHome } from './components/assistant/AssistantHome'
+import { AssistantHistory } from './components/assistant/AssistantHistory'
 import { WorkspaceView } from './views/WorkspaceView'
 import { WorkspaceAssistantView } from './views/WorkspaceAssistantView'
 import { SettingsView, type SettingsTab } from './views/SettingsView'
 import { useSSE } from './hooks/useSSE'
 import { createDraftStore } from './lib/draftStore'
-import { parseNav, settingsTabToSlug, listTarget, scheduleTarget, taskTarget } from './lib/route'
+import { parseNav, settingsTabToSlug, listTarget, scheduleTarget, sellerToolTarget, taskTarget } from './lib/route'
+import { marketCountries } from './lib/storeMarkets'
 import { resolveLanding } from './lib/landing'
 import { registerUserHash, unregisterUserHash } from './lib/telemetry'
 import { useTaskOpener } from './hooks/useTaskOpener'
@@ -51,21 +56,15 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState('')
   const [loginError, setLoginError] = useState('')
 
-  // View + settings-tab are now URL-derived (TanStack Router), not
-  // useState — so every section has its own address (Back / deep-link /
-  // bookmark work). `setAppView`/`setSettingsTab` are kept as the same
-  // callable props the children already take, but they navigate.
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const nav = parseNav(pathname)
   const appView = nav.appView
-  const setAppView = (v: AppView) => {
-    navigate({ to: v === 'workspace' ? '/workspace' : v === 'settings' ? '/settings' : '/tasks' })
-  }
-  // Mobile: the sidebar collapses into a slide-in drawer toggled by a
-  // hamburger; desktop keeps it as a resident column.
   const isMobile = useIsMobile()
-  const [navOpen, setNavOpen] = useState(false)
+  const [navOpen, setNavOpen] = useMobileBackStack(isMobile)
+  const setAppView = (v: AppView) => {
+    void navigate({ to: v === 'workspace' ? '/workspace' : v === 'settings' ? '/settings' : '/tasks', replace: navOpen })
+  }
   const [stores, setStores] = useState<Store[]>([])
   const [selectedStore, setSelectedStore] = useState<Store | null>(null)
   const [showAllTasks, setShowAllTasks] = useState(true)
@@ -244,13 +243,6 @@ export default function App() {
   // expiry — only meaningful when auth is on (otherwise never 401s).
   useSessionKeepalive(authChecked && !!currentUser && authRequired)
 
-  // Mobile: device Back closes the nav drawer. Task/schedule detail are
-  // routes now, so their Back is handled by the router.
-  useMobileBackStack({
-    isMobile, navOpen,
-    closeNav: () => setNavOpen(false),
-  })
-
   const debugInitialized = useRef(false)
   useEffect(() => { if (!debugInitialized.current) { debugInitialized.current = true; return } if (currentUser) api.patch('/api/auth/me/debug-mode', { debug_mode: debugMode }).catch(() => {}) }, [debugMode])
   useEffect(() => {
@@ -404,10 +396,7 @@ export default function App() {
     if (!newStoreName.trim() || newStorePlatforms.length === 0) return
     if (newStoreBackend === 'ziniao' && (!selectedZiniaoAccountId || !selectedBrowserOauth)) { alert(t('settings.ziniaoSelectProfile')); return }
     if (newStoreBackend === 'yuehulian' && !selectedBrowserOauth) { alert(t('settings.yuehulianSelectStore')); return }
-    const platformCountries: Record<string, string[]> = {}
-    for (const p of newStorePlatforms) {
-      platformCountries[p] = p === 'taobao' || p === 'tmall' ? ['CN'] : ['US']
-    }
+    const platformCountries = marketCountries(newStorePlatforms)
     const countries = Array.from(new Set(Object.values(platformCountries).flat()))
     const body: Record<string, unknown> = {
       name: newStoreName,
@@ -434,7 +423,6 @@ export default function App() {
   // is owned by its route effect, so this must not touch it (raced with
   // loadTaskById). in-flight key = stale-response-wins guard.
   const selectScope = async (store: Store | null) => {
-    setNavOpen(false)
     setSelectedStore(store); setShowAllTasks(!store)
     setTasks([]); setTasksLoading(true)
     const key = store ? store.id : '__none__'
@@ -451,19 +439,21 @@ export default function App() {
   // (selectScope / loadTaskById) so URL is the single source of truth.
   // Sidebar clicks keep the sub-tab (listTarget): on 定时 they open
   // the store's / the all-stores SCHEDULE list.
-  const selectStore = (store: Store) => navigate(listTarget(store.id, taskSubTab === 'scheduled'))
-  const selectAllTasks = () => navigate(listTarget(null, taskSubTab === 'scheduled'))
-  // A store task opens under its store (/stores/$storeId/tasks/$taskId) so
-  // the URL keeps the store scope — otherwise the flat route drops it and
-  // the sidebar snaps back to All Stores. No-store tasks use the flat form.
-  const selectTask = (task: Task) =>
-    task.store_id
-      ? navigate({
-          to: '/stores/$storeId/tasks/$taskId',
-          params: { storeId: task.store_id, taskId: task.id },
-        })
-      : navigate({ to: '/tasks/$taskId', params: { taskId: task.id } })
-
+  const selectStoreScope = (id: string | null) => {
+    const target = nav.sellerTool
+      ? sellerToolTarget(nav.sellerTool === 'redraw' ? 'library' : nav.sellerTool, id)
+      : listTarget(id, taskSubTab === 'scheduled')
+    return navigate({ ...target, replace: navOpen })
+  }
+  const selectStore = (store: Store) => selectStoreScope(store.id)
+  const selectAllTasks = () => selectStoreScope(null)
+  const selectTask = (task: Task) => navigate({ ...taskTarget(task.store_id, task.id), replace: navOpen })
+  const activeStoreId = appView === 'tasks' ? nav.storeId : selectedStore?.id ?? null
+  const openTool = (tool: string) => void navigate({ ...sellerToolTarget(tool, activeStoreId), replace: navOpen })
+  const newChat = () => {
+    void navigate({ ...listTarget(activeStoreId, false), replace: navOpen })
+    document.getElementById('assistant-message')?.focus()
+  }
 
   const taskAI = useTaskAISelection(selectedTask, selectedProfileId)
   const taskModelPresets = useTaskModelPresets(!!currentUser)
@@ -600,16 +590,18 @@ export default function App() {
         // error and emits no SSE — this alert is the only thing that
         // tells the user their task is not going to run.
         onStartError: (err) => alert(`${t('tasks.startFailed')}\n\n${err instanceof Error ? err.message : String(err)}`),
-        onCreated: () => {
+        onCreated: task => {
+          void selectTask(task)
           setSteps([]); setScreenshots({}); setLogs([]); setConversationItems([]); setAgentMessages([]); setTodoItems([]); setPendingQuestions(null); setSelectedAnswers({}); setOtherInputs({}); setShowOtherInput({}); setChatInput(''); setChatAttachments([])
         },
       },
     )
   }
 
+  const startSkill = (text = '') => aiGate.guardOpen(() => { setCreateTaskPrefill(text); setShowCreateTask(true) })
+  const chatHome = appView === 'tasks' && !nav.taskId && !nav.scheduleId && !nav.sellerTool && taskSubTab === 'onetime'
   return (
-    <div className="flex flex-col h-dvh bg-gray-100 text-gray-900">
-    {/* What waits for the user — ONE bar above every view, answers before approvals. */}
+    <div className="flex h-dvh w-full min-w-0 flex-col bg-gray-100 text-gray-900">
     <AttentionBanner
       schedules={schedules}
       onOpenTask={(w) => navigate(taskTarget(w.store_id, w.task_id))}
@@ -628,6 +620,7 @@ export default function App() {
       <Sidebar
         isMobile={isMobile} navOpen={navOpen} closeNav={() => setNavOpen(false)}
         currentUser={currentUser} appView={appView} setAppView={setAppView} handleLogout={handleLogout} authRequired={authRequired}
+        navigation={{ tool: nav.sellerTool, currentTask: nav.taskId, recent: tasks, loading: tasksLoading, scheduled: taskSubTab === 'scheduled', newChat, openTask: selectTask, openTool, openSchedules: () => void navigate({ ...listTarget(activeStoreId, true), replace: navOpen }) }}
         stores={stores} selectedStore={selectedStore} showAllTasks={showAllScope}
         selectStore={selectStore} selectAllTasks={selectAllTasks}
         showCreateStore={showCreateStore} setShowCreateStore={setShowCreateStore} createStore={createStore}
@@ -660,9 +653,10 @@ export default function App() {
         syncBuiltinSkills={syncBuiltinSkills} wsSkillsSyncing={wsSkillsSyncing}
       />
 
-      {/* Main content area */}
-      {appView === 'tasks' ? (
-        <TasksView
+      {chatHome ? <AssistantHome storeName={selectedStore?.name} openNav={() => setNavOpen(true)} mobile={isMobile}>
+        {!nav.landing && (selectedStore?.id ?? null) === nav.storeId && <CreateTaskModal key={`${currentUser.id}/${activeStoreId || ''}`} inline draftKey={`${currentUser.id}/${activeStoreId || ''}`} showAllTasks={!activeStoreId} storeName={selectedStore?.name} selectedStore={selectedStore} profiles={profiles} defaultProfileId={selectedProfileId} modelPresets={taskModelPresets} beforeSubmit={aiGate.ensureReady} onClose={() => {}} onSubmit={submitCreateTask} />}
+      </AssistantHome> : nav.sellerTool === 'history' ? <AssistantHistory key={nav.storeId} tasks={tasks} loading={tasksLoading} select={selectTask} storeName={selectedStore?.name} mobile={isMobile} openNav={() => setNavOpen(true)} /> : nav.sellerTool ? <SellerToolsView tool={nav.sellerTool} storeId={nav.storeId} stores={stores} currentUser={currentUser} mobile={isMobile} openNav={() => setNavOpen(true)} startSkill={startSkill} /> : appView === 'tasks' ? (
+        <TasksView standalone
           onOpenVisionSetup={() => { setAppView('settings'); setSettingsTab('aiAgent') }}
           isMobile={isMobile} onOpenNav={() => setNavOpen(true)}
           taskPanelActive={!!taskPanelActive} taskPanelTitle={taskPanelTitle}
@@ -676,7 +670,7 @@ export default function App() {
           chatAttachments={chatAttachments} setChatAttachments={setChatAttachments} debugMode={debugMode} setDebugMode={setDebugMode}
           profiles={profiles} taskAI={taskAI.selection} onTaskAIChange={taskAI.update} taskModelPresets={taskModelPresets}
           currentUser={currentUser} showAllTasks={showAllScope}
-          openCreateModal={(prefill?: string) => aiGate.guardOpen(() => { setCreateTaskPrefill(typeof prefill === 'string' ? prefill : ''); setShowCreateTask(true) })} selectTask={selectTask}
+          openCreateModal={startSkill} selectTask={selectTask}
           stopAgent={stopAgent} deleteTask={deleteTask}
           retryTask={async id => { await retryTask(id); taskAI.submitted() }}
           continueTask={async id => { await continueTask(id); taskAI.submitted() }}
@@ -698,28 +692,7 @@ export default function App() {
         />
       ) : appView === 'workspace' ? (
         <div className="flex-1 flex flex-col min-w-0">
-          {/* Mode toggle header */}
-          <div className="px-4 py-2.5 bg-white border-b border-gray-100 flex items-center justify-end gap-2">
-            {isMobile && (
-              <MobileMenuButton onClick={() => setNavOpen(true)} label={t('common.menu', 'Menu')} className="mr-auto -ml-1" />
-            )}
-            <div className="inline-flex rounded-lg border border-gray-200 p-1 gap-1">
-              <button
-                onClick={() => setWsAssistantActive(false)}
-                className={`px-4 py-1.5 rounded-md transition-colors flex flex-col items-center ${!wsAssistantActive ? 'bg-gray-100 text-gray-800' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
-              >
-                <span className="text-sm font-medium">{t('workspace.modeFiles')}</span>
-                <span className="text-[10px] opacity-60">{t('workspace.modeFilesSub')}</span>
-              </button>
-              <button
-                onClick={() => setWsAssistantActive(true)}
-                className={`px-4 py-1.5 rounded-md transition-colors flex flex-col items-center ${wsAssistantActive ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
-              >
-                <span className="text-sm font-medium">{t('workspace.modeAI')}</span>
-                <span className="text-[10px] opacity-60">{t('workspace.modeAISub')}</span>
-              </button>
-            </div>
-          </div>
+          <WorkspaceModeBar assistant={wsAssistantActive} select={setWsAssistantActive} mobile={isMobile} openNav={() => setNavOpen(true)} />
           {wsAssistantActive ? (
             <WorkspaceAssistantView
               messages={wsAssistantMessages}
@@ -754,6 +727,7 @@ export default function App() {
           newUserForm={newUserForm} setNewUserForm={setNewUserForm} createUser={createUser} deleteUser={deleteUser}
           profiles={profiles} setEditingProfile={setEditingProfile} setShowProfileModal={setShowProfileModal}
           setCurrentUser={setCurrentUser} setSelectedProfileId={setSelectedProfileId} deleteProfile={deleteProfile}
+          onReloadProfiles={() => void loadProfiles()}
           emailAccounts={emailAccounts} loadEmailAccounts={loadEmailAccounts}
           stores={stores} loadStores={loadStores}
           authRequired={authRequired} setAuthRequired={setAuthRequired} loadUsers={loadUsers}
@@ -800,6 +774,16 @@ export default function App() {
           }}
           editingProfile={editingProfile}
           isAdmin={currentUser?.role === 'admin'}
+          onGatewayImported={async () => {
+            await loadProfiles()
+            try {
+              const me = await api.get('/api/auth/me')
+              if (me?.default_profile_id) {
+                setCurrentUser(prev => (prev ? { ...prev, default_profile_id: me.default_profile_id } : prev))
+                setSelectedProfileId(me.default_profile_id)
+              }
+            } catch { /* ignore */ }
+          }}
         />
       )}
       <UpdateFlow flow={updateFlow} isAdmin={currentUser?.role === 'admin'} />

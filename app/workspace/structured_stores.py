@@ -32,7 +32,7 @@ def _collect_store_tree(root: Path, base_dir: Path) -> list[dict]:
                 if stat is None:
                     continue
                 files.append({
-                    'path': str(rel),
+                    'path': rel.as_posix(),
                     'name': f.name,
                     'size': stat.st_size,
                     'mtime': stat.st_mtime,
@@ -40,7 +40,7 @@ def _collect_store_tree(root: Path, base_dir: Path) -> list[dict]:
                 })
         entries.append({
             'slug': store_path.name,
-            'path': str(store_path.relative_to(root)),
+            'path': store_path.relative_to(root).as_posix(),
             'files': files,
             'file_count': len(files),
             'has_content': any(f['has_content'] for f in files),

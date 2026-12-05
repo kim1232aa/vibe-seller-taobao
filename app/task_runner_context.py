@@ -27,6 +27,7 @@ from app.prompts import (
     DUAL_BROWSER_PROMPT,
     TICKTICK_TOOLS_PROMPT,
 )
+from app.store_markets import domestic_task_guidance
 from app.task_states import TaskStatus
 from app.workspace.manager import VIBE_SELLER_DIR
 from app.workspace.upload_tiles import tiles_for
@@ -117,7 +118,7 @@ def _get_platform_sites() -> dict[str, dict[str, str]]:
             for m in re.finditer(
                 r'\|\s*[^|]+\|\s*(\w+)\s*\|\s*`([^`]+)`'
                 r'\s*\|',
-                path.read_text(),
+                path.read_text(encoding='utf-8'),
             ):
                 sites[m.group(1)] = m.group(2)
             if sites:
@@ -266,6 +267,8 @@ def build_store_context(
         all_sites = _get_platform_sites()
         url_lines: list[str] = []
         for platform, countries in pc.items():
+            if task_platform and platform != task_platform:
+                continue
             sites = all_sites.get(platform, {})
             for country in countries:
                 url = sites.get(country)
@@ -287,6 +290,17 @@ def build_store_context(
             ' Do not write `metadata.json` yourself: it is a'
             ' post-task cache maintained after the task ends.'
         )
+
+    try:
+        declared = json.loads(store.platforms or '[]')
+    except (TypeError, ValueError):
+        declared = []
+    target_platforms = (
+        [task_platform]
+        if task_platform
+        else list(dict.fromkeys([*declared, *pc]))
+    )
+    ctx += domestic_task_guidance(target_platforms)
 
     # Task-level platform/country selection
     if task_platform:

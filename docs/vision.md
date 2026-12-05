@@ -1,14 +1,32 @@
 # Vision — AI image generation
 
-> User guide: [Integrations overview](integrations.md) — configure kie.ai or the Magpie gateway under Settings → AI → AI Images.
+> User guide: [Integrations overview](integrations.md) — gateways are
+> configured under Settings → AI → **统一聚合网关池** (one name + URL +
+> key per aggregator: Magpie cloud, a local Magpie, 9Router, Birdsun,
+> Gemini relays…). The pool discovers each gateway's image / review /
+> reasoning models from `/v1/models`, a Gemini-native model gets its
+> native aspect-ratio endpoint automatically, and any gateway can be
+> synced into an AI-service profile with one click. The legacy
+> per-provider Birdsun / Nano Banana slots still work.
 
 General-purpose image generation for tasks: product photos, marketplace
-listing images, infographics, banners, or an image the user just wants,
-through two configured providers: **kie** (kie.ai's unified API) and
-**magpie** (an OpenAI-compatible `/v1/images/generations` gateway). The
+listing images, infographics, banners, or an image the user just wants.
+The two original providers — **kie** (kie.ai's unified API) and
+**magpie** (an OpenAI-compatible `/v1/images/generations` gateway) —
+remain the default routes; every other aggregator added to the pool is
+addressed as `<gateway-id>:<model>` and talks the same protocol. The
 agent proposes; the **user confirms and can edit** the prompt/model/ratio
 before anything is generated; the result renders inline in the task
 stream and is saved in the task workspace.
+
+The Taobao-facing workbenches (3:4 main-image fill, material center,
+buyer-show, main-image video, detail-page studio) share these gateways
+and the per-key health scoring / 24 h cooldown in
+`app/main_3_4/gateway_health.py`; a key that answers 401/402/429 is
+rotated, and a rate-limited key sits out its cooldown instead of being
+retried. The ChatGPT account pool (Settings → 号池) is a separate
+same-conversation image route for buyer-show; see
+[chatgpt-core-pool.md](chatgpt-core-pool.md).
 
 ## Model catalog and capability metadata
 
@@ -53,8 +71,11 @@ the same `magpie_size()` mechanism) with `max_references = 14`. The client
 encodes local reference files as data URLs. The task image card and the workbench's single-reference path use
 `/v1/images/generations`. The workbench sends multiple references to
 `/v1/images/edits` as ordered `images` entries with `image_url`. It requests
-an aspect with `size` and a `1K` output tier, states the canvas ratio in the
-prompt, and measures the returned image before creating a candidate. The
+an aspect with `size` at the verified recommended tier (3:4 → 1440×1920,
+1:1 → 1440×1440; never below 750×1000 / 750×750), states the canvas ratio
+in the prompt, and measures the returned image before creating a candidate
+(an upstream image between the minimum and the target is kept at its true
+pixels — never upscaled). The
 client reads the first response image from `b64_json` or downloads its `url`.
 See the [Magpie image request implementation](https://github.com/yetone/magpie/blob/main/internal/gateway/image_mcp.go).
 
@@ -155,12 +176,12 @@ their own skills on top of the same tool.
 | Concern | Where |
 |---|---|
 | Config + kie.ai client + confirm registry | `app/vision.py` |
-| Magpie gateway client + `https://` / UA / capability derivation | `app/vision_magpie.py` |
+| Magpie gateway client + `http(s)://` / UA / capability derivation | `app/vision_magpie.py` |
 | Model catalog (curated data + `MAGPIE_MODEL_IDS`) | `app/vision_models.py` |
 | Catalog sync: main + live prices + availability | `app/vision_catalog.py`, job `vision_catalog` in `app/sync/jobs.py` |
 | HTTP endpoints | `app/routers/vision.py` |
 | MCP tool `vibe_seller_generate_image` | `app/mcp_tool_schemas.py` + `app/mcp_server.py` |
-| Settings UI | `frontend/src/components/settings/VisionPanel.tsx` (Settings → AI → AI Images) |
+| Settings UI | `frontend/src/components/settings/UnifiedGatewaysPanel.tsx` (Settings → AI → unified gateway pool, incl. legacy Birdsun / Nano Banana slots), `GatewayKeyHealthSection.tsx` (per-key health score, inflight and 24h cooldown), `WorkbenchModelsPanel.tsx` (workbench model lists) |
 | Confirm card + inline image | `frontend/src/components/conversation/ImageRequestCard.tsx`, `GeneratedImageCard.tsx` |
 | Skill | `app/skills_v2/amazon-image-studio/SKILL.md` |
 
@@ -186,6 +207,45 @@ kept out of the DB, mirroring `profiles.json`:
   `provider` and the model id has no `/`. Must be `'kie'` or `'magpie'`
   (invalid values return HTTP 400 before any file write); unset defaults
   to `'kie'`.
+* `birdsun_keys` / `birdsun_base` — the Birdsun gateway (OpenAI-compatible
+  images API) used by `birdsun:<model>` workbench ids. Set through
+  `birdsun_api_keys` (one key per line; tried in order on 401/402/429) and
+  `birdsun_base_url`; `BIRDSUN_KEYS` (comma separated) / `BIRDSUN_BASE`
+  env vars override the file. Read back as `birdsun_api_keys_set`,
+  `birdsun_key_count`, last-4 `birdsun_api_keys_masked`.
+* `nano_banana_key` / `nano_banana_base` — the Gemini-native
+  `generateContent` gateway used by `nano:<model>` ids. Set through
+  `nano_banana_api_key` / `nano_banana_base_url`; env `NANO_BANANA_KEY` /
+  `NANO_BANANA_BASE` override. Read back as `nano_banana_api_key_set` +
+  last-4 `nano_banana_api_key_masked`.
+* Both gateway URLs must be `https://`. An empty key field keeps the stored
+  key (the REST secret guard restores it); `clear_secrets` (a list drawn
+  from `kie_api_key`, `magpie_api_key`, `birdsun_api_keys`,
+  `nano_banana_api_key`) erases keys explicitly.
+* `image_providers` — gateways the admin adds from Settings, each
+  `{id, name, base_url, api_key}`. A gateway on the same machine is just one
+  of these (`base_url: http://127.0.0.1:34251`); nothing in the code
+  classifies a gateway as local or remote. Its models are `<id>:<model>`
+  (the `birdsun:` / `nano:` convention) and `app/vision.py::_generate_magpie`
+  strips the prefix, calling that gateway's URL with its key; an unprefixed
+  id always goes to the default Magpie gateway. `name` is display-only —
+  the workbench picker renders `<name> / <model>`. At most 8 entries; ids are
+  `a-z 0-9 _ -`, the reserved words (`magpie`, `kie`, `birdsun`, `nano`) are
+  refused. An omitted, blank, or masked `api_key` keeps the saved key for
+  the same ID and URL. Set it to `null` to clear that provider's key.
+  Models of a removed gateway disappear from the workbench options and
+  requests that still name that gateway are rejected.
+* `workbench_generation_models` / `workbench_review_models` (+
+  `workbench_default_*_model`) — the 3:4 workbench's editable model lists,
+  edited through `GET/PUT /api/vision/workbench-models` (Settings → AI →
+  Main-image workbench models). Absent means the built-in lists. Every
+  reader goes through `app/main_3_4/model_registry.py`: the pickers
+  (`…/main-3-4/ai-models`), the review allow-list and the default used when
+  a request names no model, so the UI never offers an id the server
+  refuses. Added ids are checked for a callable route (`vendor/model`,
+  `birdsun:`, `nano:`, or `<id>:` of a configured `image_providers`
+  entry); ids measured unusable are refused (the codex proxy
+  that ignores `size` for generation, `KNOWN_NON_VISION_MODELS` for review).
 
 Admin-only to update; omitting a field on `PUT /api/vision/config` leaves
 the stored value intact, and invalid inputs never modify `vision.json`.
@@ -218,7 +278,9 @@ Tests: `tests/unit/test_mcp_tool_visibility.py` (hide/show/fake) +
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/vision/config` | `{kie_api_key_set, kie_api_key_masked, magpie_api_key_set, magpie_api_key_masked, magpie_base_url, magpie_base_url_set, default_provider, models, magpie_models, default_model, fake}` — never raw API keys |
-| PUT | `/api/vision/config` | Update `{kie_api_key, magpie_api_key, magpie_base_url, default_provider}` (admin only; validates `default_provider` and `https://` for `magpie_base_url` before saving) |
+| PUT | `/api/vision/config` | Update `{kie_api_key, magpie_api_key, magpie_base_url, default_provider, birdsun_api_keys, birdsun_base_url, nano_banana_api_key, nano_banana_base_url, image_providers, clear_secrets}` (admin only; validates provider and the base URL before saving — Magpie accepts `http://` for a gateway on this machine) |
+| GET | `/api/vision/workbench-models` | The workbench model lists, defaults, built-ins and `customized` flags (any user) |
+| PUT | `/api/vision/workbench-models` | Admin-only: replace `generation_models` / `review_models`, set `default_*_model`, or `reset_generation` / `reset_review` |
 | POST | `/api/tasks/{id}/image/generate` | MCP-tool entry + confirm gate (see below) |
 | POST | `/api/tasks/{id}/image/confirm` | User's approve/edit/cancel |
 

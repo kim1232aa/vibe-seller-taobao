@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import re
 from typing import Any
 
 from fastapi import HTTPException
+from PIL import Image, ImageDraw
 import pytest
 
+from app import vision
 from app.main import app
 from app.main_3_4 import (
     cdp_driver,
@@ -64,6 +67,32 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _stub_pure_ai_generation(monkeypatch):
+    async def _stub_brief(*_args, **_kwargs) -> str:
+        return (
+            'Recompose the product photo into a full-bleed 3:4 main image '
+            'while keeping the product and all existing copy intact.'
+        )
+
+    async def _stub_gen(**kwargs) -> bytes:
+        aspect = kwargs.get('aspect_ratio', '3:4')
+        w, h = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+        img = Image.new('RGB', (w, h), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([w // 5, h // 5, 4 * w // 5, 4 * h // 5], fill=(45, 110, 190))
+        draw.rectangle([w // 4, 4 * h // 5 + 20, 3 * w // 4, h - 40], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
+    monkeypatch.setattr(vision, 'generate_image', _stub_gen)
+
 
 _LOGGED_IN_COOKIES = [
     {'name': 'unb', 'value': '123456789', 'domain': '.taobao.com'},
@@ -426,17 +455,36 @@ async def test_writeback_route_gates_preserved_with_real_wiring(
 
     # Gate 2: readback mismatch returns locked gate & POST /readback locks
     # status at readback_failed while forbidding automatic re-upload.
-    drv_bad, page_bad, _ = make_writeback_cdp_driver(
+    def _make_ai_wb_driver(**kw: Any):
+        drv, pg, ch = make_writeback_cdp_driver(**kw)
+        item = kw.get('item_id', ITEM_1)
+        frame = pg.frames[0]
+        orig_eval = frame._eval_handler
+
+        def _ai_eval(script: str) -> Any:
+            out = orig_eval(script)
+            if isinstance(out, list):
+                for entry in out:
+                    if isinstance(entry, dict) and 'card_text' in entry:
+                        ai_name = f'1_{item}_1_ai.jpg'
+                        entry['card_text'] = ai_name
+                        entry['leaf_texts'] = [ai_name]
+            return out
+
+        frame._eval_handler = _ai_eval
+        return drv, pg, ch
+
+    drv_bad, page_bad, _ = _make_ai_wb_driver(
         item_id=ITEM_3,
         uploaded_src=f'{CDN_BASE}/up_1.jpg',
         after_src=f'{CDN_BASE}/other.jpg',
     )
-    drv_rb_bad, page_rb_bad, _ = make_writeback_cdp_driver(
+    drv_rb_bad, page_rb_bad, _ = _make_ai_wb_driver(
         item_id=ITEM_3,
         uploaded_src=f'{CDN_BASE}/up_1.jpg',
         after_empty=True,
     )
-    drv_auto, page_auto, _ = make_writeback_cdp_driver(
+    drv_auto, page_auto, _ = _make_ai_wb_driver(
         item_id=ITEM_3,
         uploaded_src=f'{CDN_BASE}/up_1.jpg',
         after_src=f'{CDN_BASE}/other.jpg',
@@ -522,7 +570,7 @@ async def test_writeback_route_gates_preserved_with_real_wiring(
     )
 
     uploaded_ok = f'{CDN_BASE}/ok_99.jpg'
-    drv_ok, page_ok, _ = make_writeback_cdp_driver(
+    drv_ok, page_ok, _ = _make_ai_wb_driver(
         item_id=item_ok, uploaded_src=uploaded_ok
     )
     app.dependency_overrides[wiring.get_browser_manager] = lambda: mgr

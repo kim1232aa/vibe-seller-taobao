@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import sys
 
+import psutil
 import pytest
 
 from app.ai import ai_readiness
@@ -38,6 +39,10 @@ def _use_cli(env, tmp_path: Path, body: str) -> None:
     script = tmp_path / 'claude'
     script.write_text(f'#!{sys.executable}\nimport sys, time\n{body}\n')
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    if os.name == 'nt':  # npm's shape on Windows: a .cmd shim
+        shim = tmp_path / 'claude.cmd'
+        shim.write_text(f'@"{sys.executable}" "{script}" %*\n')
+        script = shim
     env.setattr(ai_readiness, 'resolve_claude_binary', lambda: str(script))
 
 
@@ -102,18 +107,30 @@ async def test_mock_cli_is_ready(env):
 
 
 async def test_hung_cli_is_killed(env, tmp_path):
-    # A shell stand-in that records its pid and ``exec``s sleep (same
-    # pid). The timeout leaves room for the spawn under a loaded run.
+    # The stand-in records the pid that does the hanging: on POSIX a
+    # shell that ``exec``s sleep, on Windows the child of the .cmd shim.
+    # The timeout leaves room for the spawn under a loaded run.
     pidfile = tmp_path / 'pid'
-    binary = tmp_path / 'claude'
-    binary.write_text(f'#!/bin/sh\necho $$ > {pidfile}\nexec sleep 60\n')
-    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
-    env.setattr(ai_readiness, 'resolve_claude_binary', lambda: str(binary))
+    if os.name == 'nt':
+        _use_cli(
+            env,
+            tmp_path,
+            f'import os; open({str(pidfile)!r}, "w").write(str(os.getpid()))\n'
+            'time.sleep(60)',
+        )
+    else:
+        binary = tmp_path / 'claude'
+        binary.write_text(f'#!/bin/sh\necho $$ > {pidfile}\nexec sleep 60\n')
+        binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+        env.setattr(ai_readiness, 'resolve_claude_binary', lambda: str(binary))
     env.setattr(ai_readiness, 'PROBE_TIMEOUT_S', 3.0)
     assert await _after_startup_check() is False
     pid = int(pidfile.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    for _ in range(50):
+        if not psutil.pid_exists(pid):
+            break
+        await asyncio.sleep(0.1)
+    assert not psutil.pid_exists(pid)
 
 
 async def test_probe_uses_the_default_profile_env(env, tmp_path):

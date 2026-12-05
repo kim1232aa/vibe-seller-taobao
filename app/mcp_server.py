@@ -1,26 +1,10 @@
 """
 MCP (Model Context Protocol) server for vibe-seller.
 
-Provides tools that Claude Code can auto-discover when --add-dir is used
-with the workspace directory. Register this in .mcp.json for tool auto-discovery.
-
-Tools provided:
-  - list_stores: List all stores
-  - list_tasks: List tasks for a store
-  - create_task: Create a new task
-  - list_cron_jobs: List scheduled cron jobs
-  - add_cron_job: Add a new cron job
-  - email_info: This task's mailboxes, what each can do, DB paths + schema
-  - get_new_emails: Scheduled sweep — only emails since the cursor
-  - send_email: Send from one of this task's mailboxes
-  - sync_email_now: Trigger immediate IMAP sync for one of its mailboxes
-  - write_workspace_file: Write file via relative path (stores/, knowledge/)
-  - list_chat_bots / send_chat_message: Post to a group chat via a
-    chat bot webhook (WeCom / DingTalk / Feishu / Slack)
-  - list_skills / save_skill / import_skill: the workspace's agent
-    skills (import_skill installs a whole skill DIRECTORY from a local
-    path this process packs, or a URL the server fetches — bytes
-    never through the LLM)
+Stdio JSON-RPC the agents launch. A task session runs with ``--task-id``
+and the full tool set; a ``--tools`` session (the workspace assistant)
+is a hard allowlist — restricted handlers live in
+``app.mcp_assistant_tools``.
 """
 
 import asyncio
@@ -34,9 +18,30 @@ from pydantic import ValidationError
 
 from app import vision
 from app.config import BACKEND_PORT, LOCALHOST, VIBE_SELLER_DIR
-from app.mcp_taobao_tool_schemas import (
-    TaobaoCollectionInput,
-    TaobaoWorkbenchInput,
+from app.mcp_assistant_tools import (
+    WATCH_HANDLERS,
+    assistant_generate_image,
+    assistant_image_library,
+    assistant_workbench,
+)
+from app.mcp_taobao_merchant_tools import (
+    taobao_detail_studio,
+    taobao_image_library,
+    taobao_item_manage,
+    taobao_marketing,
+)
+from app.mcp_taobao_tool_schemas import TaobaoCollectionInput
+from app.mcp_taobao_workbenches import (
+    taobao_buyershow,
+    taobao_competitor_watch,
+    taobao_material_center,
+    taobao_price_watch,
+    taobao_video_studio,
+    taobao_workbench,
+)
+from app.mcp_task_artifacts import (
+    execute_task_artifact_call,
+    task_workspace,
 )
 from app.mcp_tool_schemas import TOOLS
 from app.notifiers.base import PLATFORMS
@@ -57,11 +62,18 @@ SUBTASK_NEXT = (
 )
 
 # ``--tools`` sets a hard allowlist for non-task sessions: the
-# workspace assistant gets the skill tools and NOTHING task-only
-# (see WorkspaceAgentSession.start and main()). Applied twice — to
-# ``tools/list`` (the agent never sees the rest) and to dispatch (a
-# call for a hidden tool is refused here, not merely undiscovered).
+# workspace assistant gets the skill tools plus read-only / generation
+# business tools, and NOTHING task-only (see
+# WorkspaceAgentSession.start and app.mcp_assistant_tools). Applied
+# twice — to ``tools/list`` (the agent never sees the rest) and to
+# dispatch (a call for a hidden tool is refused here, not merely
+# undiscovered).
 _ALLOWED_TOOLS: set[str] | None = None
+
+
+def _restricted() -> bool:
+    """A ``--tools`` session (the workspace assistant), never a task."""
+    return _ALLOWED_TOOLS is not None
 
 
 # Tools that require a configured capability and are hidden from the
@@ -116,7 +128,17 @@ async def call_api(
     *,
     content: bytes | None = None,
     content_type: str = 'application/octet-stream',
-) -> dict:
+    download_name: str | None = None,
+    download_method: str = 'GET',
+    download_body: dict | None = None,
+    upload_paths: list[str] | None = None,
+    upload_file_path: str | None = None,
+    upload_excel_path: str | None = None,
+    load_json_path: str | None = None,
+    load_json_field: str | None = None,
+    check_task_path: str | None = None,
+    save_b64_field: str | None = None,
+) -> dict | list | None:
     """Call the vibe-seller API.
 
     ``timeout`` defaults to 60s; image generation passes ``None`` (no
@@ -124,7 +146,8 @@ async def call_api(
     before it calls out to the image model. ``content`` sends RAW
     BYTES as the body instead of JSON (the packed skill archive) —
     the whole point of that path is that file bytes reach the server
-    without ever being serialized into a tool argument.
+    without ever being serialized into a tool argument. Workbench uploads
+    and downloads likewise move bytes directly to or from the task workspace.
     """
     url = f'{_config["api_base"]}{path}'
     # Sanitize BEFORE httpx serializes: it dumps with
@@ -147,24 +170,54 @@ async def call_api(
     # dies with "All connection attempts failed" even though the backend
     # is up (agents then misread it and fall back to local tools). Internal
     # traffic must never depend on the user's proxy.
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+    needs_root = any((
+        download_name is not None,
+        upload_paths is not None,
+        upload_file_path is not None,
+        upload_excel_path is not None,
+        load_json_path is not None,
+        check_task_path is not None,
+        save_b64_field is not None,
+    ))
+    async with httpx.AsyncClient(
+        timeout=timeout, trust_env=False, cookies=cookies
+    ) as client:
+        if needs_root:
+            root = await asyncio.to_thread(
+                task_workspace, VIBE_SELLER_DIR, _config['task_id']
+            )
+            return await execute_task_artifact_call(
+                client,
+                method,
+                url,
+                body,
+                headers,
+                root,
+                content=content,
+                download_name=download_name,
+                download_method=download_method,
+                download_body=download_body,
+                upload_paths=upload_paths,
+                upload_file_path=upload_file_path,
+                upload_excel_path=upload_excel_path,
+                load_json_path=load_json_path,
+                load_json_field=load_json_field,
+                check_task_path=check_task_path,
+                save_b64_field=save_b64_field,
+            )
         if method == 'GET':
-            resp = await client.get(url, headers=headers, cookies=cookies)
+            resp = await client.get(url, headers=headers)
         elif method == 'POST':
             if content is not None:
-                resp = await client.post(
-                    url, content=content, headers=headers, cookies=cookies
-                )
+                resp = await client.post(url, content=content, headers=headers)
             else:
-                resp = await client.post(
-                    url, json=body or {}, headers=headers, cookies=cookies
-                )
+                resp = await client.post(url, json=body or {}, headers=headers)
         elif method == 'PUT':
-            resp = await client.put(
-                url, json=body or {}, headers=headers, cookies=cookies
-            )
+            resp = await client.put(url, json=body or {}, headers=headers)
+        elif method == 'PATCH':
+            resp = await client.patch(url, json=body or {}, headers=headers)
         elif method == 'DELETE':
-            resp = await client.delete(url, headers=headers, cookies=cookies)
+            resp = await client.delete(url, headers=headers)
         else:
             raise ValueError(f'Unknown method: {method}')
         return resp.json()
@@ -251,25 +304,10 @@ async def _taobao_task_store(*, executing: bool) -> str:
     return store_id
 
 
-async def _taobao_workbench(arguments: dict) -> dict:
-    args = TaobaoWorkbenchInput.model_validate(arguments)
-    actions = {
-        'list': ('GET', '/items'),
-        'models': ('GET', '/ai-models'),
-        'generate': ('POST', '/items/{item_id}/generate'),
-        'retry': ('POST', '/items/{item_id}/retry'),
-        'review': ('POST', '/items/{item_id}/ai-review'),
-        'writeback_plan': ('GET', '/items/{item_id}/writeback-plan'),
-    }
-    method, route = actions[args.action]
-    if '{item_id}' in route and not args.item_id:
-        raise ValueError('请指定工作台列表中已有的 item_id。')
-    store_id = await _taobao_task_store(executing=method == 'POST')
-    base = f'/api/stores/{quote(store_id, safe="")}/main-3-4'
-    path = base + route.format(item_id=args.item_id)
-    if method == 'GET':
-        return await call_api(method, path + '?' + urlencode(args.options))
-    return await call_api(method, path, args.options, timeout=25 * 60)
+async def _taobao_workbench(arguments: dict) -> dict | None:
+    return await taobao_workbench(
+        arguments, call_api=call_api, task_store=_taobao_task_store
+    )
 
 
 async def _taobao_collection(arguments: dict) -> dict:
@@ -299,9 +337,10 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
     """Execute a tool and return the result as a string."""
     if _ALLOWED_TOOLS is not None and name not in _ALLOWED_TOOLS:
         # The session was started with a tool allowlist (the workspace
-        # assistant gets the skill tools only). Refuse on dispatch too,
-        # not just in tools/list — defense in depth, and the message
-        # says so instead of pretending the tool does not exist.
+        # assistant gets skills + the read-only business set). Refuse
+        # on dispatch too, not just in tools/list — defense in depth,
+        # and the message says so instead of pretending the tool does
+        # not exist.
         return json.dumps({
             'error': f'tool {name!r} is not available in this session'
         })
@@ -442,8 +481,60 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
             )
         elif name == 'vibe_seller_taobao_workbench':
             result = await _taobao_workbench(arguments)
+        elif name == 'vibe_seller_taobao_material_center':
+            result = await taobao_material_center(
+                arguments, call_api=call_api, task_store=_taobao_task_store
+            )
+        elif name == 'vibe_seller_taobao_buyershow':
+            result = await taobao_buyershow(
+                arguments, call_api=call_api, task_store=_taobao_task_store
+            )
+        elif name == 'vibe_seller_taobao_video_studio':
+            result = await taobao_video_studio(
+                arguments, call_api=call_api, task_store=_taobao_task_store
+            )
+        elif name == 'vibe_seller_taobao_detail_studio':
+            result = await taobao_detail_studio(
+                arguments, call_api=call_api, task_store=_taobao_task_store
+            )
+        elif name == 'vibe_seller_taobao_image_library':
+            if _restricted():
+                result = await assistant_image_library(call_api, arguments)
+            else:
+                result = await taobao_image_library(
+                    arguments, call_api=call_api, task_store=_taobao_task_store
+                )
+        elif name == 'vibe_seller_taobao_item_manage':
+            result = await taobao_item_manage(
+                arguments, call_api=call_api, task_store=_taobao_task_store
+            )
+        elif name == 'vibe_seller_taobao_marketing':
+            result = await taobao_marketing(
+                arguments,
+                call_api=call_api,
+                task_store=_taobao_task_store,
+                task_id=_config['task_id'],
+            )
         elif name == 'vibe_seller_taobao_collection':
             result = await _taobao_collection(arguments)
+        elif name == 'vibe_seller_taobao_price_watch':
+            if _restricted():
+                result = await assistant_workbench(
+                    call_api, WATCH_HANDLERS[name], name, arguments
+                )
+            else:
+                result = await taobao_price_watch(
+                    arguments, call_api=call_api, task_store=_taobao_task_store
+                )
+        elif name == 'vibe_seller_taobao_competitor_watch':
+            if _restricted():
+                result = await assistant_workbench(
+                    call_api, WATCH_HANDLERS[name], name, arguments
+                )
+            else:
+                result = await taobao_competitor_watch(
+                    arguments, call_api=call_api, task_store=_taobao_task_store
+                )
         elif name == 'vibe_seller_taobao_validate_publish':
             draft = PublishDraft.model_validate(arguments)
             result = taobao_publish.validate_publish(draft).model_dump(
@@ -523,23 +614,28 @@ async def handle_tool_call(name: str, arguments: dict) -> str:
                 },
             )
         elif name == 'vibe_seller_generate_image':
-            # Blocks server-side awaiting the user's confirm/edit, then
-            # generates. NO timeout — like AskUserQuestion, it waits for
-            # the user however long they take.
-            result = await call_api(
-                'POST',
-                f'/api/tasks/{_config["task_id"]}/image/generate',
-                {
-                    'prompt': arguments['prompt'],
-                    'model': arguments.get('model'),
-                    'reference_images': arguments.get('reference_images', []),
-                    'output_name': arguments.get('output_name'),
-                    'kind': arguments.get('kind'),
-                    'aspect_ratio': arguments.get('aspect_ratio'),
-                    'provider': arguments.get('provider'),
-                },
-                timeout=None,
-            )
+            if _restricted():
+                result = await assistant_generate_image(arguments)
+            else:
+                # Blocks server-side awaiting the user's confirm/edit, then
+                # generates. NO timeout — like AskUserQuestion, it waits for
+                # the user however long they take.
+                result = await call_api(
+                    'POST',
+                    f'/api/tasks/{_config["task_id"]}/image/generate',
+                    {
+                        'prompt': arguments['prompt'],
+                        'model': arguments.get('model'),
+                        'reference_images': arguments.get(
+                            'reference_images', []
+                        ),
+                        'output_name': arguments.get('output_name'),
+                        'kind': arguments.get('kind'),
+                        'aspect_ratio': arguments.get('aspect_ratio'),
+                        'provider': arguments.get('provider'),
+                    },
+                    timeout=None,
+                )
         elif name == 'vibe_seller_list_skills':
             # task_id scopes the list (ads routing); a session without
             # one (the workspace assistant) gets the full list.
@@ -622,8 +718,9 @@ def _configure(args: list[str]) -> None:
 
     if not _config['task_id'] and _ALLOWED_TOOLS is None:
         # Task-id keyed: the default full tool set. A restricted
-        # session (skill tools only) needs none — those tools work
-        # without task context, exactly like the external MCP's.
+        # session (the workspace assistant's allowlist) needs none —
+        # its tools work without task context, and image generation
+        # writes the workspace generated_images/ instead of a task.
         sys.stderr.write('ERROR: --task-id is required\n')
         sys.exit(1)
 

@@ -10,18 +10,23 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import signal
 import sys
 from urllib.parse import urlsplit
 
 from app.ai import profile_validation
+from app.ai.chatgpt_pool_profiles import (
+    POOL_PROFILE_PREFIX,
+    get_pool_profile,
+    is_pool_profile,
+    is_pool_text_model,
+)
 from app.ai.claude_backend_utils import SIGNAL_TIMEOUT, apply_agent_venv_path
 from app.ai.profiles import ProfileManager, effective_api_timeout_ms
 from app.auth import create_token
 from app.browser.process_utils import taskkill_tree
 from app.config import AI_BOT_ROLE, AI_BOT_USER_ID, BACKEND_PORT, BASE_DIR
-from app.platform import IS_WINDOWS
+from app.platform import IS_WINDOWS, find_posix_bash, prepend_to_path
 from app.text_utils import sanitize_text
 
 logger = logging.getLogger(__name__)
@@ -308,11 +313,11 @@ def _shell_launch(command: str, task_id: str, store_slug: str | None):
     ):
         env.pop(key, None)
     env.update(VIBE_TASK_ID=task_id, PYTHONUTF8='1')
+    shell = find_posix_bash(env.get('PATH'))
+    if IS_WINDOWS and shell:
+        prepend_to_path(env, Path(shell).parent)
     apply_agent_venv_path(env, store_slug)
-    shell = shutil.which('bash', path=env.get('PATH'))
-    if IS_WINDOWS and (
-        not shell or Path(shell).parent.name.lower() == 'system32'
-    ):
+    if IS_WINDOWS and not shell:
         return [env.get('COMSPEC') or 'cmd.exe', '/d', '/c', command], env
     return [shell or 'bash', '-c', command], env
 
@@ -529,6 +534,7 @@ class Endpoint:
     url: str
     model: str
     headers: dict = field(repr=False)
+    account_id: str | None = None
 
 
 def endpoint_for(protocol: str, env: dict) -> Endpoint:
@@ -577,6 +583,16 @@ def api_settings(
     model_override: str | None = None,
 ) -> tuple[str, Endpoint, Endpoint | None, float]:
     env = ProfileManager.get_env_for_profile(profile_id)
+    timeout = effective_api_timeout_ms(env) / 1000
+    if is_pool_profile(profile_id):
+        profile = get_pool_profile(profile_id)
+        if profile is None:
+            raise ValueError('选择的 ChatGPT 号池账号当前不可用')
+        model = model_override or profile['env']['OPENAI_MODEL']
+        if not is_pool_text_model(model):
+            raise ValueError('请选择号池对话模型')
+        account_id = profile_id.removeprefix(POOL_PROFILE_PREFIX)
+        return 'openai', Endpoint('', model, {}, account_id), None, timeout
     if model_override is not None:
         env = {
             **env,
@@ -590,7 +606,7 @@ def api_settings(
     protocol = 'openai' if api_format == 'openai' else 'anthropic'
     endpoint = endpoint_for(protocol, env)
     alternate = endpoint_for('openai', env) if api_format == 'auto' else None
-    return protocol, endpoint, alternate, effective_api_timeout_ms(env) / 1000
+    return protocol, endpoint, alternate, timeout
 
 
 def text_history(messages: Iterable[dict]) -> list[dict]:

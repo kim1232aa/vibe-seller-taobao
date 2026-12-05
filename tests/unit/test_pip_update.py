@@ -21,6 +21,13 @@ def _done(code=0, out='', err=''):
     return pu.subprocess.CompletedProcess(['x'], code, out, err)
 
 
+def _posix_host(monkeypatch):
+    """The macOS/Linux path with uv on PATH, whatever host runs this:
+    faking ``sys.platform`` also changes how ``shutil.which`` looks."""
+    monkeypatch.setattr(pu.sys, 'platform', 'linux')
+    monkeypatch.setattr(pu.shutil, 'which', lambda name: f'/usr/bin/{name}')
+
+
 class TestApplyCommand:
     def test_the_gate_and_the_apply_differ_by_one_flag(self, bundle_home):
         """The whole safety of "ready means it will work offline" rests
@@ -80,7 +87,7 @@ class TestPrefetchInterpreter:
             pu.prefetch_python()
 
     def test_unix_never_hands_over_the_tool_venv_interpreter(self, monkeypatch):
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         chosen = pu.prefetch_python()
         assert chosen != pu.sys.executable
         assert not Path(chosen).is_relative_to(Path(pu.sys.prefix))
@@ -92,7 +99,7 @@ class TestPrefetchInterpreter:
         prefix.mkdir()
         real = tmp_path / 'uv-python'
         real.write_text('')
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(pu.sys, 'prefix', str(prefix))
         monkeypatch.setattr(pu.sys, '_base_executable', str(real))
         assert pu.prefetch_python() == str(real.resolve())
@@ -105,7 +112,7 @@ class TestPrefetchInterpreter:
         base = tmp_path / 'basepy' / 'bin'
         base.mkdir(parents=True)
         (base / 'python3').write_text('')
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(pu.sys, 'prefix', str(prefix))
         monkeypatch.setattr(pu.sys, 'base_prefix', str(tmp_path / 'basepy'))
         monkeypatch.delattr(pu.sys, '_base_executable', raising=True)
@@ -118,7 +125,7 @@ class TestPrefetchInterpreter:
         bin_dir = prefix / 'bin'
         bin_dir.mkdir(parents=True)
         (bin_dir / 'python3').write_text('')
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(pu.sys, 'prefix', str(prefix))
         monkeypatch.setattr(pu.sys, 'base_prefix', str(prefix))
         monkeypatch.setattr(
@@ -131,7 +138,7 @@ class TestPrefetchInterpreter:
 class TestWarm:
     def test_the_pin_resolves_in_an_ephemeral_env(self, monkeypatch):
         ran = []
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: ran.append(argv) or _done()
         )
@@ -146,7 +153,7 @@ class TestWarm:
         assert ran[0][-2:] == ['vibe-seller', '--version']
 
     def test_a_fetch_failure_names_the_version(self, monkeypatch):
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: _done(1, err='no such version')
         )
@@ -156,7 +163,7 @@ class TestWarm:
     def test_a_prefetch_that_moved_the_install_is_fatal(self, monkeypatch):
         """The whole point of the interpreter rules above, stated as a
         check rather than only as a construction."""
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(pu, '_run', lambda argv, timeout: _done())
         monkeypatch.setattr(
             pu.upgrade_restart, 'installed_version', lambda: '0.9.0'
@@ -174,7 +181,7 @@ class TestBrowser:
         the target's CLI is what has to fetch it — and doing it here is
         what keeps the restart free of a 150 MB download."""
         ran = []
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: ran.append(argv) or _done()
         )
@@ -191,7 +198,7 @@ class TestBrowser:
     ):
         """The server retries the browser at startup, so this is only a
         slower restart — never a reason to refuse the update."""
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: _done(1, err='cdn down')
         )
@@ -213,7 +220,7 @@ class TestBrowser:
 
     def test_rollback_insurance_warms_the_running_version(self, monkeypatch):
         ran = []
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: ran.append(argv) or _done()
         )
@@ -225,7 +232,7 @@ class TestBrowser:
         assert ran[0][ran[0].index('--from') + 1] == 'vibe-seller==0.8.0'
 
     def test_the_insurance_never_breaks_the_cycle(self, monkeypatch):
-        monkeypatch.setattr(pu.sys, 'platform', 'linux')
+        _posix_host(monkeypatch)
         monkeypatch.setattr(
             pu, '_run', lambda argv, timeout: _done(1, err='cold')
         )
@@ -360,7 +367,7 @@ class TestFindLinks:
         assert links == [
             f'{tmp_path}/mirror',
             f'{tmp_path}/dist',
-            f'{bundle_home}/wheels',
+            str(bundle_home / 'wheels'),
         ], links
         # One flag per source: a single flag with a joined value would
         # be read as one nonexistent directory.
@@ -372,13 +379,15 @@ class TestFindLinks:
         monkeypatch.delenv('UV_FIND_LINKS', raising=False)
         argv = pu.apply_command('0.3.2')
         assert argv.count('--find-links') == 1
-        assert argv[argv.index('--find-links') + 1] == f'{bundle_home}/wheels'
+        assert argv[argv.index('--find-links') + 1] == str(
+            bundle_home / 'wheels'
+        )
 
     def test_blank_and_padded_entries_are_not_sources(
         self, bundle_home, monkeypatch, tmp_path
     ):
         monkeypatch.setenv('UV_FIND_LINKS', f' {tmp_path}/a ,, ')
-        assert pu.find_links() == [f'{tmp_path}/a', f'{bundle_home}/wheels']
+        assert pu.find_links() == [f'{tmp_path}/a', str(bundle_home / 'wheels')]
 
     def test_the_gate_and_the_apply_agree(self, bundle_home, monkeypatch):
         """`offline_apply_proven` proves the command `apply` runs; a

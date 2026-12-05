@@ -9,7 +9,7 @@ import enTranslation from '../i18n/locales/en/translation.json'
 import { MainImageWorkbench } from '../views/MainImageWorkbench'
 import { makeStore } from '../test/factories'
 import { main34Api } from '../api'
-import type { Main34Item, WorkbenchListResponse, WritebackActionResponse } from '../types'
+import type { CandidateOut, Main34Item, WorkbenchListResponse, WritebackActionResponse } from '../types'
 
 // Setup i18n instance for testing
 const testI18n = i18n.createInstance()
@@ -352,8 +352,8 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
       // Must call /generate on missing_3_4
       expect(generateSpy).toHaveBeenCalledWith('tb-5', 'item-miss-1', {
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
       // Must NOT call /retry on missing_3_4
       expect(retrySpy).not.toHaveBeenCalled()
@@ -367,8 +367,8 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
       // Must call /retry on ai_rejected
       expect(retrySpy).toHaveBeenCalledWith('tb-5', 'item-rej-1', {
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
     })
   })
@@ -474,8 +474,8 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
       // Must submit the missing_3_4 item
       expect(generateSpy).toHaveBeenCalledWith('tb-batch', 'id-m', {
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
       // Must NOT submit or retry items 2 and 3
       expect(retrySpy).not.toHaveBeenCalled()
@@ -563,4 +563,136 @@ describe('Main 3:4 Workbench Frontend (Actions and Edge Cases)', () => {
       expect(readbackBtn).not.toBeDisabled()
     })
   })
+
+  it('batch-approve-btn approves only pending_human_review items, excludes occupied 1:1 square candidates, and handles empty eligible selection', async () => {
+    const store = makeStore({ id: 'tb-bapp', name: 'TB Batch Approve', platforms: ['taobao'] })
+    const makeCand = (id: string, itemId: string, slotIndex: number, aspect: '3:4' | '1:1' = '3:4'): CandidateOut => ({
+      candidate_id: id,
+      item_id: itemId,
+      task_id: null,
+      image_path: `/tasks/t/${id}.jpg`,
+      prompt_version: 'v1',
+      model: 'gemini-3.1',
+      reference_images: [`https://example.com/s${slotIndex}.jpg`],
+      ai_review: { verdict: 'pass', reasons: [] },
+      human_review: null,
+      download_url: `/api/stores/tb-bapp/main-3-4/candidates/${id}/download`,
+      created_at: new Date().toISOString(),
+      slot_index: slotIndex,
+      source_index: slotIndex,
+      target_aspect: aspect,
+    })
+
+    const c1a = makeCand('cand-a1', 'id-a', 1, '3:4')
+    const c1b = makeCand('cand-a2', 'id-a', 2, '3:4')
+    const c1SquareOccupied = makeCand('cand-a-sq1', 'id-a', 1, '1:1')
+    const itemReview1: Main34Item = {
+      id: 'row-a',
+      store_id: 'tb-bapp',
+      item_id: 'id-a',
+      title: '批量确认商品1',
+      source_images: ['https://example.com/s1.jpg', 'https://example.com/s2.jpg'],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: c1a,
+      candidates: [c1a, c1b, c1SquareOccupied],
+      latest_writeback: null,
+    }
+
+    const c2 = makeCand('cand-b1', 'id-b', 1, '3:4')
+    const itemReview2: Main34Item = {
+      id: 'row-b',
+      store_id: 'tb-bapp',
+      item_id: 'id-b',
+      title: '批量确认商品2',
+      source_images: ['https://example.com/b1.jpg'],
+      current_3_4_images: [],
+      status: 'pending_human_review',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: c2,
+      candidates: [c2],
+      latest_writeback: null,
+    }
+
+    const itemMissing: Main34Item = {
+      id: 'row-c',
+      store_id: 'tb-bapp',
+      item_id: 'id-c',
+      title: '缺图商品3',
+      source_images: ['https://example.com/c1.jpg'],
+      current_3_4_images: [],
+      status: 'missing_3_4',
+      auto_retry_count: 0,
+      max_auto_retries: 2,
+      last_error: null,
+      last_scanned_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      latest_candidate: null,
+      latest_writeback: null,
+    }
+
+    vi.spyOn(main34Api, 'getItems').mockResolvedValue({
+      store_id: 'tb-bapp',
+      supported: true,
+      platforms: ['taobao'],
+      last_scanned_at: new Date().toISOString(),
+      counts: { pending_human_review: 2, missing_3_4: 1 },
+      items: [itemReview1, itemReview2, itemMissing],
+    })
+    const submitSpy = vi.spyOn(main34Api, 'submitHumanReview').mockImplementation(async (_sid, itemId) => ({
+      ...(itemId === 'id-a' ? itemReview1 : itemReview2),
+      status: 'pending_writeback',
+    }))
+
+    render(wrap(<MainImageWorkbench store={store} />))
+    await waitFor(() => {
+      expect(screen.getByText('批量确认商品1')).toBeInTheDocument()
+      expect(screen.getByText('缺图商品3')).toBeInTheDocument()
+    })
+
+    expect(screen.queryByTestId('batch-approve-btn')).toBeNull()
+
+    // Select only the ineligible missing_3_4 row first -> shows batchApproveNone without API call
+    const checkboxes = screen.getAllByRole('checkbox')
+    fireEvent.click(checkboxes[3])
+    const approveBtn = await screen.findByTestId('batch-approve-btn')
+    fireEvent.click(approveBtn)
+
+    await waitFor(() => {
+      expect(screen.getByText('所选商品中没有待人工看图项')).toBeInTheDocument()
+    })
+    expect(submitSpy).not.toHaveBeenCalled()
+
+    // Select all 3 items and batch approve -> approves only the 2 pending_human_review items
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(screen.getByTestId('batch-approve-btn'))
+
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('已确认 2 件商品，进入待补图')).toBeInTheDocument()
+    })
+    expect(submitSpy).toHaveBeenNthCalledWith(1, 'tb-bapp', 'id-a', {
+      decision: 'approve',
+      candidate_ids: ['cand-a1', 'cand-a2'],
+      checklist: { check1: true, check2: true, check3: true },
+    })
+    expect(submitSpy).toHaveBeenNthCalledWith(2, 'tb-bapp', 'id-b', {
+      decision: 'approve',
+      candidate_ids: ['cand-b1'],
+      checklist: { check1: true, check2: true, check3: true },
+    })
+  })
+
 })

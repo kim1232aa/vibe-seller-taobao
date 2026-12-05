@@ -148,7 +148,15 @@ PAGE_PRELUDE = r"""(() => {
     }
     return { el: null };
   }
-  window.__rpa = { find, visible, queryOne, selectNodes, splitPseudo };
+  window.__rpa = {
+    find,
+    visible,
+    queryOne,
+    selectNodes,
+    splitPseudo,
+    scopedDoc,
+    cleanXPath,
+  };
   return true;
 })()"""
 
@@ -196,13 +204,19 @@ def _j(value: Any) -> str:
 
 
 def expr_exists(target: Any, frame: Any = None) -> str:
-    """Build expression checking whether *target* exists and is visible."""
+    """Build expression checking *target* existence, visibility, disabled."""
     return (
         f'{PAGE_PRELUDE};(() => {{\n'
         f'  const hit = window.__rpa.find({_j(target)}, {_j(frame)});\n'
         '  if (hit.blocked) return { blocked: true };\n'
-        '  return { found: Boolean(hit.el), '
-        'visible: window.__rpa.visible(hit.el) };\n'
+        '  const el = hit.el;\n'
+        '  const disabled = Boolean(el && (el.disabled '
+        "|| (el.hasAttribute && el.hasAttribute('disabled')) "
+        "|| (el.getAttribute && el.getAttribute('aria-disabled') === 'true') "
+        "|| (typeof el.className === 'string' "
+        '&& /(?:^|[\\s_-])disabled(?:$|[\\s_-])/i.test(el.className))));\n'
+        '  return { found: Boolean(el), '
+        'visible: window.__rpa.visible(el), disabled };\n'
         '})()'
     )
 
@@ -417,17 +431,23 @@ def expr_query_all(
     container_selector: str | None = None,
     fields: dict[str, Any] | None = None,
     limit: int = 2000,
+    frame: Any = None,
 ) -> str:
     """Build expression querying all matching nodes and optional field specs."""
     cap = limit if isinstance(limit, int) and limit > 0 else 2000
+    frame_json = _j(frame)
     if container_selector or fields:
         sel_json = _j(str(container_selector or ''))
         fields_json = _j(fields or {})
         return (
             f'{PAGE_PRELUDE};(() => {{\n'
             '  try {\n'
+            f'    const scope = window.__rpa.scopedDoc({frame_json});\n'
+            '    if (scope.blocked) return { ok: false, blocked: true };\n'
+            '    if (scope.absent) return { ok: true, items: [] };\n'
+            '    const doc = scope.doc;\n'
             f'    const cap = {cap};\n'
-            f'    const nodes = Array.from(document.querySelectorAll({sel_json})).slice(0, cap);\n'
+            f'    const nodes = Array.from(doc.querySelectorAll({sel_json})).slice(0, cap);\n'
             f'    const spec = {fields_json};\n'
             '    const items = nodes.map((node) => {\n'
             '      if (!spec || typeof spec !== "object" || !Object.keys(spec).length) {\n'
@@ -456,19 +476,23 @@ def expr_query_all(
     return (
         f'{PAGE_PRELUDE};(() => {{\n'
         '  try {\n'
+        f'    const scope = window.__rpa.scopedDoc({frame_json});\n'
+        '    if (scope.blocked) return { ok: false, blocked: true };\n'
+        '    if (scope.absent) return { ok: true, items: [] };\n'
+        '    const doc = scope.doc;\n'
         f'    const by = {_j(by)};\n'
         f'    const value = {_j(value)};\n'
         f'    const cap = {cap};\n'
         '    let nodes = [];\n'
         "    if (by === 'xpath') {\n"
-        '      const r = document.evaluate(cleanXPath(value), document, null, '
+        '      const r = doc.evaluate(window.__rpa.cleanXPath(value), doc, null, '
         'XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);\n'
         '      for (let i = 0; i < r.snapshotLength && i < cap; i += 1) {\n'
         '        const el = r.snapshotItem(i);\n'
         '        if (el) nodes.push(el);\n'
         '      }\n'
         '    } else {\n'
-        '      nodes = window.__rpa.selectNodes(document, { by, value }).slice(0, cap);\n'
+        '      nodes = window.__rpa.selectNodes(doc, { by, value }).slice(0, cap);\n'
         '    }\n'
         '    return { ok: true, items: nodes.map((el) => ({ '
         "text: String(el.textContent == null ? '' : el.textContent).trim() })) };\n"

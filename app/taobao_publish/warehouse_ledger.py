@@ -5,11 +5,9 @@ import json
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import selectinload as _orm_placeholder
 from sqlalchemy.dialects.sqlite import insert
 
 from app.models.collect_publish import PublishRecord
-
 
 MODE = 'warehouse_copy'
 

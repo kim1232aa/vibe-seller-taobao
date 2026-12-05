@@ -18,6 +18,7 @@ import type {
   SlotAIReviewItem,
   RetryRequest,
   WritebackActionResponse,
+  DirectWritebackActionResponse,
   WritebackPlanResponse,
   AttachCandidateRequest,
   BatchJobOut,
@@ -148,8 +149,8 @@ export const api = {
     request(url, jsonInit('PUT', body), opts),
   patch: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
     request(url, jsonInit('PATCH', body), opts),
-  del: (url: string, opts?: RequestOptions & { signal?: AbortSignal }) =>
-    request(url, { method: 'DELETE', credentials: 'include' }, opts),
+  del: (url: string, body?: unknown, opts?: RequestOptions & { signal?: AbortSignal }) =>
+    request(url, body ? jsonInit('DELETE', body) : { method: 'DELETE', credentials: 'include' }, opts),
 }
 
 // ─── API tokens (external-agent access) ───────────────
@@ -203,16 +204,12 @@ export const uploadTaskAttachment = async (taskId: string, file: File) => {
 }
 
 // ─── 3:4 Main Image Workbench API (Strictly aligned with M14 Router) ───
-export type Main34AiGenerationMode = NonNullable<GenerateRequestBody['ai_mode']> | 'outpaint'
-type Main34GenerationBody<T> = Omit<T, 'ai_mode' | 'ai_modes'> & {
-  ai_mode?: Main34AiGenerationMode
-  ai_modes?: Record<string, Main34AiGenerationMode>
-}
+export type Main34AiGenerationMode = NonNullable<GenerateRequestBody['ai_mode']>
 
 export const main34Api = {
-  /** The model ids the server actually accepts, from its own catalogue. */
-  getAiModels: (storeId: string): Promise<Main34AiModels> =>
-    api.get(`/api/stores/${storeId}/main-3-4/ai-models`),
+  /** The model ids the server actually accepts, discovered from configured gateways. */
+  getAiModels: (storeId: string, refresh = false): Promise<Main34AiModels> =>
+    api.get(`/api/stores/${storeId}/main-3-4/ai-models${refresh ? '?refresh=1' : ''}`),
   openChallenge: (
     storeId: string,
   ): Promise<{ opened: boolean; url?: string | null; reason?: string | null }> =>
@@ -294,7 +291,7 @@ export const main34Api = {
   generate: (
     storeId: string,
     itemId: string,
-    body?: Main34GenerationBody<GenerateRequestBody>,
+    body?: GenerateRequestBody,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/generate`, body, {
       timeoutMs: LONG_TIMEOUT_MS,
@@ -316,11 +313,14 @@ export const main34Api = {
   retry: (
     storeId: string,
     itemId: string,
-    body?: Main34GenerationBody<RetryRequest>,
+    body?: RetryRequest,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/retry`, body || {}, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
+  resumeAiReview: (storeId: string, itemId: string, candidateId?: string): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/resume-ai-review`,
+      candidateId ? { candidate_id: candidateId } : {}, { timeoutMs: LONG_TIMEOUT_MS }),
   // Un-parks an item stuck in generating / ai_reviewing. 409 while it is
   // still younger than the server's minimum age.
   resetStuck: (storeId: string, itemId: string): Promise<WorkbenchItemOut> =>
@@ -436,6 +436,12 @@ export const main34Api = {
     payload: HumanReviewRequest,
   ): Promise<WorkbenchItemOut> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/human-review`, payload),
+  overrideAiReject: (
+    storeId: string,
+    itemId: string,
+    payload: HumanReviewRequest,
+  ): Promise<WorkbenchItemOut> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/override-ai-reject`, payload),
   getWritebackPlan: (
     storeId: string,
     itemId: string,
@@ -449,6 +455,14 @@ export const main34Api = {
     body?: WritebackRequestBody,
   ): Promise<WritebackActionResponse> =>
     api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/writeback`, body || {}, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+  directWriteback: (
+    storeId: string,
+    itemId: string,
+    body?: ReadbackRequestBody,
+  ): Promise<DirectWritebackActionResponse> =>
+    api.post(`/api/stores/${storeId}/main-3-4/items/${itemId}/direct-writeback`, body || {}, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
   readback: (
@@ -646,6 +660,8 @@ export interface Main34ReviewLoopEntry {
 export interface Main34BannerNotice {
   type: 'info' | 'error' | 'success'
   text: string
+  summary?: string
+  details?: { id: string; text: string; item?: WorkbenchItemOut; locateOnly?: boolean }[]
 }
 
 function countDispatchedSlots(item: WorkbenchItemOut, explicitSlots?: number[]): number {
@@ -741,50 +757,52 @@ function formatMain34ReviewReasons(res: AIReviewResponse): string {
   return reasons.length > 0 ? reasons.join('; ') : res.item.last_error || ''
 }
 
+export interface Main34GatewayStatus {
+  id: string
+  name: string
+  ok: boolean
+  error?: string | null
+  generation_count: number
+  review_count: number
+}
+
 /** What the server offers for the workbench pickers. */
 export interface Main34AiModels {
   generation_models: string[]
   default_generation_model: string
   review_models: string[]
   default_review_model: string
+  /** Display names for `<id>:` models added as extra gateways in Settings. */
+  provider_names?: Record<string, string>
+  /** Human-readable display labels from gateway `display_name` metadata. */
+  model_labels?: Record<string, string>
+  /** Per-gateway live discovery health summary. */
+  gateway_statuses?: Main34GatewayStatus[]
 }
 
 /** What the seller picked in the workbench toolbar (camelCase, UI-side). */
 export interface Main34MethodOptions {
-  generationMethod?: GenerateRequestBody['generation_method']
-  aiMode?: Main34AiGenerationMode
-  promptStyle?: 'extend' | 'white' | 'scene' | 'auto'
   aiModel?: string
 }
 
 /** The same choices in the snake_case keys the server's models declare. */
 export interface Main34MethodBody {
-  generation_method?: GenerateRequestBody['generation_method']
-  ai_mode?: Main34AiGenerationMode
-  prompt_style?: 'extend' | 'white' | 'scene' | 'auto'
+  generation_method: 'ai'
+  ai_mode: 'full_image'
+  prompt_style: 'auto'
   ai_model?: string
 }
 
-// One translation from toolbar state to request body. Every workbench call
-// that carries these choices goes through here: the server reads
-// snake_case only and drops an unknown key without a word, so a caller that
-// spreads the camelCase object would run with every choice lost.
-//
-// `generation_method` is ALWAYS sent, including for extend. The server
-// treats an omitted method as "keep each slot's previous method", so
-// leaving it out would make the visible 智能扩边 choice a no-op after a
-// slot had ever run as AI.
+// One translation from toolbar state to request body. Pure AI full-image
+// generation with AI-written briefs is always used; only the chosen model
+// varies.
 export function buildMain34MethodBody(
   options?: Main34MethodOptions,
-): Main34MethodBody | undefined {
-  const method = options?.generationMethod
-  if (!method) return undefined
-  const body: Main34MethodBody = { generation_method: method }
-  if (method !== 'ai') return body
+): Main34MethodBody {
   return {
-    ...body,
-    ...(options?.aiMode ? { ai_mode: options.aiMode } : {}),
-    ...(options?.promptStyle ? { prompt_style: options.promptStyle } : {}),
+    generation_method: 'ai',
+    ai_mode: 'full_image',
+    prompt_style: 'auto',
     ...(options?.aiModel ? { ai_model: options.aiModel } : {}),
   }
 }
@@ -793,6 +811,7 @@ export interface Main34SlotGenerateOptions {
   borrowSourceSlot?: number
   referenceSlots?: number[]
   targetAspect?: '3:4' | '1:1'
+  feedback?: string
 }
 
 export async function runMain34GenerateAndReview(
@@ -806,23 +825,21 @@ export async function runMain34GenerateAndReview(
   },
   options?: Main34MethodOptions & Main34SlotGenerateOptions & {
     slotIndices?: number[]
-    // Reviewer id from REVIEW_MODEL_OPTIONS; the server validates it.
+    // Reviewer id from server-discovered review_models; the server validates it.
     reviewModel?: string
   },
 ): Promise<{ item: WorkbenchItemOut; notice: Main34BannerNotice | null } | null> {
   const slotIndices = options?.slotIndices
   const isSlotRetry = Boolean(slotIndices && slotIndices.length > 0)
-  const effectiveMethodOpts: Main34MethodOptions | undefined =
-    options?.targetAspect === '1:1' && options?.generationMethod !== 'ai'
-      ? { ...options, generationMethod: 'ai' }
-      : options
-  const methodBody = buildMain34MethodBody(effectiveMethodOpts)
+  const methodBody = buildMain34MethodBody(options)
+  const cleanFeedback = options?.feedback?.trim()
   const extraRefFields = {
     ...(options?.borrowSourceSlot ? { borrow_source_slot: options.borrowSourceSlot } : {}),
     ...(options?.referenceSlots && options.referenceSlots.length > 0
       ? { reference_slots: options.referenceSlots }
       : {}),
     ...(options?.targetAspect ? { target_aspect: options.targetAspect } : {}),
+    ...(cleanFeedback ? { feedback: cleanFeedback } : {}),
   }
   const canGenerateDirectly =
     item.status === 'missing_3_4' ||
@@ -836,29 +853,19 @@ export async function runMain34GenerateAndReview(
 
   let generated: WorkbenchItemOut
   if (isInitial || (isSlotRetry && canGenerateDirectly)) {
-    const genBody: Main34GenerationBody<GenerateRequestBody> | undefined =
-      isSlotRetry || methodBody || Object.keys(extraRefFields).length > 0
-        ? {
-            ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
-            ...extraRefFields,
-            ...(methodBody || {}),
-          }
-        : undefined
-    generated = genBody
-      ? await main34Api.generate(storeId, item.item_id, genBody)
-      : await main34Api.generate(storeId, item.item_id)
+    const genBody: GenerateRequestBody = {
+      ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
+      ...extraRefFields,
+      ...methodBody,
+    }
+    generated = await main34Api.generate(storeId, item.item_id, genBody)
   } else {
-    const retryBody: Main34GenerationBody<RetryRequest> | undefined =
-      isSlotRetry || methodBody || Object.keys(extraRefFields).length > 0
-        ? {
-            ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
-            ...extraRefFields,
-            ...(methodBody || {}),
-          }
-        : undefined
-    generated = retryBody
-      ? await main34Api.retry(storeId, item.item_id, retryBody)
-      : await main34Api.retry(storeId, item.item_id)
+    const retryBody: RetryRequest = {
+      ...(isSlotRetry ? { slot_indices: slotIndices } : {}),
+      ...extraRefFields,
+      ...methodBody,
+    }
+    generated = await main34Api.retry(storeId, item.item_id, retryBody)
   }
 
   if (!callbacks.isActive() || !generated) return null

@@ -14,6 +14,7 @@ from typing import Any
 
 from app.main_3_4.qianniu_spec import MAX_MAIN_3_4_SLOTS
 from app.main_3_4.sucai_readback import (
+    ReadbackMismatchReason,
     _is_portrait_3_4,
     _match_slot_identities,
     images_match_identity,
@@ -55,6 +56,7 @@ class MultiSlotReadbackEvaluation:
     status: ReadbackStatus
     error: str | None
     per_slot: tuple[SlotReadbackResult, ...]
+    dimensions_pending: bool = False
 
 
 def _extract_live_occupancy_map(
@@ -472,6 +474,28 @@ def _pair_compact_observed(
     return assigned
 
 
+def _slot_result(
+    exp: ExpectedSlotImage,
+    obs: MeasuredSlotImage | None,
+    *,
+    matched: bool,
+    reason: str | None,
+    detail: str,
+) -> SlotReadbackResult:
+    return SlotReadbackResult(
+        slot_index=exp.slot_index,
+        matched=matched,
+        reason=reason,
+        expected_url=exp.expected_url,
+        expected_image_id=exp.expected_image_id,
+        observed_url=obs.url if obs is not None else None,
+        observed_image_id=obs.image_id if obs is not None else None,
+        observed_width=obs.width if obs is not None else None,
+        observed_height=obs.height if obs is not None else None,
+        detail=detail,
+    )
+
+
 def _evaluate_one_slot(
     exp: ExpectedSlotImage,
     obs: MeasuredSlotImage | None,
@@ -484,77 +508,54 @@ def _evaluate_one_slot(
             'expected_image_id; refusing to verify newly written slot '
             'without uploaded image identity'
         )
-        return SlotReadbackResult(
-            slot_index=exp.slot_index,
-            matched=False,
-            reason='identity_unknown',
-            expected_url=exp.expected_url,
-            expected_image_id=exp.expected_image_id,
-            observed_url=obs.url if obs is not None else None,
-            observed_image_id=obs.image_id if obs is not None else None,
-            observed_width=obs.width if obs is not None else None,
-            observed_height=obs.height if obs is not None else None,
-            detail=msg,
+        return _slot_result(
+            exp, obs, matched=False, reason='identity_unknown', detail=msg
         )
     if obs is None:
-        return SlotReadbackResult(
-            slot_index=exp.slot_index,
+        return _slot_result(
+            exp,
+            None,
             matched=False,
             reason='missing_slot',
-            expected_url=exp.expected_url,
-            expected_image_id=exp.expected_image_id,
-            detail=(
-                f'Slot {exp.slot_index}: expected {_describe_expected(exp)}, '
-                'got empty/missing'
-            ),
-        )
-    if not _is_portrait_3_4(obs, tolerance=tolerance):
-        return SlotReadbackResult(
-            slot_index=exp.slot_index,
-            matched=False,
-            reason='non_3_4_ratio',
-            expected_url=exp.expected_url,
-            expected_image_id=exp.expected_image_id,
-            observed_url=obs.url,
-            observed_image_id=obs.image_id,
-            observed_width=obs.width,
-            observed_height=obs.height,
-            detail=(
-                f'Slot {exp.slot_index}: expected 3:4 image '
-                f'{_describe_expected(exp)}, got non-3:4 '
-                f'{obs.width}x{obs.height} ({obs.url})'
-            ),
+            detail=f'Slot {exp.slot_index}: expected {_describe_expected(exp)}, '
+            'got empty/missing',
         )
     exp_measured = MeasuredSlotImage(
-        url=exp.expected_url or '',
-        image_id=exp.expected_image_id,
+        url=exp.expected_url or '', image_id=exp.expected_image_id
     )
     if not images_match_identity(exp_measured, obs):
-        return SlotReadbackResult(
-            slot_index=exp.slot_index,
+        return _slot_result(
+            exp,
+            obs,
             matched=False,
             reason='wrong_image',
-            expected_url=exp.expected_url,
-            expected_image_id=exp.expected_image_id,
-            observed_url=obs.url,
-            observed_image_id=obs.image_id,
-            observed_width=obs.width,
-            observed_height=obs.height,
-            detail=(
-                f'Slot {exp.slot_index}: expected '
-                f'{_describe_expected(exp)}, got {_describe_observed(obs)}'
-            ),
+            detail=f'Slot {exp.slot_index}: expected {_describe_expected(exp)}, '
+            f'got {_describe_observed(obs)}',
         )
-    return SlotReadbackResult(
-        slot_index=exp.slot_index,
+    if obs.width is None or obs.height is None:
+        return _slot_result(
+            exp,
+            obs,
+            matched=False,
+            reason='dimensions_pending',
+            detail=f'Slot {exp.slot_index}: dimensions pending for '
+            f'{_describe_observed(obs)}',
+        )
+    if not _is_portrait_3_4(obs, tolerance=tolerance):
+        return _slot_result(
+            exp,
+            obs,
+            matched=False,
+            reason='non_3_4_ratio',
+            detail=f'Slot {exp.slot_index}: expected 3:4 image '
+            f'{_describe_expected(exp)}, got non-3:4 '
+            f'{obs.width}x{obs.height} ({obs.url})',
+        )
+    return _slot_result(
+        exp,
+        obs,
         matched=True,
         reason=None,
-        expected_url=exp.expected_url,
-        expected_image_id=exp.expected_image_id,
-        observed_url=obs.url,
-        observed_image_id=obs.image_id,
-        observed_width=obs.width,
-        observed_height=obs.height,
         detail=f'Slot {exp.slot_index}: matched {_describe_observed(obs)}',
     )
 
@@ -570,6 +571,7 @@ def verify_readback_slots(
     expected_slots: Sequence[ExpectedSlotImage | dict[str, Any]] | None = None,
     require_reload: bool = True,
     tolerance: float = DEFAULT_ASPECT_TOLERANCE,
+    allow_pending_dimensions: bool = True,
 ) -> MultiSlotReadbackEvaluation:
     """Verify post-reload ``td[3]`` snapshot slot-by-slot and return full evidence."""
     slots, has_explicit_slots = _normalize_expected_slots(
@@ -730,6 +732,7 @@ def verify_readback_slots(
 
     # Cross-check through sucai_readback.verify_sucai_readback when baseline
     # and all expected identities are present so both verifiers never diverge.
+    sucai_pending_detail: str | None = None
     if (
         before_snapshot is not None
         and all(_has_expected_identity(exp) for exp in slots)
@@ -756,17 +759,35 @@ def verify_readback_slots(
             expected_empty_slot_count=exp_empty,
             require_reload=require_reload,
             tolerance=tolerance,
+            allow_pending_dimensions=allow_pending_dimensions,
         )
         if not sucai_check.matched:
-            extra_errors.append(sucai_check.detail)
+            if sucai_check.reason is ReadbackMismatchReason.DIMENSIONS_PENDING:
+                sucai_pending_detail = sucai_check.detail
+            else:
+                extra_errors.append(sucai_check.detail)
 
     slot_errors = [item.detail for item in per_slot if not item.matched]
+    only_pending = not extra_errors and (
+        (
+            bool(slot_errors)
+            and all(
+                item.reason == 'dimensions_pending'
+                for item in per_slot
+                if not item.matched
+            )
+        )
+        or (bool(sucai_pending_detail) and not slot_errors)
+    )
+    if sucai_pending_detail:
+        extra_errors.append(sucai_pending_detail)
     all_errors = [*slot_errors, *extra_errors]
     if all_errors:
         return MultiSlotReadbackEvaluation(
             status=ReadbackStatus.MISMATCH,
             error='; '.join(all_errors),
             per_slot=per_slot,
+            dimensions_pending=only_pending,
         )
 
     return MultiSlotReadbackEvaluation(

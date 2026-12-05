@@ -1,6 +1,6 @@
 """Single-attempt client for the Qianniu H5 MTOP protocol."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import hashlib
@@ -12,6 +12,8 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 import httpx
+
+from app.main_3_4.x5sec import find_punish_url
 
 BASE_URL = 'https://h5api.m.taobao.com/h5'
 APP_KEY = '12574478'
@@ -95,6 +97,7 @@ class MtopResponse:
     data: dict[str, Any] = field(default_factory=dict)
     error_kind: MtopErrorKind | None = None
     error: str = ''
+    punish_url: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -169,16 +172,49 @@ def response_block(
     return None
 
 
+def extract_punish_url(
+    location: str,
+    payload: object,
+    raw: str = '',
+    *,
+    origin: str = BASE_URL,
+) -> str | None:
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data')
+    candidates: list[str] = [location]
+    if isinstance(data, dict) and data.get('url'):
+        candidates.append(str(data.get('url')))
+    if body.get('url'):
+        candidates.append(str(body.get('url')))
+    if raw:
+        candidates.append(raw)
+    for item in candidates:
+        found = find_punish_url(item, origin=origin)
+        if found:
+            return found
+    return None
+
+
 def classify_mtop_response(response: httpx.Response) -> MtopResponse:
     try:
         body = response.json()
     except ValueError:
         body = None
-    kind = response_block(
-        response.status_code, response.headers.get('location', ''), body
+    location = response.headers.get('location', '')
+    kind = response_block(response.status_code, location, body)
+    punish_url = extract_punish_url(
+        location, body, response.text, origin=BASE_URL
     )
+    if kind is None and punish_url:
+        kind = MtopErrorKind.HUMAN_REQUIRED
     if kind is not None:
-        return MtopResponse(error_kind=kind, error=kind.value)
+        return MtopResponse(
+            error_kind=kind,
+            error=kind.value,
+            punish_url=punish_url
+            if kind is MtopErrorKind.HUMAN_REQUIRED
+            else None,
+        )
     if not response.is_success:
         return MtopResponse(
             error_kind=(
@@ -317,3 +353,73 @@ async def call_mtop(
             error=f'MTOP network failure ({type(exc).__name__})',
         )
     return classified
+
+
+async def bootstrap_mtop_tokens(
+    session_cookies: MutableMapping[str, str],
+    *,
+    client: httpx.AsyncClient | None = None,
+    t_ms: int | None = None,
+) -> MtopResponse:
+    """Request a fresh ``_m_h5_tk`` pair when a login cookie already exists."""
+    cookie2 = session_cookies.get('cookie2')
+    if not _valid_cookie_pair('cookie2', cookie2):
+        return MtopResponse(
+            error_kind=MtopErrorKind.MISSING_SESSION_COOKIE,
+            error='Log into the bound Qianniu store and refresh its session',
+        )
+    if (
+        session_cookies.get('_m_h5_tk', '').partition('_')[0]
+        and session_cookies.get('_m_h5_tk_enc')
+    ):
+        return MtopResponse()
+    stamp = time.time_ns() // 1_000_000 if t_ms is None else t_ms
+    probe = serialize_mtop_data({
+        'url': '/taobao/manager/async.htm?optType=queryTabNum',
+        'jsonBody': serialize_mtop_data({'tab': 'all_sucai'}),
+    })
+    params = {
+        'jsv': '2.6.1',
+        'appKey': APP_KEY,
+        't': str(stamp),
+        'api': 'mtop.taobao.sell.pc.manage.async',
+        'v': '1.0',
+        'ttid': '11320@taobao_WEB_9.9.99',
+        'type': 'originaljson',
+        'dataType': 'json',
+        'data': probe,
+    }
+    headers = {
+        'Accept': 'application/json',
+        'Origin': ORIGIN,
+        'Referer': (
+            f'{ORIGIN}/home.htm/SellManage/all_sucai?current=1&pageSize=20'
+        ),
+        **browser_client_headers(),
+        'Cookie': format_cookie_header(session_cookies, required=('cookie2',)),
+    }
+    try:
+        async with httpx.AsyncClient(trust_env=False) as default_client:
+            http = client or default_client
+            response = await http.get(
+                f'{BASE_URL}/mtop.taobao.sell.pc.manage.async/1.0/',
+                params=params,
+                headers=headers,
+                follow_redirects=False,
+                timeout=15,
+            )
+    except (httpx.HTTPError, OSError) as exc:
+        return MtopResponse(
+            error_kind=MtopErrorKind.NETWORK_ERROR,
+            error=f'MTOP network failure ({type(exc).__name__})',
+        )
+    new_tk = response.cookies.get('_m_h5_tk')
+    new_enc = response.cookies.get('_m_h5_tk_enc')
+    if (
+        _valid_cookie_pair('_m_h5_tk', new_tk)
+        and _valid_cookie_pair('_m_h5_tk_enc', new_enc)
+        and new_tk.partition('_')[0]
+    ):
+        session_cookies['_m_h5_tk'] = new_tk
+        session_cookies['_m_h5_tk_enc'] = new_enc
+    return classify_mtop_response(response)

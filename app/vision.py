@@ -14,14 +14,23 @@ from pathlib import Path
 import httpx
 
 from app import (
+    request_log,
     vision_birdsun,
     vision_catalog,
+    vision_gateways,
     vision_magpie,
     vision_models,
     vision_nano_banana,
 )
 from app.config import VIBE_SELLER_DIR
-from app.events.bus import event_bus
+from app.vision_confirms import (  # noqa: F401 - re-exported API
+    create_confirm,
+    discard_confirm,
+    get_pending_request,
+    interrupt_pending_confirm,
+    resolve_confirm,
+    supersede_pending,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +53,7 @@ kie_reference_capability = vision_magpie.kie_reference_capability
 magpie_capabilities = vision_magpie.magpie_capabilities
 magpie_catalog_public = vision_magpie.magpie_catalog_public
 magpie_headers = vision_magpie.magpie_headers
+magpie_is_loopback = vision_magpie.magpie_is_loopback
 magpie_size = vision_magpie.magpie_size
 validate_default_provider = vision_magpie.validate_default_provider
 validate_magpie_base_url = vision_magpie.validate_magpie_base_url
@@ -134,13 +144,13 @@ def get_default_provider() -> str:
 
 
 def resolve_provider(provider: str | None, model: str | None = None) -> str:
-    """``kie``/``magpie``/``birdsun`` (falls back to ``default_provider``)."""
-    if model and '/' in model:
-        return 'magpie'
+    """Keep a selected gateway before applying the legacy Magpie ID rule."""
     p = (provider or '').strip().lower()
-    if p in ('kie', 'magpie', 'birdsun', 'nano'):
+    if p in ('birdsun', 'nano'):
         return p
-    return get_default_provider()
+    if vision_gateways.is_unified_gateway_model(model):
+        return 'magpie'
+    return p if p in ('kie', 'magpie') else get_default_provider()
 
 
 def resolve_request_model(
@@ -229,12 +239,19 @@ def config_update_kwargs(body: dict) -> dict:
     out: dict = {k: body.get(k) or '' for k in keys if k in body}
     if 'default_provider' in body:
         out['default_provider'] = body.get('default_provider')
+    gateway = vision_gateways.gateway_updates(
+        body, load_vision_config().get(vision_gateways.IMAGE_PROVIDERS_KEY)
+    )
+    if gateway:
+        out['extra'] = gateway
     return out
 
 
 def vision_ready() -> bool:
     """True when any image backend can run (or VISION_FAKE)."""
-    return is_fake() or bool(get_kie_api_key()) or backend_configured('magpie')
+    return is_fake() or any(
+        backend_configured(p) for p in ('kie', 'magpie', 'birdsun', 'nano')
+    )
 
 
 # ─────────────────────────── config ───────────────────────────
@@ -256,8 +273,13 @@ def save_vision_config(
     magpie_api_key=_UNSET,
     magpie_base_url=_UNSET,
     default_provider=_UNSET,
+    extra=_UNSET,
 ) -> None:
-    """Persist vision config (0600). Validates before any file write."""
+    """Persist vision config (0600). Validates before any file write.
+
+    *extra* is a pre-validated ``{file_key: value}`` map (gateway fields,
+    workbench model lists); a ``None`` value removes the key.
+    """
     validated_base = (
         validate_magpie_base_url(magpie_base_url, allow_empty=True)
         if magpie_base_url is not _UNSET
@@ -277,6 +299,12 @@ def save_vision_config(
         cfg['magpie_base_url'] = validated_base
     if validated_provider is not _UNSET:
         cfg['default_provider'] = validated_provider
+    if extra is not _UNSET:
+        for key, value in extra.items():
+            if value is None:
+                cfg.pop(key, None)
+            else:
+                cfg[key] = value
     VISION_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     try:
         VISION_CONFIG_PATH.chmod(0o600)
@@ -308,6 +336,10 @@ def get_magpie_base_url() -> str | None:
         return env.rstrip('/')
     url = (load_vision_config().get('magpie_base_url') or '').strip()
     return url.rstrip('/') or None
+
+
+def get_image_providers() -> list[dict]:
+    return vision_gateways.configured_image_providers(load_vision_config())
 
 
 def get_birdsun_api_keys() -> list[str]:
@@ -360,106 +392,43 @@ def is_fake() -> bool:
 
 def backend_configured(provider: str | None) -> bool:
     """Whether the named backend has credentials (not VISION_FAKE)."""
-    if resolve_provider(provider) == 'magpie':
-        return bool(get_magpie_api_key() and get_magpie_base_url())
+    backend = resolve_provider(provider)
+    if backend == 'magpie':
+        return bool(get_magpie_base_url())
+    if backend == 'birdsun':
+        return bool(get_birdsun_api_keys())
+    if backend == 'nano':
+        return bool(get_nano_banana_api_key() and get_nano_banana_base())
     return bool(get_kie_api_key())
 
 
-# Confirm registry: never times out; one pending card per task.
-
-_pending_confirms: dict[str, asyncio.Future] = {}
-_pending_by_task: dict[str, str] = {}  # task_id -> request_id
-_pending_payload: dict[str, dict] = {}  # card payload for reconnect
-
-
-def create_confirm(
-    request_id: str, task_id: str, payload: dict | None = None
-) -> asyncio.Future:
-    """Register a pending confirmation and return its future."""
-    fut: asyncio.Future = asyncio.get_event_loop().create_future()
-    _pending_confirms[request_id] = fut
-    _pending_by_task[task_id] = request_id
-    _pending_payload[request_id] = payload or {}
-    return fut
-
-
-def get_pending_request(task_id: str) -> dict | None:
-    """Still-pending confirm card for ``task_id``, or None."""
-    req_id = _pending_by_task.get(task_id)
-    if not req_id:
-        return None
-    fut = _pending_confirms.get(req_id)
-    if fut is None or fut.done():
-        return None
-    return {'request_id': req_id, **_pending_payload.get(req_id, {})}
-
-
-def supersede_pending(task_id: str) -> str | None:
-    """Resolve any pending confirm for this task as superseded.
-
-    Returns the superseded request_id (for an expiry event) or None.
-    """
-    old_id = _pending_by_task.get(task_id)
-    if not old_id:
-        return None
-    fut = _pending_confirms.get(old_id)
-    if fut is not None and not fut.done():
-        fut.set_result({'action': 'superseded'})
-        return old_id
-    return None
-
-
-def resolve_confirm(request_id: str, payload: dict) -> bool:
-    """Resolve a pending confirmation. Returns False if unknown/done."""
-    fut = _pending_confirms.get(request_id)
-    if fut is None or fut.done():
-        return False
-    fut.set_result(payload)
-    return True
-
-
-def discard_confirm(request_id: str, task_id: str | None = None) -> None:
-    _pending_confirms.pop(request_id, None)
-    _pending_payload.pop(request_id, None)
-    if task_id and _pending_by_task.get(task_id) == request_id:
-        _pending_by_task.pop(task_id, None)
-
-
-async def interrupt_pending_confirm(task_id: str) -> bool:
-    """Retire a pending confirm as ``interrupted`` when the user chats."""
-    pending = get_pending_request(task_id)
-    if not pending:
-        return False
-    resolve_confirm(pending['request_id'], {'action': 'interrupted'})
-    await event_bus.emit(
-        'image_request_interrupted',
-        {'task_id': task_id, 'request_id': pending['request_id']},
-    )
-    return True
-
-
 async def _upload_local_file(
-    client: httpx.AsyncClient, path: Path, api_key: str
+    client: httpx.AsyncClient, path: Path, api_key: str, model: str
 ) -> str:
     """Base64-upload a local image to kie.ai, return its temp URL."""
     raw = await asyncio.to_thread(path.read_bytes)
     data = base64.b64encode(raw).decode('ascii')
     ext = path.suffix.lstrip('.').lower() or 'png'
-    resp = await client.post(
-        f'{_KIE_UPLOAD_BASE}/api/file-base64-upload',
-        headers={'Authorization': f'Bearer {api_key}'},
-        json={
-            'base64Data': f'data:image/{ext};base64,{data}',
-            'uploadPath': 'images',
-            'fileName': path.name,
-        },
-    )
-    body = resp.json()
-    url = (body.get('data') or {}).get('downloadUrl') or (
-        body.get('data') or {}
-    ).get('url')
-    if not url:
-        raise RuntimeError(f'kie.ai upload failed: {body}')
+    with request_log.track_call(
+        base_url='https://kie.ai', model=model, operation='image_upload',
+        credential=api_key, reference_count=1,
+    ) as call:
+        resp = await client.post(
+            f'{_KIE_UPLOAD_BASE}/api/file-base64-upload',
+            headers={'Authorization': f'Bearer {api_key}'},
+            json={
+                'base64Data': f'data:image/{ext};base64,{data}',
+                'uploadPath': 'images',
+                'fileName': path.name,
+            },
+        )
+        call.observe(resp)
+        body = resp.json()
+        url = (body.get('data') or {}).get('downloadUrl') or (
+            body.get('data') or {}
+        ).get('url')
+        if not url:
+            raise RuntimeError(f'kie.ai upload failed: {body}')
     return url
 
 
@@ -471,7 +440,7 @@ def _resolve_local_path_sync(ref: str, task_dir: Path) -> Path | None:
 
 
 async def _resolve_reference(
-    client: httpx.AsyncClient, ref: str, task_dir: Path, api_key: str
+    client: httpx.AsyncClient, ref: str, task_dir: Path, api_key: str, model: str
 ) -> str | None:
     """Turn a reference (URL or workspace path) into a kie.ai URL."""
     if ref.startswith(('http://', 'https://')):
@@ -479,7 +448,7 @@ async def _resolve_reference(
     local = await asyncio.to_thread(_resolve_local_path_sync, ref, task_dir)
     if local is None:
         return None
-    return await _upload_local_file(client, local, api_key)
+    return await _upload_local_file(client, local, api_key, model)
 
 
 # kie.ai poll budget is per resolution tier (4K tails past 240s).
@@ -656,19 +625,22 @@ async def _generate_magpie(
     client: httpx.AsyncClient | None = None,
     edit_references: bool = False,
 ) -> bytes:
-    api_key = get_magpie_api_key()
-    return await vision_magpie.generate_magpie(
-        api_key=api_key,
-        base_url=get_magpie_base_url(),
-        masked_key=mask_key(api_key),
-        prompt=prompt,
-        model=model,
-        aspect_ratio=aspect_ratio,
-        reference_images=reference_images,
-        task_dir=task_dir,
-        client=client,
-        edit_references=edit_references,
-    )
+    provider_id, model = vision_gateways.split_gateway_model(model)
+    if provider_id:
+        providers = get_image_providers()
+        provider = next((p for p in providers if p['id'] == provider_id), None)
+        if provider is None or not model:
+            raise VisionConfigError(f'Image provider unavailable: {provider_id}')
+        base_url, api_key = provider['base_url'], provider.get('api_key')
+    else:
+        base_url, api_key = get_magpie_base_url(), get_magpie_api_key()
+    with request_log.gateway_scope(provider_id):
+        return await vision_magpie.generate_unified_gateway(
+            api_key=api_key, base_url=base_url, mask=mask_key,
+            prompt=prompt, model=model, aspect_ratio=aspect_ratio,
+            reference_images=reference_images, task_dir=task_dir,
+            client=client, edit_references=edit_references,
+        )
 
 
 async def _generate_birdsun(
@@ -745,7 +717,9 @@ async def _generate_kie(
         else:
             resolved: list[str] = []
             for ref in reference_images or []:
-                url = await _resolve_reference(client, ref, task_dir, api_key)
+                url = await _resolve_reference(
+                    client, ref, task_dir, api_key, m.id,
+                )
                 if url:
                     resolved.append(url)
 
@@ -758,15 +732,21 @@ async def _generate_kie(
             if aspect_ratio:
                 apply_kie_ratio(image_input, kie_family_id(model), aspect_ratio)
 
-            create = await client.post(
-                f'{_KIE_BASE}/api/v1/jobs/createTask',
-                headers={'Authorization': f'Bearer {api_key}'},
-                json={'model': m.slug, 'input': image_input},
-            )
-            cbody = create.json()
-            kie_task = (cbody.get('data') or {}).get('taskId')
-            if not kie_task:
-                raise RuntimeError(f'kie.ai createTask failed: {cbody}')
+            with request_log.track_call(
+                base_url='https://kie.ai', model=m.id, operation='image_create',
+                credential=api_key, prompt=prompt,
+                reference_count=len(resolved), size=aspect_ratio,
+            ) as call:
+                create = await client.post(
+                    f'{_KIE_BASE}/api/v1/jobs/createTask',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                    json={'model': m.slug, 'input': image_input},
+                )
+                call.observe(create)
+                cbody = create.json()
+                kie_task = (cbody.get('data') or {}).get('taskId')
+                if not kie_task:
+                    raise RuntimeError(f'kie.ai createTask failed: {cbody}')
 
         budget_s = poll_budget_s(m)
         result_url = None

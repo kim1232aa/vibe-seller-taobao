@@ -1,6 +1,8 @@
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.store_markets import default_markets
 
 
 class StoreCreate(BaseModel):
@@ -9,9 +11,30 @@ class StoreCreate(BaseModel):
     browser_config: dict = {}
     ziniao_account_id: str | None = None
     browser_oauth: str | None = None
-    platforms: list[str] = ['taobao']
-    countries: list[str] = ['US']
-    platform_countries: dict[str, list[str]] = {}
+    platforms: list[str] = Field(default_factory=lambda: ['taobao'])
+    countries: list[str] = Field(default_factory=list)
+    platform_countries: dict[str, list[str]] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def fill_omitted_markets(self):
+        supplied = self.model_fields_set.copy()
+        if self.platform_countries and 'platforms' not in supplied:
+            self.platforms = list(self.platform_countries)
+        if 'platform_countries' not in supplied:
+            self.platform_countries = default_markets(self.platforms)
+            if len(self.platforms) == 1 and 'countries' in supplied:
+                self.platform_countries[self.platforms[0]] = self.countries[:]
+            elif 'countries' in supplied:
+                # A flat list cannot assign sites to multiple marketplaces.
+                self.platform_countries = {}
+        if 'countries' not in supplied:
+            markets = self.platform_countries or default_markets(self.platforms)
+            self.countries = list(
+                dict.fromkeys(
+                    country for sites in markets.values() for country in sites
+                )
+            )
+        return self
 
 
 class StoreUpdate(BaseModel):

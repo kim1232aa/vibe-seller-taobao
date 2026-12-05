@@ -51,8 +51,10 @@ from app.config import DOWNLOADS_DIR
 logger = logging.getLogger(__name__)
 
 # Where prior sessions' files go. Excluded from the sweep so archives
-# never nest inside each other.
+# never nest inside each other. Persistent material_center assets created
+# by earlier builds under downloads/<slug>/material_center are also kept.
 ARCHIVE_NAME = '_prev'
+PROTECTED_NAMES = frozenset({ARCHIVE_NAME, 'material_center'})
 
 
 def prepare_download_dir(slug: str) -> Path:
@@ -74,7 +76,7 @@ def archive_previous(dl_dir: Path) -> Path:
     """
     dl_dir.mkdir(parents=True, exist_ok=True)
     try:
-        stale = [p for p in dl_dir.iterdir() if p.name != ARCHIVE_NAME]
+        stale = [p for p in dl_dir.iterdir() if p.name not in PROTECTED_NAMES]
         if not stale:
             return dl_dir
         stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')

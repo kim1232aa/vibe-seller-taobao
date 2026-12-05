@@ -540,7 +540,7 @@ def store_taobao_platforms(raw_platforms: str | None) -> list[str]:
     """Filter a serialized ``Store.platforms`` field to managed sellers."""
     try:
         parsed = json.loads(raw_platforms) if raw_platforms else []
-    except ValueError:
+    except (TypeError, ValueError):
         return []
     if not isinstance(parsed, list):
         return []

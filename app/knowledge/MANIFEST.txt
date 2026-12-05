@@ -1,7 +1,9 @@
 CATALOG.md
 common/amazon-sites.md
 common/noon-sites.md
+common/pdd-sites.md
 common/skill-environment.md
 common/taobao-sites.md
+common/taobao-workbenches.md
 common/ziniao-block-page.md
 common/ziniao-browser.md

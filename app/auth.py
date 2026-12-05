@@ -43,16 +43,18 @@ SERVICE_TOKEN_EXPIRE = timedelta(days=7)
 
 
 def create_token(
-    user_id: str, role: str, *, expires_delta: timedelta | None = None
+    user_id: str,
+    role: str,
+    *,
+    expires_delta: timedelta | None = None,
+    password_verified: bool = False,
 ) -> str:
-    """Sign a JWT. Defaults to the long-lived service-token TTL; pass
-    ``expires_delta=USER_SESSION_EXPIRE`` for interactive logins."""
+    """Sign a JWT, marking password-verified web sessions when applicable."""
     expire = datetime.now(UTC) + (expires_delta or SERVICE_TOKEN_EXPIRE)
-    return jwt.encode(
-        {'sub': user_id, 'role': role, 'exp': expire},
-        JWT_SECRET,
-        algorithm=ALGORITHM,
-    )
+    claims = {'sub': user_id, 'role': role, 'exp': expire}
+    if password_verified:
+        claims['password_verified'] = True
+    return jwt.encode(claims, JWT_SECRET, algorithm=ALGORITHM)
 
 
 def set_session_cookie(response: Response, token: str) -> None:
@@ -177,6 +179,9 @@ async def get_current_user(
             if user and user.is_active:
                 via = 'session' if cookie_token else 'service'
                 request.state.auth_via = via
+                request.state.password_verified_session = (
+                    via == 'session' and payload.get('password_verified') is True
+                )
                 set_request_actor(actor_for(user, via))
                 set_via(via_for_request(request.url.path, via))
                 return user

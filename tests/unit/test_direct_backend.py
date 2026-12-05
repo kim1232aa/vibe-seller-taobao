@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from unittest.mock import AsyncMock
 
@@ -10,7 +11,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app import attachment_markdown, schedule_plan_review, telemetry_tasks
+from app import (
+    attachment_markdown,
+    platform,
+    schedule_plan_review,
+    telemetry_tasks,
+)
 from app.ai import (
     claude_backend_persist,
     claude_backend_stream,
@@ -39,6 +45,32 @@ _OPENAI_ENV = {
 }
 _RESULT_TOOL = 'vibe_seller_set_task_result'
 _READ_MCP_TOOL = 'vibe_seller_list_stores'
+
+
+@pytest.mark.parametrize('has_git_bash', [True, False])
+def test_shell_launch_ignores_wsl_aliases(tmp_path, monkeypatch, has_git_bash):
+    system_bash = tmp_path / 'System32' / 'bash.exe'
+    store_bash = tmp_path / 'WindowsApps' / 'bash.exe'
+    git_bash = tmp_path / 'Git usr' / 'bin' / 'bash.exe'
+    for bash in (system_bash, store_bash, git_bash):
+        bash.parent.mkdir(parents=True)
+        bash.touch(mode=0o755)
+    path = [store_bash.parent, system_bash.parent]
+    if has_git_bash:
+        path.append(git_bash.parent)
+    monkeypatch.setenv('PATH', os.pathsep.join(map(str, path)))
+    monkeypatch.setattr(platform, 'IS_WINDOWS', True)
+    monkeypatch.setattr(direct_tools, 'IS_WINDOWS', True)
+    monkeypatch.setattr(direct_tools, 'apply_agent_venv_path', lambda *_: None)
+    monkeypatch.setenv('COMSPEC', 'cmd.exe')
+
+    argv, env = direct_tools._shell_launch('echo hello', 'task-test', None)
+
+    if has_git_bash:
+        assert argv == [str(git_bash), '-c', 'echo hello']
+        assert env['PATH'].split(os.pathsep)[0] == str(git_bash.parent)
+    else:
+        assert argv == ['cmd.exe', '/d', '/c', 'echo hello']
 
 
 def _mcp_definition(name):

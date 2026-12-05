@@ -416,7 +416,7 @@ async def _cycle_unix() -> None:
 
 async def run_cycle() -> None:
     """One background update cycle. The watch loop owns the calls."""
-    if snapshot()['state'] == RESTARTING:
+    if snapshot()['state'] == RESTARTING or channel_of(get_version()) == 'dev':
         return
     if sys.platform == 'win32':
         await asyncio.to_thread(update_windows.cycle)

@@ -310,7 +310,7 @@ description: {description}
         # Git runs outside the tree lock: it is slow, and every task
         # launch waits on that lock for the .claude copy.
         await self._auto_commit(f'Create skill: {name}')
-        return str(skill_dir.relative_to(self.root))
+        return skill_dir.relative_to(self.root).as_posix()
 
     async def delete_skill(self, slug: str) -> None:
         """Delete a user skill directory and lockfile entry.
@@ -633,7 +633,7 @@ description: {description}
         update_json_file(self._lockfile_path, _merge_entry)
         result = {
             'slug': slug,
-            'path': str(skill_dir.relative_to(self.root)),
+            'path': skill_dir.relative_to(self.root).as_posix(),
             'action': 'updated' if existed else 'created',
         }
         return result, existed

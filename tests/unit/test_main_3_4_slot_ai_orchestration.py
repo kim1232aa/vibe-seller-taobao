@@ -21,6 +21,8 @@ from app.main_3_4.ai_generator import (
     RISK_TEXT_HEAVY,
     AIGenerationFailureReason,
     AIMode,
+    GenerationMethod,
+    PromptStyle,
 )
 from app.main_3_4.ai_orchestration import (
     build_ai_review_kwargs,
@@ -106,10 +108,17 @@ def _ai_portrait(
     return _png_bytes(img)
 
 
-async def test_per_slot_mixed_extend_and_ai_preserves_index_and_metadata(
+async def _stub_brief(ref_path: Path, **_kwargs) -> str:
+    return (
+        f'Brief for {ref_path.name}: recompose product into full-bleed 3:4 '
+        'while preserving existing labels and selling points.'
+    )
+
+
+async def test_per_slot_all_ai_with_per_slot_models_preserves_index_and_metadata(
     async_db_session: AsyncSession, tmp_path: Path
 ):
-    store = await mk_store(async_db_session, name='acme-mixed')
+    store = await mk_store(async_db_session, name='acme-all-ai-slots')
     urls = [f'{CDN_BASE}/mix_{i}.png' for i in range(1, 4)]
     await mk_item(
         async_db_session,
@@ -124,27 +133,33 @@ async def test_per_slot_mixed_extend_and_ai_preserves_index_and_metadata(
         urls[2]: _white_square(color=(45, 175, 90)),
     })
 
-    ai_calls: list[dict[str, Any]] = []
+    ai_calls: dict[str, dict[str, Any]] = {}
+    brief_calls: list[str] = []
+
+    async def _recording_brief(ref_path: Path, **kwargs) -> str:
+        brief_calls.append(ref_path.name)
+        return await _stub_brief(ref_path, **kwargs)
 
     async def _stub_ai(**kwargs):
-        ref_path = Path(kwargs['task_dir']) / kwargs['reference_images'][0]
+        ref_name = kwargs['reference_images'][0]
+        ref_path = Path(kwargs['task_dir']) / ref_name
         with Image.open(ref_path) as ref_im:
             center = ref_im.convert('RGB').getpixel((
                 ref_im.width // 2,
                 ref_im.height // 2,
             ))
             size = ref_im.size
-        ai_calls.append({
+        ai_calls[ref_name] = {
             'aspect_ratio': kwargs['aspect_ratio'],
             'provider': kwargs['provider'],
             'model': kwargs['model'],
             'ref_size': size,
             'ref_center': center,
             'prompt': kwargs['prompt'],
-        })
+        }
         return _ai_portrait()
 
-    out_dir = tmp_path / 'mixed_out'
+    out_dir = tmp_path / 'per_slot_ai_out'
     wrapped = await generate_candidates_with_ai(
         async_db_session,
         store.id,
@@ -152,54 +167,74 @@ async def test_per_slot_mixed_extend_and_ai_preserves_index_and_metadata(
         fetcher=fetcher,
         output_dir=out_dir,
         clock=lambda: FROZEN_NOW,
-        generation_methods={'1': 'extend', '2': 'ai', '3': 'ai'},
-        ai_modes={'2': 'outpaint', '3': 'full_image'},
+        generation_methods={'1': 'ai', '2': 'ai', '3': 'ai'},
+        ai_modes={'1': 'full_image', '2': 'full_image', '3': 'full_image'},
         ai_model='gptfree-pool/gpt-image-2.6',
+        ai_models={
+            '1': 'gptfree-pool/gpt-image-2.6-flare',
+            '3': 'gptfree-pool/gpt-image-2.6-sunburst',
+        },
         ai_generate_fn=_stub_ai,
+        brief_fn=_recording_brief,
     )
     res = wrapped.result
 
     assert res.status is WorkbenchItemStatus.AI_REVIEWING
     assert res.produced_count == 3
     assert res.is_complete is True
-    assert len(ai_calls) == 2
+    assert len(ai_calls) == 3
+    assert sorted(brief_calls) == [
+        'slot_1_full.jpg',
+        'slot_2_full.jpg',
+        'slot_3_full.jpg',
+    ]
 
-    # Slot 2: outpaint sends 1440x1920 reference with blue center from source[1].
-    assert ai_calls[0]['aspect_ratio'] == '3:4'
-    assert ai_calls[0]['provider'] == 'magpie'
-    assert ai_calls[0]['model'] == 'gptfree-pool/gpt-image-2.6'
-    assert ai_calls[0]['ref_size'] == (1440, 1920)
-    assert all(
-        abs(ai_calls[0]['ref_center'][c] - (40, 110, 210)[c]) <= 6
-        for c in range(3)
-    )
-
-    # Slot 3: full_image sends full 800x800 source[2] with green center.
-    assert ai_calls[1]['aspect_ratio'] == '3:4'
-    assert ai_calls[1]['ref_size'] == (800, 800)
-    assert all(
-        abs(ai_calls[1]['ref_center'][c] - (45, 175, 90)[c]) <= 6
-        for c in range(3)
-    )
-    # Existing copy must be named as kept: "no text" as a blanket rule would
-    # delete the product's own selling points (the 2026-11 bug).
-    assert 'all existing text, labels, badges and selling points' in (
-        ai_calls[1]['prompt']
-    )
-    assert 'Do not add any new text' in ai_calls[1]['prompt']
+    expected_models = {
+        1: 'gptfree-pool/gpt-image-2.6-flare',
+        2: 'gptfree-pool/gpt-image-2.6',
+        3: 'gptfree-pool/gpt-image-2.6-sunburst',
+    }
+    expected_colors = {
+        1: (210, 60, 60),
+        2: (40, 110, 210),
+        3: (45, 175, 90),
+    }
+    for slot in (1, 2, 3):
+        call = ai_calls[f'slot_{slot}_full.jpg']
+        assert call['aspect_ratio'] == '3:4'
+        assert call['provider'] == 'magpie'
+        assert call['model'] == expected_models[slot]
+        assert call['ref_size'] == (800, 800)
+        assert all(
+            abs(call['ref_center'][c] - expected_colors[slot][c]) <= 6
+            for c in range(3)
+        )
+        assert call['prompt'].startswith(f'Brief for slot_{slot}_full.jpg:')
 
     assert [c.filename for c in res.candidates] == [
-        f'1_{ITEM_1}_1.jpg',
+        f'1_{ITEM_1}_1_ai.jpg',
         f'1_{ITEM_1}_2_ai.jpg',
         f'1_{ITEM_1}_3_ai.jpg',
     ]
-    assert set(wrapped.ai_candidates) == {2, 3}
-    assert wrapped.ai_candidates[2].ai_mode is AIMode.OUTPAINT
-    assert wrapped.ai_candidates[2].risk == RISK_TEXT_HEAVY
-    n2 = json.loads(wrapped.ai_candidates[2].generation_note)
-    assert n2['ai_mode'] == 'outpaint'
-    assert n2['seam_y'] == [240, 1680]
-    assert len(n2['text_analysis']['block_densities']) == 16
+    assert set(wrapped.ai_candidates) == {1, 2, 3}
+    for slot in (1, 2, 3):
+        ai_cand = wrapped.ai_candidates[slot]
+        assert ai_cand.generation_method is GenerationMethod.AI
+        assert ai_cand.ai_mode is AIMode.FULL_IMAGE
+        assert (ai_cand.width, ai_cand.height) == (1086, 1448)
+        note = json.loads(ai_cand.generation_note)
+        assert note['generation_method'] == 'ai'
+        assert note['ai_mode'] == 'full_image'
+        assert note['prompt_style'] == PromptStyle.AUTO.value
+        assert note['output_size'] == [1086, 1448]
+        assert len(note['text_analysis']['block_densities']) == 16
+
+    assert wrapped.ai_candidates[1].risk == (
+        f'{RISK_TEXT_HEAVY},{RISK_FULL_IMAGE_TEXT_DISTORTION}'
+    )
+    assert wrapped.ai_candidates[2].risk == (
+        f'{RISK_TEXT_HEAVY},{RISK_FULL_IMAGE_TEXT_DISTORTION}'
+    )
     assert wrapped.ai_candidates[3].risk == RISK_FULL_IMAGE_TEXT_DISTORTION
 
     rows = list(
@@ -210,9 +245,20 @@ async def test_per_slot_mixed_extend_and_ai_preserves_index_and_metadata(
         ).all()
     )
     by_name = {Path(r.image_path).name: r for r in rows}
-    assert by_name[f'1_{ITEM_1}_1.jpg'].model == ''
+    assert (
+        by_name[f'1_{ITEM_1}_1_ai.jpg'].model
+        == 'gptfree-pool/gpt-image-2.6-flare'
+    )
     assert by_name[f'1_{ITEM_1}_2_ai.jpg'].model == 'gptfree-pool/gpt-image-2.6'
-    assert by_name[f'1_{ITEM_1}_3_ai.jpg'].model == 'gptfree-pool/gpt-image-2.6'
+    assert (
+        by_name[f'1_{ITEM_1}_3_ai.jpg'].model
+        == 'gptfree-pool/gpt-image-2.6-sunburst'
+    )
+    assert [r.slot_index for r in sorted(rows, key=lambda x: x.slot_index or 0)] == [
+        1,
+        2,
+        3,
+    ]
 
 
 async def test_item_level_ai_never_silently_downgrades_text_heavy_slot(
@@ -250,6 +296,7 @@ async def test_item_level_ai_never_silently_downgrades_text_heavy_slot(
         generation_method='ai',
         ai_mode='full_image',
         ai_generate_fn=_stub_ai,
+        brief_fn=_stub_brief,
     )
     assert called == 2
     assert [c.filename for c in wrapped.result.candidates] == [
@@ -278,17 +325,16 @@ async def test_ai_partial_and_total_failures_stay_honest_without_extend_faking(
         source_images=urls,
     )
     fetcher = FakeFetcher({url: _white_square() for url in urls})
-    outcomes: list[bytes | Exception] = [
-        _ai_portrait(fill=(255, 255, 255)),
-        httpx.ReadTimeout('slow magpie'),
-        _png_bytes(Image.new('RGB', (1024, 1024), (80, 90, 100))),
-    ]
-    idx = 0
+    outcomes: dict[str, bytes | Exception] = {
+        'slot_1_full.jpg': _ai_portrait(fill=(255, 255, 255)),
+        'slot_2_full.jpg': httpx.ReadTimeout('slow magpie'),
+        'slot_3_full.jpg': _png_bytes(
+            Image.new('RGB', (1024, 1024), (80, 90, 100))
+        ),
+    }
 
-    async def _stub_ai(**_kwargs):
-        nonlocal idx
-        val = outcomes[idx]
-        idx += 1
+    async def _stub_ai(**kwargs):
+        val = outcomes[kwargs['reference_images'][0]]
         if isinstance(val, Exception):
             raise val
         return val
@@ -303,6 +349,7 @@ async def test_ai_partial_and_total_failures_stay_honest_without_extend_faking(
         clock=lambda: FROZEN_NOW,
         generation_method='ai',
         ai_generate_fn=_stub_ai,
+        brief_fn=_stub_brief,
     )
     res = wrapped.result
     assert res.produced_count == 1
@@ -345,22 +392,25 @@ async def test_ai_partial_and_total_failures_stay_honest_without_extend_faking(
     assert not (tmp_path / 'no_key').exists()
 
 
-async def test_extend_and_ai_candidates_coexist_without_overwriting(
+async def test_ai_retry_preserves_prior_file_and_slot_metadata_without_overwriting(
     async_db_session: AsyncSession, tmp_path: Path
 ):
     store = await mk_store(async_db_session, name='acme-coexist')
-    url = f'{CDN_BASE}/coexist_1.png'
+    urls = [f'{CDN_BASE}/coexist_1.png', f'{CDN_BASE}/coexist_2.png']
     item = await mk_item(
         async_db_session,
         store.id,
         item_id=ITEM_1,
         status=WorkbenchItemStatus.MISSING_3_4.value,
-        source_images=[url],
+        source_images=urls,
     )
-    fetcher = FakeFetcher({url: _white_square()})
+    fetcher = FakeFetcher({url: _white_square() for url in urls})
     out_dir = tmp_path / 'coexist'
 
-    ext_res = (
+    async def _first_ai(**_kwargs):
+        return _ai_portrait(fill=(235, 240, 245))
+
+    first_res = (
         await generate_candidates_with_ai(
             async_db_session,
             store.id,
@@ -368,25 +418,33 @@ async def test_extend_and_ai_candidates_coexist_without_overwriting(
             fetcher=fetcher,
             output_dir=out_dir,
             clock=lambda: FROZEN_NOW,
+            ai_model='gptfree-pool/gpt-image-2.6',
+            ai_generate_fn=_first_ai,
+            brief_fn=_stub_brief,
         )
     ).result
-    ext_path = ext_res.candidates[0].image_path
-    ext_bytes = ext_path.read_bytes()
+    first_by_slot = {c.slot_index: c for c in first_res.candidates}
+    first_slot1_path = first_by_slot[1].image_path
+    first_slot1_bytes = first_slot1_path.read_bytes()
 
-    cand_row = (
-        await async_db_session.scalars(
-            select(Main34Candidate).where(Main34Candidate.item_id == ITEM_1)
-        )
-    ).one()
-    cand_row.human_review = json.dumps({'decision': 'reject'})
+    rows_initial = list(
+        (
+            await async_db_session.scalars(
+                select(Main34Candidate).where(Main34Candidate.item_id == ITEM_1)
+            )
+        ).all()
+    )
+    row_slot1 = next(r for r in rows_initial if r.slot_index == 1)
+    row_slot2 = next(r for r in rows_initial if r.slot_index == 2)
+    row_slot1.human_review = json.dumps({'decision': 'reject'})
     item.status = WorkbenchItemStatus.HUMAN_REJECTED.value
     await async_db_session.commit()
 
-    async def _stub_ai(**_kwargs):
+    async def _retry_ai(**_kwargs):
         return _ai_portrait(fill=(246, 242, 236))
 
     later = datetime(2026, 11, 2, 10, 5, 0, tzinfo=UTC)
-    ai_res = (
+    retry_res = (
         await generate_candidates_with_ai(
             async_db_session,
             store.id,
@@ -395,25 +453,43 @@ async def test_extend_and_ai_candidates_coexist_without_overwriting(
             output_dir=out_dir,
             clock=lambda: later,
             allow_retry=True,
+            target_slots=[1],
             generation_method='ai',
-            ai_generate_fn=_stub_ai,
+            ai_model='gptfree-pool/gpt-image-2.6-flare',
+            ai_generate_fn=_retry_ai,
+            brief_fn=_stub_brief,
         )
     ).result
-    ai_path = ai_res.candidates[0].image_path
-    assert ai_path.name == f'1_{ITEM_1}_1_ai.jpg'
-    assert ext_path.name == f'1_{ITEM_1}_1.jpg'
-    assert ext_path.is_file() and ai_path.is_file()
-    assert ext_path.read_bytes() == ext_bytes
-    assert ai_path.read_bytes() != ext_bytes
+    retry_slot1_path = retry_res.candidates[0].image_path
+    assert retry_slot1_path.name == f'1_{ITEM_1}_1_ai.jpg'
+    assert first_slot1_path.name == f'1_{ITEM_1}_1_ai.jpg'
+    assert retry_slot1_path != first_slot1_path
+    assert first_slot1_path.is_file() and retry_slot1_path.is_file()
+    assert first_slot1_path.read_bytes() == first_slot1_bytes
+    assert retry_slot1_path.read_bytes() != first_slot1_bytes
 
     all_rows = list(
         (
             await async_db_session.scalars(
-                select(Main34Candidate).where(Main34Candidate.item_id == ITEM_1)
+                select(Main34Candidate)
+                .where(Main34Candidate.item_id == ITEM_1)
+                .order_by(Main34Candidate.created_at.asc())
             )
         ).all()
     )
-    assert len(all_rows) == 2
+    assert len(all_rows) == 3
+    slot1_rows = [r for r in all_rows if r.slot_index == 1]
+    slot2_rows = [r for r in all_rows if r.slot_index == 2]
+    assert [r.model for r in slot1_rows] == [
+        'gptfree-pool/gpt-image-2.6',
+        'gptfree-pool/gpt-image-2.6-flare',
+    ]
+    assert len(slot2_rows) == 1
+    assert slot2_rows[0].candidate_id == row_slot2.candidate_id
+    assert slot2_rows[0].model == 'gptfree-pool/gpt-image-2.6'
+    assert json.loads(slot2_rows[0].generation_note or '{}')['ai_mode'] == (
+        'full_image'
+    )
 
 
 async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_extend(
@@ -438,6 +514,9 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
         return _ai_portrait(fill=(255, 255, 255))
 
     monkeypatch.setattr('app.vision.generate_image', _stub_vision_gen)
+    monkeypatch.setattr(
+        'app.main_3_4.ai_generator.write_auto_brief', _stub_brief
+    )
 
     async def _spy_orchestrate(db, store_id, item_id, **kwargs):
         orch_calls.append(dict(kwargs))
@@ -482,7 +561,7 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/generate',
             json={
                 'generation_methods': {'1': 'ai'},
-                'ai_modes': {'1': 'outpaint'},
+                'ai_modes': {'1': 'full_image'},
                 'ai_model': 'gptfree-pool/gpt-image-2.6',
             },
         )
@@ -501,6 +580,7 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
         assert rev1.status_code == 200
         assert rev1.json()['auto_retried'] is True
         assert orch_calls[1]['generation_methods'] == {'1': 'ai'}
+        assert orch_calls[1]['ai_modes'] == {'1': 'full_image'}
         assert rev1.json()['item']['latest_candidate']['image_path'].endswith(
             '_1_ai.jpg'
         )
@@ -513,6 +593,7 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
         assert rev2.status_code == 200
         assert rev2.json()['auto_retried'] is True
         assert orch_calls[2]['generation_methods'] == {'1': 'ai'}
+        assert orch_calls[2]['ai_modes'] == {'1': 'full_image'}
         assert ai_gen_calls == 3
 
         rev3 = await authenticated_client.post(
@@ -535,12 +616,14 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
         )
         assert ret_bare.status_code == 200
         assert orch_calls[3]['generation_methods'] == {'1': 'ai'}
+        assert orch_calls[3]['ai_modes'] == {'1': 'full_image'}
         assert ret_bare.json()['latest_candidate']['image_path'].endswith(
             '_1_ai.jpg'
         )
         assert ai_gen_calls == 4
 
-        # 4. Pass review -> human reject -> explicit /retry with 'extend' honors switch.
+        # 4. Pass review -> human reject -> removed 'extend' returns 422;
+        #    explicit /retry with new ai_model honors switch while keeping pure AI.
         rev4 = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/ai-review',
             json={},
@@ -552,18 +635,28 @@ async def test_p1b_auto_retry_and_parameterless_retry_never_silently_switch_to_e
         )
         await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/human-review',
-            json={'decision': 'reject', 'note': 'switch to extend'},
+            json={'decision': 'reject', 'note': 'switch model'},
         )
-        ret_ext = await authenticated_client.post(
+        bad_ext = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
             json={'generation_method': 'extend'},
         )
-        assert ret_ext.status_code == 200
-        assert orch_calls[4]['generation_method'] == 'extend'
-        assert ret_ext.json()['latest_candidate']['image_path'].endswith(
-            f'1_{ITEM_1}_1.jpg'
+        assert bad_ext.status_code == 422
+
+        ret_model = await authenticated_client.post(
+            f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/retry',
+            json={
+                'generation_method': 'ai',
+                'ai_model': 'gptfree-pool/gpt-image-2.6-flare',
+            },
         )
-        assert ai_gen_calls == 4
+        assert ret_model.status_code == 200
+        assert orch_calls[4]['generation_method'] == 'ai'
+        assert orch_calls[4]['ai_model'] == 'gptfree-pool/gpt-image-2.6-flare'
+        latest = ret_model.json()['latest_candidate']
+        assert latest['image_path'].endswith(f'1_{ITEM_1}_1_ai.jpg')
+        assert latest['model'] == 'gptfree-pool/gpt-image-2.6-flare'
+        assert ai_gen_calls == 5
 
 
 def test_retry_history_merge_and_m34_schema_and_review_kwargs():
@@ -582,15 +675,25 @@ def test_retry_history_merge_and_m34_schema_and_review_kwargs():
         model='',
     )
     merged = merge_retry_generation_kwargs(RetryRequest(), [prev_ai, prev_ext])
-    assert merged['generation_methods'] == {'1': 'ai', '2': 'extend'}
-    assert merged['ai_modes'] == {'1': 'full_image'}
+    assert merged['generation_method'] == 'ai'
+    assert merged['ai_mode'] == 'full_image'
+    assert merged['prompt_style'] == 'auto'
+    assert merged['generation_methods'] == {'1': 'ai', '2': 'ai'}
+    assert merged['ai_modes'] == {'1': 'full_image', '2': 'full_image'}
     assert merged['ai_models'] == {'1': 'gptfree-pool/gpt-image-2.6'}
 
-    # Explicit per-slot override changes only the overridden slot.
+    # Explicit per-slot override preserves normalized history and overrides model.
     merged_override = merge_retry_generation_kwargs(
-        RetryRequest(generation_methods={'2': 'ai'}), [prev_ai, prev_ext]
+        RetryRequest(
+            generation_methods={'2': 'ai'},
+            ai_model='gptfree-pool/gpt-image-2.6-flare',
+        ),
+        [prev_ai, prev_ext],
     )
     assert merged_override['generation_methods'] == {'1': 'ai', '2': 'ai'}
+    assert (
+        merged_override['ai_model'] == 'gptfree-pool/gpt-image-2.6-flare'
+    )
 
     # M34-aligned CandidateOut defaults to None for optional metadata fields.
     assert GenerateRequest().generation_method is None

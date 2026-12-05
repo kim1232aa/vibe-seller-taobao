@@ -438,6 +438,8 @@ async def test_managed_store_prefers_vault_cookies_over_page_mtop(
     authenticated_client, async_db_session, ws_dir, monkeypatch
 ):
     monkeypatch.setattr(chrome_mod, 'PROFILES_DIR', ws_dir / 'profiles')
+    # Key storage differs per OS (DPAPI, Keychain, env) and has its own tests.
+    monkeypatch.setattr(cookie_vault, '_master_key', lambda *_, **__: b'3' * 32)
     store = await mk_store(async_db_session, name='acme-managed')
     spec = taobao_auth.platform_of('taobao', 'seller')
     vault = cookie_vault.CookieVault(ws_dir / 'profiles')

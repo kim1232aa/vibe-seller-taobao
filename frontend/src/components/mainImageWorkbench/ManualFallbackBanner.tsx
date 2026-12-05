@@ -3,6 +3,7 @@ import { main34Api } from '../../api'
 import type { Main34Item, WritebackPlanSlot } from '../../types'
 import {
   DEFAULT_MANUAL_UPLOAD_URL,
+  manualGateKind,
   resolveItemManualSlots,
 } from './statusConfig'
 
@@ -57,14 +58,18 @@ export function ManualFallbackBanner({
   storeId,
   items,
   writebackPlans,
+  onOpenStore,
+  opening,
 }: {
   storeId: string
   items: Main34Item[]
   writebackPlans: Record<string, WritebackPlanSlot[]>
+  onOpenStore: (code?: string | null) => void
+  opening: boolean
 }) {
   const { t } = useTranslation()
   const humanRequiredItems = items.filter(
-    i => i.latest_writeback?.gate_resolution === 'human_required',
+    i => i.store_id === storeId && i.latest_writeback?.gate_resolution === 'human_required' && i.status !== 'done',
   )
   if (humanRequiredItems.length === 0) return null
 
@@ -78,12 +83,13 @@ export function ManualFallbackBanner({
         <span>{t('mainImageWorkbench.honest.humanRequiredTitle', '需要人工补图')}</span>
       </div>
       <p className="text-[11px] text-amber-900">
-        {t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要滑块验证或人工确认，系统已为您准备好合规图片：')}
+        {t('mainImageWorkbench.honest.humanRequiredDesc', '请按商品提示处理，再从原商品行继续。')}
       </p>
 
       <div className="space-y-2">
         {humanRequiredItems.map(item => {
           const wb = item.latest_writeback
+          const kind = manualGateKind(wb?.gate_code)
           const slots = resolveItemManualSlots(item, writebackPlans[item.item_id])
           const slotCount = wb?.manual_fallback?.slot_count ?? slots.length
           const archiveUrl =
@@ -102,22 +108,23 @@ export function ManualFallbackBanner({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-medium text-gray-900">
-                  {item.title}（ID: {item.item_id}） ·{' '}
-                  <span className="text-amber-800 font-semibold">
-                    {t('mainImageWorkbench.honest.manualSlotsCount', {
-                      count: slotCount,
-                      defaultValue: `本次需手动补齐 ${slotCount} 格`,
-                    })}
-                  </span>
+                  {item.title}（ID: {item.item_id}） · {t(`mainImageWorkbench.honest.gate.${kind}`)}
+                  {slotCount > 0 && <span className="ml-2 text-amber-800">{t('mainImageWorkbench.honest.manualSlotsCount', { count: slotCount })}</span>}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <a
-                    href={archiveUrl}
-                    download={`main34_${item.item_id}.zip`}
-                    className="px-2 py-0.5 text-[11px] font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700"
-                  >
-                    {t('mainImageWorkbench.actions.downloadAllZip', '下载全部（zip）')}
-                  </a>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(kind === 'verification' || kind === 'login') && <button
+                    type="button" disabled={opening} onClick={() => onOpenStore(wb?.gate_code)}
+                    className="rounded bg-amber-100 px-2 py-1 font-medium text-amber-950 hover:bg-amber-200 disabled:opacity-50"
+                  >{t(`mainImageWorkbench.honest.${kind === 'login' ? 'openLogin' : 'openVerification'}`)}</button>}
+                  {wb?.after_snapshot?.human_direct !== true && (
+                    <a
+                      href={archiveUrl}
+                      download={`main34_${item.item_id}.zip`}
+                      className="px-2 py-0.5 text-[11px] font-medium bg-indigo-600 text-white rounded hover:bg-indigo-700"
+                    >
+                      {t('mainImageWorkbench.actions.downloadAllZip', '下载全部（zip）')}
+                    </a>
+                  )}
                   <a
                     href={storePageUrl}
                     target="_blank"

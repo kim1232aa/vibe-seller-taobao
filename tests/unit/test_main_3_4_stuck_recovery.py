@@ -638,3 +638,30 @@ def test_verified_review_models_exclude_known_text_only_ids():
     assert not set(VERIFIED_REVIEW_MODEL_IDS) & set(KNOWN_NON_VISION_MODELS)
     # Every entry is unique and the default is the first one.
     assert len(set(VERIFIED_REVIEW_MODEL_IDS)) == len(VERIFIED_REVIEW_MODEL_IDS)
+
+
+async def test_reset_leaves_other_stuck_items_in_the_same_store_untouched(
+    authenticated_client, async_db_session: AsyncSession, ws_dir
+):
+    store = await mk_store(async_db_session, name='acme-reset-one')
+    items = [
+        await mk_item(
+            async_db_session,
+            store.id,
+            item_id=item_id,
+            status=St.GENERATING.value,
+        )
+        for item_id in (ITEM_1, '100000000014')
+    ]
+    for item in items:
+        item.updated_at = _hours_ago(2)
+    await async_db_session.commit()
+
+    result = await authenticated_client.post(
+        f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/reset'
+    )
+
+    assert result.status_code == 200
+    assert result.json()['status'] == St.MISSING_3_4.value
+    await async_db_session.refresh(items[1])
+    assert items[1].status == St.GENERATING.value

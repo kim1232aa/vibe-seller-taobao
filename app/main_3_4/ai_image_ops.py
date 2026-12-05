@@ -16,25 +16,22 @@ from app.main_3_4.ai_generator_prompts import (
     DEFAULT_TEXT_GRID_COLS,
     DEFAULT_TEXT_GRID_ROWS,
     MIN_AI_SOURCE_SIDE_PX,
-    OUTPAINT_EDGE_SAMPLE_PX,
-    OUTPAINT_REF_BLUR_RADIUS,
-    OUTPAINT_REF_FEATHER_PX,
     TEXT_ANALYSIS_SIZE,
     AIGenerationError,
     AIGenerationFailureReason,
-    AIMode,
-    OutpaintGeometry,
     TextDensityAnalysis,
 )
 from app.main_3_4.generator import (
     DEFAULT_JPEG_QUALITY,
     FALLBACK_JPEG_QUALITY,
+    MIN_TARGET_1_1_SIZE,
+    MIN_TARGET_HEIGHT,
+    MIN_TARGET_WIDTH,
+    TARGET_1_1_SIZE,
     TARGET_HEIGHT,
     TARGET_WIDTH,
     _write_bytes_atomic as _write_bytes_atomic,
 )
-from app.main_3_4.qianniu_spec import RECOMMENDED_1_1_SIZE
-from app.main_3_4.review import MIN_HEIGHT
 from app.taobao_publish.models import ImageAspect, image_aspect
 
 if TYPE_CHECKING:
@@ -184,159 +181,6 @@ def detect_text_heavy(
     )
 
 
-def _edge_mean_rgb(
-    im: PILImage.Image, box: tuple[int, int, int, int]
-) -> tuple[int, int, int]:
-    _Image, _draw, _flt, _ops, ImageStat = _load_pillow()
-    mean = ImageStat.Stat(im.crop(box)).mean[:3]
-    return (
-        max(0, min(255, int(mean[0]))),
-        max(0, min(255, int(mean[1]))),
-        max(0, min(255, int(mean[2]))),
-    )
-
-
-def measure_seam_color_step(im: PILImage.Image, y: int) -> float:
-    """Mean per-channel RGB jump across row *y* (0 = perfectly continuous)."""
-    tw = im.width
-    above = im.crop((0, max(0, y - 6), tw, max(1, y - 2))).resize((48, 1))
-    below = im.crop((
-        0,
-        min(im.height - 1, y + 3),
-        tw,
-        min(im.height, y + 7),
-    )).resize((48, 1))
-    a_bytes = above.tobytes()
-    b_bytes = below.tobytes()
-    if not a_bytes or len(a_bytes) != len(b_bytes):
-        return 0.0
-    return round(
-        sum(abs(a - b) for a, b in zip(a_bytes, b_bytes, strict=True))
-        / len(a_bytes),
-        2,
-    )
-
-
-def scale_source_for_outpaint(src_rgb: PILImage.Image) -> PILImage.Image:
-    """Scale source to width 1440 with height <= 1440 (square -> 1440x1440)."""
-    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
-    src_w, src_h = src_rgb.size
-    if src_w == src_h:
-        if (src_w, src_h) == (TARGET_WIDTH, TARGET_WIDTH):
-            return src_rgb.copy()
-        return ImageOps.fit(
-            src_rgb,
-            (TARGET_WIDTH, TARGET_WIDTH),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.5),
-        )
-    scaled_h = round(src_h * TARGET_WIDTH / src_w)
-    if scaled_h <= TARGET_WIDTH:
-        return src_rgb.resize(
-            (TARGET_WIDTH, max(1, scaled_h)), Image.Resampling.LANCZOS
-        )
-    return ImageOps.fit(
-        src_rgb,
-        (TARGET_WIDTH, TARGET_WIDTH),
-        method=Image.Resampling.LANCZOS,
-        centering=(0.5, 0.5),
-    )
-
-
-def build_outpaint_reference(
-    src_placed: PILImage.Image,
-    *,
-    blur_radius: int = OUTPAINT_REF_BLUR_RADIUS,
-    feather_px: int = OUTPAINT_REF_FEATHER_PX,
-) -> tuple[PILImage.Image, int, tuple[int, int, int], tuple[int, int, int]]:
-    """Build the 1440x1920 model reference image for background outpainting."""
-    Image, ImageDraw, ImageFilter, _ops, _stat = _load_pillow()
-    placed_w, placed_h = src_placed.size
-    sample_h = min(OUTPAINT_EDGE_SAMPLE_PX, placed_h)
-    top_c = _edge_mean_rgb(src_placed, (0, 0, placed_w, sample_h))
-    bot_c = _edge_mean_rgb(
-        src_placed, (0, max(0, placed_h - sample_h), placed_w, placed_h)
-    )
-    y0 = (TARGET_HEIGHT - placed_h) // 2
-    y1 = y0 + placed_h
-
-    canvas = Image.new('RGB', (TARGET_WIDTH, TARGET_HEIGHT), (255, 255, 255))
-    draw = ImageDraw.Draw(canvas)
-    if y0 > 0:
-        draw.rectangle((0, 0, TARGET_WIDTH, y0), fill=top_c)
-    if y1 < TARGET_HEIGHT:
-        draw.rectangle((0, y1, TARGET_WIDTH, TARGET_HEIGHT), fill=bot_c)
-    canvas.paste(src_placed, (0, y0))
-
-    if blur_radius > 0 and feather_px > 0:
-        blurred = canvas.filter(ImageFilter.GaussianBlur(blur_radius))
-        mask = Image.new('L', (TARGET_WIDTH, TARGET_HEIGHT), 0)
-        mask_draw = ImageDraw.Draw(mask)
-        if y0 > 0:
-            mask_draw.rectangle(
-                (0, max(0, y0 - feather_px), TARGET_WIDTH, y0), fill=255
-            )
-        if y1 < TARGET_HEIGHT:
-            mask_draw.rectangle(
-                (0, y1, TARGET_WIDTH, min(TARGET_HEIGHT, y1 + feather_px)),
-                fill=255,
-            )
-        canvas = Image.composite(blurred, canvas, mask)
-    return canvas, y0, top_c, bot_c
-
-
-def compose_outpaint_canvas(
-    src_placed: PILImage.Image,
-    ai_rgb: PILImage.Image,
-    *,
-    source_size: tuple[int, int] | None = None,
-    top_edge_rgb: tuple[int, int, int] = (255, 255, 255),
-    bottom_edge_rgb: tuple[int, int, int] = (255, 255, 255),
-) -> tuple[PILImage.Image, OutpaintGeometry]:
-    """Composite untouched ``src_placed`` over AI-outpainted 1440x1920 base."""
-    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
-    placed_w, placed_h = src_placed.size
-    y0 = (TARGET_HEIGHT - placed_h) // 2
-    y1 = y0 + placed_h
-    placed_box = (0, y0, placed_w, y1)
-
-    ai_fit = ImageOps.fit(
-        ai_rgb,
-        (TARGET_WIDTH, TARGET_HEIGHT),
-        method=Image.Resampling.LANCZOS,
-        centering=(0.5, 0.5),
-    )
-    final = ai_fit.copy()
-    final.paste(src_placed, (0, y0))
-    if final.crop(placed_box).tobytes() != src_placed.tobytes():
-        raise AssertionError('Center placed pixels drifted from original')
-
-    seams: list[int] = []
-    step_top: float | None = None
-    step_bot: float | None = None
-    if y0 >= 6:
-        seams.append(y0)
-        step_top = measure_seam_color_step(final, y0)
-    if y1 <= TARGET_HEIGHT - 7:
-        seams.append(y1)
-        step_bot = measure_seam_color_step(final, y1)
-    steps = [s for s in (step_top, step_bot) if s is not None]
-    geometry = OutpaintGeometry(
-        source_size=source_size or src_placed.size,
-        placed_size=(placed_w, placed_h),
-        placed_box=placed_box,
-        top_band_px=y0,
-        bottom_band_px=TARGET_HEIGHT - y1,
-        seam_y=tuple(seams),
-        seam_color_step_top=step_top,
-        seam_color_step_bottom=step_bot,
-        seam_color_step_max=max(steps) if steps else 0.0,
-        top_edge_rgb=top_edge_rgb,
-        bottom_edge_rgb=bottom_edge_rgb,
-    )
-    return final, geometry
-
-
 def _decode_and_validate_source(
     source_bytes: bytes, *, slot_index: int
 ) -> PILImage.Image:
@@ -362,8 +206,6 @@ def _prepare_reference_sync(
     source_bytes: bytes,
     *,
     slot_index: int,
-    ai_mode: AIMode,
-    target_aspect: str = DEFAULT_AI_ASPECT_RATIO,
     extra_reference_bytes: Sequence[bytes] = (),
     staging_dir: Path | None,
     existing_analysis: TextDensityAnalysis | None,
@@ -372,10 +214,7 @@ def _prepare_reference_sync(
     str,
     list[str],
     tuple[int, int],
-    PILImage.Image,
     TextDensityAnalysis,
-    tuple[int, int, int],
-    tuple[int, int, int],
 ]:
     rgb = _decode_and_validate_source(source_bytes, slot_index=slot_index)
     analysis = (
@@ -383,22 +222,13 @@ def _prepare_reference_sync(
         if existing_analysis is not None
         else detect_text_heavy_image(rgb)
     )
-    top_c = (255, 255, 255)
-    bot_c = (255, 255, 255)
-    if target_aspect == '3:4' and ai_mode is AIMode.OUTPAINT:
-        src_placed = scale_source_for_outpaint(rgb)
-        ref_img, _y0, top_c, bot_c = build_outpaint_reference(src_placed)
-        ref_name = f'slot_{slot_index}_outpaint_ref.jpg'
-    else:
-        src_placed = rgb
-        ref_img = rgb
-        ref_name = f'slot_{slot_index}_full.jpg'
+    ref_name = f'slot_{slot_index}_full.jpg'
 
     if staging_dir is not None:
         staging_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix='main34_ai_', dir=staging_dir))
     buf = io.BytesIO()
-    ref_img.save(buf, format='JPEG', quality=_REFERENCE_JPEG_QUALITY)
+    rgb.save(buf, format='JPEG', quality=_REFERENCE_JPEG_QUALITY)
     (tmp_dir / ref_name).write_bytes(buf.getvalue())
 
     extra_names: list[str] = []
@@ -414,16 +244,7 @@ def _prepare_reference_sync(
         (tmp_dir / extra_name).write_bytes(extra_buf.getvalue())
         extra_names.append(extra_name)
 
-    return (
-        tmp_dir,
-        ref_name,
-        extra_names,
-        rgb.size,
-        src_placed,
-        analysis,
-        top_c,
-        bot_c,
-    )
+    return tmp_dir, ref_name, extra_names, rgb.size, analysis
 
 
 def _encode_jpeg_bytes(
@@ -441,26 +262,29 @@ def _encode_jpeg_bytes(
 
 
 def _target_dimensions(target_aspect: str) -> tuple[int, int]:
+    """Return 2026-11 live-verified recommended target dimensions."""
     if target_aspect == '1:1':
-        return RECOMMENDED_1_1_SIZE, RECOMMENDED_1_1_SIZE
+        return TARGET_1_1_SIZE, TARGET_1_1_SIZE
     return TARGET_WIDTH, TARGET_HEIGHT
+
+
+def _min_acceptable_dimensions(target_aspect: str) -> tuple[int, int]:
+    """Return platform minimum acceptable dimensions (never reject compliant renders)."""
+    if target_aspect == '1:1':
+        return MIN_TARGET_1_1_SIZE, MIN_TARGET_1_1_SIZE
+    return MIN_TARGET_WIDTH, MIN_TARGET_HEIGHT
 
 
 def _finalize_ai_output_sync(
     ai_raw_bytes: bytes,
     *,
-    source_size: tuple[int, int],
-    src_placed: PILImage.Image,
-    ai_mode: AIMode,
     target_aspect: str = DEFAULT_AI_ASPECT_RATIO,
-    top_edge_rgb: tuple[int, int, int],
-    bottom_edge_rgb: tuple[int, int, int],
     output_path: Path,
     slot_index: int,
     max_bytes: int,
     aspect_tolerance: float,
-) -> tuple[Path, int, int, int, int, bool, int, OutpaintGeometry | None]:
-    Image, _draw, _flt, ImageOps, _stat = _load_pillow()
+) -> tuple[Path, int, int, int, int, bool, int, int, int]:
+    Image, _draw, _flt, _ops, _stat = _load_pillow()
     ai_rgb = _decode_rgb_bytes(
         ai_raw_bytes,
         reason=_R.AI_OUTPUT_CORRUPT,
@@ -471,9 +295,8 @@ def _finalize_ai_output_sync(
     expected_aspect = (
         ImageAspect.SQUARE if target_aspect == '1:1' else ImageAspect.PORTRAIT
     )
-    min_w = MIN_AI_SOURCE_SIDE_PX
-    min_h = MIN_AI_SOURCE_SIDE_PX if target_aspect == '1:1' else MIN_HEIGHT
-    out_w, out_h = _target_dimensions(target_aspect)
+    target_w, target_h = _target_dimensions(target_aspect)
+    min_w, min_h = _min_acceptable_dimensions(target_aspect)
     if image_aspect(raw_w, raw_h, aspect_tolerance) != expected_aspect:
         raise AIGenerationError(
             _R.AI_ASPECT_RATIO_MISMATCH,
@@ -491,22 +314,17 @@ def _finalize_ai_output_sync(
             height=raw_h,
         )
 
-    geometry: OutpaintGeometry | None = None
-    if target_aspect == '3:4' and ai_mode is AIMode.OUTPAINT:
-        canvas, geometry = compose_outpaint_canvas(
-            src_placed,
-            ai_rgb,
-            source_size=source_size,
-            top_edge_rgb=top_edge_rgb,
-            bottom_edge_rgb=bottom_edge_rgb,
+    # 永不插值放大：>= 推荐目标时等比缩放到推荐目标（相等时跳过）；
+    # 若在 [最低规格, 推荐目标) 之间则保留原始像素并如实回传宽高。
+    if raw_w >= target_w and raw_h >= target_h:
+        canvas = (
+            ai_rgb
+            if (raw_w, raw_h) == (target_w, target_h)
+            else ai_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
         )
     else:
-        canvas = ImageOps.fit(
-            ai_rgb,
-            (out_w, out_h),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.5),
-        )
+        canvas = ai_rgb
+    out_w, out_h = canvas.size
 
     encoded = _encode_jpeg_bytes(
         canvas, quality=DEFAULT_JPEG_QUALITY, subsampling=0
@@ -554,5 +372,6 @@ def _finalize_ai_output_sync(
         quality_used,
         downshifted,
         attempts,
-        geometry,
+        out_w,
+        out_h,
     )

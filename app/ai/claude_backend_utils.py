@@ -343,12 +343,21 @@ def _ensure_browser_use_guard(vibe_home: Path) -> Path | None:
         scripts.update({
             name: _alias_guard(name) for name in _GUARD_ALIAS_NAMES
         })
+        if IS_WINDOWS:
+            for name in tuple(scripts):
+                scripts[f'{name}.cmd'] = (
+                    '@echo off\n'
+                    f'rem {_GUARD_HEADER}\n'
+                    f'echo ERROR: {name} requires the managed browser-use '
+                    'wrapper in Git Bash. 1>&2\n'
+                    'exit /b 1\n'
+                )
         for name, text in scripts.items():
             path = guard_dir / name
             if not path.is_file() or _GUARD_HEADER not in path.read_text(
-                errors='replace'
+                encoding='utf-8', errors='replace'
             ):
-                path.write_text(text)
+                path.write_text(text, encoding='utf-8')
                 os.chmod(path, 0o755)
         return guard_dir
     except OSError as e:

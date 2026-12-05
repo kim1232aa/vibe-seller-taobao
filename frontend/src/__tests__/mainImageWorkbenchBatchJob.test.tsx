@@ -150,6 +150,12 @@ describe('Main 3:4 workbench background batch jobs', () => {
     }
 
     let serverItems = [item, failedItem]
+    vi.spyOn(main34Api, 'getAiModels').mockResolvedValue({
+      generation_models: ['gptfree-pool/gpt-image-2.6'],
+      default_generation_model: 'gptfree-pool/gpt-image-2.6',
+      review_models: ['auto/gemini-4-hydrogen'],
+      default_review_model: 'auto/gemini-4-hydrogen',
+    })
     vi.spyOn(main34Api, 'getItems').mockImplementation(async () => makeList(serverItems))
     vi.spyOn(main34Api, 'getLatestBatchJob').mockResolvedValue(null)
     const generateSpy = vi.spyOn(main34Api, 'generate')
@@ -170,6 +176,7 @@ describe('Main 3:4 workbench background batch jobs', () => {
 
     render(wrap(<MainImageWorkbench store={store} />))
     await waitFor(() => expect(screen.getByText('后台批处理测试款')).toBeInTheDocument())
+    await screen.findByRole('option', { name: 'Magpie / auto/gemini-4-hydrogen' })
 
     fireEvent.click(screen.getAllByRole('checkbox')[0])
     fireEvent.click(screen.getByRole('button', { name: '批量生成' }))
@@ -177,11 +184,9 @@ describe('Main 3:4 workbench background batch jobs', () => {
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1))
     expect(createSpy).toHaveBeenCalledWith('tb-job', {
       item_ids: [item.id, failedItem.id],
-      // The visible toolbar default is AI 生成（默认）, so that is what the
-      // request sends.
       generation_method: 'ai',
-      ai_mode: 'outpaint',
-      prompt_style: 'extend',
+      ai_mode: 'full_image',
+      prompt_style: 'auto',
       review_model: 'auto/gemini-4-hydrogen',
     })
     expect(generateSpy).not.toHaveBeenCalled()
@@ -396,8 +401,8 @@ describe('Main 3:4 workbench background batch jobs', () => {
     await waitFor(() => {
       expect(main34Api.generate).toHaveBeenCalledWith('tb-job', 'item-job-1', {
         generation_method: 'ai',
-        ai_mode: 'outpaint',
-        prompt_style: 'extend',
+        ai_mode: 'full_image',
+        prompt_style: 'auto',
       })
     })
     expect(createSpy).not.toHaveBeenCalled()
@@ -440,10 +445,6 @@ describe('Main 3:4 workbench background batch jobs', () => {
   })
 
   it('sends the toolbar choices in the snake_case keys the server reads', async () => {
-    // The server's BatchRequest fields are generation_method / ai_mode /
-    // prompt_style / ai_model / review_model. A camelCase key is silently
-    // dropped by pydantic, which would run the batch as plain outpainting no
-    // matter what the seller picked.
     const store = makeStore({ id: 'tb-job', name: 'TB Job Store', platforms: ['taobao'] })
     const item = makeItem()
     const runningJob: BatchJobOut = {
@@ -477,15 +478,26 @@ describe('Main 3:4 workbench background batch jobs', () => {
     vi.spyOn(main34Api, 'getLatestBatchJob').mockResolvedValue(null)
     const createSpy = vi.spyOn(main34Api, 'createBatchJob').mockResolvedValue(runningJob)
     vi.spyOn(main34Api, 'getBatchJob').mockResolvedValue(runningJob)
+    vi.spyOn(main34Api, 'getAiModels').mockResolvedValue({
+      generation_models: ['auto/MiniMax-Image', 'acme:auto/MiniMax-Image'],
+      default_generation_model: 'acme:auto/MiniMax-Image',
+      provider_names: { acme: 'Acme' },
+      model_labels: {
+        'auto/MiniMax-Image': 'Magpie / MiniMax Image',
+        'acme:auto/MiniMax-Image': 'Acme / MiniMax Image',
+        'auto/gemini-3.8-flash': 'Magpie / Gemini 3.8 Flash',
+      },
+      review_models: ['auto/gemini-3.8-flash'],
+      default_review_model: 'auto/gemini-3.8-flash',
+    })
 
     render(wrap(<MainImageWorkbench store={store} />))
     await waitFor(() => expect(screen.getByText('后台批处理测试款')).toBeInTheDocument())
 
-    fireEvent.change(screen.getByTestId('generation-method-select'), { target: { value: 'ai' } })
-    fireEvent.change(screen.getByTestId('ai-mode-select'), { target: { value: 'full_image' } })
-    fireEvent.click(screen.getByTestId('prompt-style-scene'))
+    await screen.findByRole('option', { name: '默认（Acme / MiniMax Image）' })
+    expect(screen.getByRole('option', { name: 'Magpie / MiniMax Image' })).toBeInTheDocument()
     fireEvent.change(screen.getByTestId('ai-model-select'), {
-      target: { value: 'auto/MiniMax-Image' },
+      target: { value: 'acme:auto/MiniMax-Image' },
     })
     fireEvent.change(screen.getByTestId('review-model-select'), {
       target: { value: 'auto/gemini-3.8-flash' },
@@ -498,8 +510,8 @@ describe('Main 3:4 workbench background batch jobs', () => {
       item_ids: [item.id],
       generation_method: 'ai',
       ai_mode: 'full_image',
-      prompt_style: 'scene',
-      ai_model: 'auto/MiniMax-Image',
+      prompt_style: 'auto',
+      ai_model: 'acme:auto/MiniMax-Image',
       review_model: 'auto/gemini-3.8-flash',
     })
   })

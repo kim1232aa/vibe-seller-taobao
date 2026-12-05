@@ -2,7 +2,8 @@
 
 Three routes:
   - GET  /api/vision/config           — is a key set? (masked; any user)
-  - PUT  /api/vision/config           — set the kie.ai key (admin only)
+  - PUT  /api/vision/config           — set provider keys/URLs (admin only)
+  - GET/PUT /api/vision/workbench-models — 3:4 workbench model lists
   - POST /api/tasks/{id}/image/generate — MCP-tool entry; the confirm gate
   - POST /api/tasks/{id}/image/confirm  — user's approve/edit/cancel
 
@@ -31,7 +32,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
 import httpx
 
-from app import telemetry, vision
+from app import telemetry, vision, vision_gateways
 from app.ai.claude_backend_utils import get_next_seq
 from app.auth import get_current_user
 from app.database import async_session
@@ -145,6 +146,14 @@ def _vision_config_summary() -> dict:
         'magpie_base_url': magpie_base or '',
         'magpie_base_url_set': bool(magpie_base),
         'default_provider': vision.get_default_provider(),
+        **vision_gateways.gateway_summary(
+            birdsun_keys=vision.get_birdsun_api_keys(),
+            birdsun_base=vision.get_birdsun_base(),
+            nano_key=vision.get_nano_banana_api_key(),
+            nano_base=vision.get_nano_banana_base(),
+            providers=vision.get_image_providers(),
+            mask=vision.mask_key,
+        ),
     }
 
 
@@ -173,6 +182,9 @@ async def put_vision_config(
         vision.save_vision_config(**vision.config_update_kwargs(body))
     except vision.VisionConfigError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e))
+    from app.main_3_4.gateway_models import clear_gateway_models_cache  # noqa: PLC0415
+
+    clear_gateway_models_cache()
     key = vision.get_kie_api_key()
     telemetry.send(TelemetryEvent.VISION_KEY_SAVED, {'key_set': bool(key)})
     catalog_job = sync_scheduler.jobs.get(VISION_JOB)
@@ -186,6 +198,129 @@ async def put_vision_config(
         _BACKGROUND.add(task)
         task.add_done_callback(_BACKGROUND.discard)
     return _vision_config_summary()
+
+
+@router.post('/vision/gateways/merge-legacy')
+async def merge_legacy_gateways(
+    current_user: User = Depends(get_current_user),
+):
+    """Fold legacy birdsun/nano slots into the unified ``image_providers`` pool."""
+    if current_user.role != 'admin':
+        raise HTTPException(status_code=403, detail='Admin access required')
+    from app.main_3_4.gateway_models import clear_gateway_models_cache  # noqa: PLC0415
+
+    cfg = vision.load_vision_config()
+    updates, merged_ids = vision_gateways.merge_legacy_gateways_into_providers(
+        cfg
+    )
+    need_default_switch = (
+        vision.get_default_provider() == 'kie'
+        and not vision.get_kie_api_key()
+        and (
+            bool(vision.get_magpie_base_url())
+            or bool(updates.get(vision_gateways.IMAGE_PROVIDERS_KEY))
+        )
+    )
+    if updates or need_default_switch:
+        kwargs: dict = {}
+        if updates:
+            kwargs['extra'] = updates
+        if need_default_switch:
+            kwargs['default_provider'] = 'magpie'
+        vision.save_vision_config(**kwargs)
+        clear_gateway_models_cache()
+    return {
+        'ok': True,
+        'merged_ids': merged_ids,
+        'config': _vision_config_summary(),
+    }
+
+
+def _gateway_health_payload() -> dict:
+    from app.main_3_4 import gateway_models  # noqa: PLC0415
+
+    return {
+        'gateways': gateway_models.gateway_health_overview(
+            vision.load_vision_config(),
+            magpie_base=vision.get_magpie_base_url(),
+            magpie_key=vision.get_magpie_api_key(),
+            birdsun_base=vision.get_birdsun_base(),
+            birdsun_keys=vision.get_birdsun_api_keys(),
+            nano_base=vision.get_nano_banana_base(),
+            nano_key=vision.get_nano_banana_api_key(),
+            mask=vision.mask_key,
+        )
+    }
+
+
+@router.get('/vision/gateways/health')
+async def get_gateway_health(current_user: User = Depends(get_current_user)):
+    """Secret-free per-gateway key fingerprints, health scores, and cooldowns."""
+    return _gateway_health_payload()
+
+
+@router.post('/vision/gateways/cooldown/clear')
+async def clear_gateway_cooldown(
+    body: dict,
+    current_user: User = Depends(get_current_user),
+):
+    """Clear an active 24h upload-quota cooldown for a key fingerprint (admin)."""
+    if current_user.role != 'admin':
+        raise HTTPException(status_code=403, detail='Admin access required')
+    from app.main_3_4 import gateway_health, gateway_models  # noqa: PLC0415
+
+    body = sanitize_json(body)
+    identity = str(body.get('identity') or '').strip()
+    if not gateway_health.is_key_identity(identity):
+        raise HTTPException(
+            status_code=400,
+            detail='identity must be an irreversible key fingerprint',
+        )
+    coord = gateway_health.get_default_coordinator()
+    cleared, persist_path = coord.clear_cooldown(identity)
+    if persist_path is not None:
+        await asyncio.to_thread(coord.persist_cooldowns, persist_path)
+    gateway_models.clear_gateway_models_cache()
+    return {
+        'ok': True,
+        'cleared': cleared,
+        'identity': identity.lower(),
+        **_gateway_health_payload(),
+    }
+
+
+@router.get('/vision/workbench-models')
+async def get_workbench_models(
+    refresh: bool = False,
+    current_user: User = Depends(get_current_user),
+):
+    """The 3:4 workbench's generation/review model lists (+ live gateway discovery)."""
+    from app.main_3_4 import gateway_models, model_registry  # noqa: PLC0415
+
+    await gateway_models.refresh_gateway_catalog(force=refresh)
+    return await asyncio.to_thread(model_registry.summary)
+
+
+@router.put('/vision/workbench-models')
+async def put_workbench_models(
+    body: dict,
+    current_user: User = Depends(get_current_user),
+):
+    """Replace or reset the workbench model lists (admin only)."""
+    if current_user.role != 'admin':
+        raise HTTPException(status_code=403, detail='Admin access required')
+    from app.main_3_4 import gateway_models, model_registry  # noqa: PLC0415
+
+    body = sanitize_json(body)
+    if gateway_models.cached_gateway_catalog() is None:
+        await gateway_models.refresh_gateway_catalog(force=False)
+    try:
+        update = await asyncio.to_thread(model_registry.build_update, body)
+    except model_registry.ModelListError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if update:
+        vision.save_vision_config(extra=update)
+    return await asyncio.to_thread(model_registry.summary)
 
 
 # ─────────────────────── generate (MCP) ───────────────────────
@@ -216,9 +351,8 @@ async def generate_task_image(
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    'magpie API key not configured. Ask the user to set '
-                    'MAGPIE_API_KEY and MAGPIE_BASE_URL (or vision.json) '
-                    'before generating images.'
+                    'magpie gateway not configured. Ask the user to set the '
+                    'Magpie base URL in Settings → AI → Vision.'
                 ),
             )
         raise HTTPException(

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform 1080x1080 CRF17 2.5M product video carousel generator.
+"""Cross-platform CRF17 2.5M product video carousel generator.
 
-Renders product main/SKU images into a silent 1:1 MP4 carousel that passes
-Taobao/Qianniu quality-score video thresholds (1080x1080, CRF 17, 2.5M
-bitrate, cover-first full-product frame 0 with gentle zoom + Y-axis card
-flip transitions).
+Renders product main/SKU images into a silent MP4 with a complete cover
+at frame 0, gentle zoom and Y-axis card flips. The canvas defaults to
+1080x1080; use --width and --height together for another aspect ratio.
 
 Cross-platform design:
   - Discovers `ffmpeg` via `shutil.which('ffmpeg')` (or `--ffmpeg`).
@@ -45,7 +44,7 @@ DEFAULT_SIZE = 1080
 DEFAULT_FPS = 30
 DEFAULT_CRF = 17
 DEFAULT_BITRATE = '2500k'
-DEFAULT_MAXRATE = '3000k'
+DEFAULT_MAXRATE = DEFAULT_BITRATE
 DEFAULT_BUFSIZE = '5000k'
 DEFAULT_HOLD_SEC = 1.8
 DEFAULT_TRANSITION_SEC = 0.4
@@ -195,16 +194,31 @@ def _load_font(font_path: Path | None, font_size: int):
     return ImageFont.load_default()
 
 
+def _canvas_dimensions(
+    size: int, width: int | None, height: int | None
+) -> tuple[int, int]:
+    if (width is None) != (height is None):
+        raise ValueError('width and height must be specified together')
+    if width is None or height is None:
+        width = height = size
+    if width <= 0 or height <= 0:
+        raise ValueError('canvas dimensions must be positive')
+    return width, height
+
+
 def prepare_card_image(
     source: str | Path,
     *,
     size: int = DEFAULT_SIZE,
+    width: int | None = None,
+    height: int | None = None,
     bg: tuple[int, int, int] = DEFAULT_BG,
     padding: int = DEFAULT_PADDING,
     caption: str = '',
     font_path: Path | None = None,
 ):
-    """Load an image and pad it cleanly onto a white square canvas."""
+    """Fit the whole image onto a white canvas, centered above any caption."""
+    width, height = _canvas_dimensions(size, width, height)
     _require_pillow()
     with Image.open(source) as raw:
         oriented = ImageOps.exif_transpose(raw)
@@ -217,51 +231,53 @@ def prepare_card_image(
         else:
             img = oriented.convert('RGB')
 
-    caption_h = int(size * 0.1) if caption.strip() else 0
-    box_w = max(1, size - 2 * padding)
-    box_h = max(1, size - 2 * padding - caption_h)
+    caption_h = int(height * 0.1) if caption.strip() else 0
+    image_h = height - caption_h
+    box_w = max(1, width - 2 * padding)
+    box_h = max(1, image_h - 2 * padding)
     img.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
 
-    canvas = Image.new('RGB', (size, size), bg)
-    offset_x = (size - img.width) // 2
-    offset_y = padding + (box_h - img.height) // 2
+    canvas = Image.new('RGB', (width, height), bg)
+    offset_x = (width - img.width) // 2
+    offset_y = (image_h - img.height) // 2
     canvas.paste(img, (offset_x, offset_y))
 
     if caption.strip():
         draw = ImageDraw.Draw(canvas)
-        font = _load_font(font_path, max(24, size // 28))
+        font = _load_font(font_path, max(24, min(width, height) // 28))
         bbox = draw.textbbox((0, 0), caption.strip(), font=font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        tx = max(padding, (size - tw) // 2)
-        ty = size - caption_h + max(0, (caption_h - th) // 2) - bbox[1]
+        tx = max(padding, (width - tw) // 2)
+        ty = image_h + max(0, (caption_h - th) // 2) - bbox[1]
         draw.text((tx, ty), caption.strip(), fill=(34, 34, 34), font=font)
 
     return canvas
 
 
-def _zoom_frame(card, scale: float, size: int, bg: tuple[int, int, int]):
+def _zoom_frame(card, scale: float):
     """Return a gentle center-zoomed frame (scale=1.0 returns exact cover)."""
     if abs(scale - 1.0) < 1e-4:
         return card.copy()
-    scaled_dim = max(size, int(round(size * scale)))
-    enlarged = card.resize((scaled_dim, scaled_dim), Image.Resampling.LANCZOS)
-    crop_x = (scaled_dim - size) // 2
-    crop_y = (scaled_dim - size) // 2
-    return enlarged.crop((crop_x, crop_y, crop_x + size, crop_y + size))
+    width, height = card.size
+    scaled_w = max(width, round(width * scale))
+    scaled_h = max(height, round(height * scale))
+    enlarged = card.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+    crop_x = (scaled_w - width) // 2
+    crop_y = (scaled_h - height) // 2
+    return enlarged.crop((crop_x, crop_y, crop_x + width, crop_y + height))
 
 
-def _flip_frame(
-    card_a, card_b, progress: float, size: int, bg: tuple[int, int, int]
-):
+def _flip_frame(card_a, card_b, progress: float, bg: tuple[int, int, int]):
     """Render one Y-axis 3D card-flip transition frame (0.0 -> 1.0)."""
     angle = progress * math.pi
     cos_val = math.cos(angle)
     active = card_a if cos_val >= 0 else card_b
-    width = max(2, int(round(size * abs(cos_val))))
-    squashed = active.resize((width, size), Image.Resampling.BILINEAR)
-    frame = Image.new('RGB', (size, size), bg)
-    frame.paste(squashed, ((size - width) // 2, 0))
+    width, height = active.size
+    flipped_w = max(2, round(width * abs(cos_val)))
+    squashed = active.resize((flipped_w, height), Image.Resampling.BILINEAR)
+    frame = Image.new('RGB', (width, height), bg)
+    frame.paste(squashed, ((width - flipped_w) // 2, 0))
     return frame
 
 
@@ -269,6 +285,8 @@ def iter_carousel_frames(
     cards: Sequence,
     *,
     size: int = DEFAULT_SIZE,
+    width: int | None = None,
+    height: int | None = None,
     fps: int = DEFAULT_FPS,
     hold_sec: float = DEFAULT_HOLD_SEC,
     transition_sec: float = DEFAULT_TRANSITION_SEC,
@@ -277,6 +295,9 @@ def iter_carousel_frames(
     """Yield RGB PIL frames; frame 0 is always full crisp cover card 0."""
     if not cards:
         raise ValueError('at least one card image is required')
+    canvas = _canvas_dimensions(size, width, height)
+    if any(card.size != canvas for card in cards):
+        raise ValueError('all cards must match the carousel canvas dimensions')
     hold_frames = max(1, int(round(hold_sec * fps)))
     trans_frames = max(1, int(round(transition_sec * fps)))
 
@@ -284,13 +305,13 @@ def iter_carousel_frames(
         for step in range(hold_frames):
             ratio = step / max(1, hold_frames - 1) if hold_frames > 1 else 0.0
             scale = 1.0 + 0.04 * ratio
-            yield _zoom_frame(card, scale, size, bg)
+            yield _zoom_frame(card, scale)
 
         if len(cards) > 1:
             next_card = cards[(idx + 1) % len(cards)]
             for step in range(trans_frames):
                 prog = (step + 1) / (trans_frames + 1)
-                yield _flip_frame(card, next_card, prog, size, bg)
+                yield _flip_frame(card, next_card, prog, bg)
 
 
 def build_ffmpeg_command(
@@ -298,6 +319,8 @@ def build_ffmpeg_command(
     output_path: str | Path,
     *,
     size: int = DEFAULT_SIZE,
+    width: int | None = None,
+    height: int | None = None,
     fps: int = DEFAULT_FPS,
     crf: int = DEFAULT_CRF,
     bitrate: str = DEFAULT_BITRATE,
@@ -305,6 +328,9 @@ def build_ffmpeg_command(
     bufsize: str = DEFAULT_BUFSIZE,
 ) -> list[str]:
     """Construct the cross-platform rawvideo -> H.264 MP4 ffmpeg argv."""
+    width, height = _canvas_dimensions(size, width, height)
+    if width % 2 or height % 2:
+        raise ValueError('yuv420p requires even canvas dimensions')
     return [
         ffmpeg_bin,
         '-y',
@@ -317,7 +343,7 @@ def build_ffmpeg_command(
         '-pix_fmt',
         'rgb24',
         '-s',
-        f'{size}x{size}',
+        f'{width}x{height}',
         '-r',
         str(fps),
         '-i',
@@ -348,6 +374,8 @@ def render_carousel_video(
     output_path: str | Path,
     *,
     size: int = DEFAULT_SIZE,
+    width: int | None = None,
+    height: int | None = None,
     fps: int = DEFAULT_FPS,
     crf: int = DEFAULT_CRF,
     bitrate: str = DEFAULT_BITRATE,
@@ -358,34 +386,35 @@ def render_carousel_video(
     ffmpeg_override: str | None = None,
     preview_frame_path: str | Path | None = None,
 ) -> dict[str, object]:
-    """Render input images into a silent 1080x1080 CRF17 2.5M MP4 carousel."""
+    """Render a silent MP4; explicit width/height override square size."""
     _require_pillow()
     if not image_paths:
         raise ValueError('at least one input image is required')
 
+    width, height = _canvas_dimensions(size, width, height)
     font_path = discover_cjk_font(font_override)
     ffmpeg_bin = find_ffmpeg(ffmpeg_override)
-
+    out = Path(output_path)
+    cmd = build_ffmpeg_command(
+        ffmpeg_bin,
+        out,
+        width=width,
+        height=height,
+        fps=fps,
+        crf=crf,
+        bitrate=bitrate,
+    )
     cards = [
         prepare_card_image(
             src,
-            size=size,
+            width=width,
+            height=height,
             caption=caption,
             font_path=font_path,
         )
         for src in image_paths
     ]
-
-    out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = build_ffmpeg_command(
-        ffmpeg_bin,
-        out,
-        size=size,
-        fps=fps,
-        crf=crf,
-        bitrate=bitrate,
-    )
 
     stderr_chunks: list[bytes] = []
 
@@ -397,6 +426,7 @@ def render_carousel_video(
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     reader = threading.Thread(
         target=_drain_stderr, args=(proc.stderr,), daemon=True
@@ -409,7 +439,8 @@ def render_carousel_video(
         for idx, frame in enumerate(
             iter_carousel_frames(
                 cards,
-                size=size,
+                width=width,
+                height=height,
                 fps=fps,
                 hold_sec=hold_sec,
                 transition_sec=transition_sec,
@@ -421,15 +452,20 @@ def render_carousel_video(
                 frame.save(preview_p)
             proc.stdin.write(frame.tobytes())
             frame_count += 1
-        proc.stdin.close()
     except BrokenPipeError:
         pass
     finally:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        finally:
+            returncode = proc.wait()
+            reader.join(timeout=5)
+            if proc.stderr is not None:
+                proc.stderr.close()
 
-    returncode = proc.wait()
-    reader.join(timeout=5)
     stderr_text = b''.join(stderr_chunks).decode('utf-8', errors='replace')
     if returncode != 0:
         raise RuntimeError(
@@ -438,7 +474,7 @@ def render_carousel_video(
 
     return {
         'output': str(out),
-        'size': f'{size}x{size}',
+        'size': f'{width}x{height}',
         'fps': fps,
         'crf': crf,
         'bitrate': bitrate,
@@ -452,13 +488,15 @@ def render_carousel_video(
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = argparse.ArgumentParser(
-        description=(
-            'Generate a 1080x1080 CRF17 2.5M Taobao product carousel MP4.'
-        )
+        description='Generate a CRF17 2.5M Taobao product carousel MP4.'
     )
     parser.add_argument('images', nargs='*', help='input product image paths')
     parser.add_argument('-o', '--output', default='', help='output .mp4 path')
-    parser.add_argument('--size', type=int, default=DEFAULT_SIZE)
+    parser.add_argument(
+        '--size', type=int, default=DEFAULT_SIZE, help='square canvas size'
+    )
+    parser.add_argument('--width', type=int, help='canvas width (with --height)')
+    parser.add_argument('--height', type=int, help='canvas height (with --width)')
     parser.add_argument('--fps', type=int, default=DEFAULT_FPS)
     parser.add_argument('--crf', type=int, default=DEFAULT_CRF)
     parser.add_argument('--bitrate', default=DEFAULT_BITRATE)
@@ -498,11 +536,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.images or not args.output:
         parser.error('images and -o/--output are required unless --check-env')
+    try:
+        width, height = _canvas_dimensions(args.size, args.width, args.height)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if width % 2 or height % 2:
+        parser.error('yuv420p requires even canvas dimensions')
 
     res = render_carousel_video(
         args.images,
         args.output,
-        size=args.size,
+        width=width,
+        height=height,
         fps=args.fps,
         crf=args.crf,
         bitrate=args.bitrate,

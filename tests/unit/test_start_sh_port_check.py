@@ -29,22 +29,22 @@ def _check_line() -> str:
     return m.group(1)
 
 
-def _in_use(port: int) -> bool:
+def _in_use(bash: str, port: int) -> bool:
     cmd = _check_line().replace('"$PORT"', str(port))
-    return subprocess.run(['bash', '-c', cmd], check=False).returncode == 0
+    return subprocess.run([bash, '-c', cmd], check=False).returncode == 0
 
 
-def test_a_listener_makes_the_port_busy():
+def test_a_listener_makes_the_port_busy(posix_bash):
     srv = socket.socket()
     srv.bind(('127.0.0.1', 0))
     srv.listen()
     try:
-        assert _in_use(srv.getsockname()[1])
+        assert _in_use(posix_bash, srv.getsockname()[1])
     finally:
         srv.close()
 
 
-def test_a_leftover_client_connection_does_not():
+def test_a_leftover_client_connection_does_not(posix_bash):
     srv = socket.socket()
     srv.bind(('127.0.0.1', 0))
     srv.listen()
@@ -54,6 +54,6 @@ def test_a_leftover_client_connection_does_not():
     conn.close()
     srv.close()  # the server is gone; the client socket lingers
     try:
-        assert not _in_use(port)
+        assert not _in_use(posix_bash, port)
     finally:
         client.close()

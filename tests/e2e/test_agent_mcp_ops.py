@@ -107,7 +107,8 @@ class TestManageStore:
         # Create mirrors the UI's payload: platform/country defaults
         # come from the schema, not from the caller.
         assert store['platforms'] == ['taobao']
-        assert store['countries'] == ['US']
+        assert store['countries'] == ['CN']
+        assert store['platform_countries'] == {'taobao': ['CN']}
         store_id = store['id']
 
         listed = mcp.call_tool('manage_store', action='list')

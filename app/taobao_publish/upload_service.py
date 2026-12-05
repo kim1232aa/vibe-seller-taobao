@@ -33,8 +33,11 @@ class UploadPaused(RuntimeError):
 class UploadFailure(RuntimeError):
     """The wire call failed; ``kind`` mirrors the caller's error taxonomy."""
 
-    def __init__(self, detail: str, kind: str) -> None:
+    def __init__(
+        self, detail: str, kind: str, *, punish_url: str | None = None
+    ) -> None:
         self.kind = kind
+        self.punish_url = punish_url
         super().__init__(detail)
 
 
@@ -43,6 +46,7 @@ class UploadTransport(Protocol):
 
 
 SolveChallenge = Callable[[], Awaitable[Mapping[str, Any]]]
+ResponseChallenge = Callable[[Mapping[str, Any]], str | None]
 ParseResult = Callable[[Mapping[str, Any]], T]
 
 
@@ -68,11 +72,13 @@ class UploadService(Generic[T]):
         parse: ParseResult[T],
         gate: UploadGate | None = None,
         challenger: SolveChallenge | None = None,
+        response_challenge: ResponseChallenge | None = None,
     ) -> None:
         self._transport = transport
         self._parse = parse
         self._gate = gate if gate is not None else upload_gate
         self._challenger = challenger
+        self._response_challenge = response_challenge
 
     async def upload(self) -> T:
         try:
@@ -82,11 +88,21 @@ class UploadService(Generic[T]):
 
         try:
             raw = await self._transport.post()
-            if _needs_challenge(raw) and self._challenger is not None:
+            punish_url = self._punish_url(raw)
+            if self._challenger is not None and (
+                punish_url or _needs_challenge(raw)
+            ):
                 solved = await self._challenger()
                 if (solved or {}).get('cleared'):
                     raw = await self._transport.post()
+                    punish_url = self._punish_url(raw)
             if _fetch_failed(raw):
+                if punish_url:
+                    raise UploadFailure(
+                        'Upload requires verification',
+                        HUMAN_REQUIRED,
+                        punish_url=punish_url,
+                    )
                 reason = raw.get('error') or 'status 0'
                 raise UploadFailure(
                     f'Upload fetch failed inside the page context: {reason}',
@@ -102,3 +118,8 @@ class UploadService(Generic[T]):
             raise
         self._gate.record_success()
         return value
+
+    def _punish_url(self, raw: Mapping[str, Any]) -> str | None:
+        return (
+            self._response_challenge(raw) if self._response_challenge else None
+        )

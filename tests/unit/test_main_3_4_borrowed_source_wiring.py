@@ -1,4 +1,4 @@
-"""End-to-end wiring tests for explicit borrowed-source 3:4 slot completion."""
+"""End-to-end wiring tests for pure-AI borrowed-source slot completion."""
 
 from __future__ import annotations
 
@@ -24,8 +24,10 @@ from app.main_3_4.review import (
 from app.main_3_4.state import WorkbenchItemStatus
 from app.models.main_3_4 import Main34Candidate
 from app.routers import main_3_4_batch
-from tests.unit.test_main_3_4_batch import multi_conn_env as multi_conn_env
-from tests.unit.test_main_3_4_slot_generation_retry import _make_slots_payload
+from tests.unit.test_main_3_4_batch import (
+    multi_conn_env as multi_conn_env,
+    stub_full_image_ai as stub_full_image_ai,
+)
 from tests.unit.test_main_3_4_wiring_helpers import (
     CDN_BASE,
     ITEM_1,
@@ -44,16 +46,8 @@ from tests.unit.test_main_3_4_wiring_helpers import (
 pytestmark = pytest.mark.unit
 
 
-def _portrait_bytes(color: tuple[int, int, int] = (240, 240, 240)) -> bytes:
-    import io  # noqa: PLC0415
-
-    buf = io.BytesIO()
-    Image.new('RGB', (1086, 1448), color).save(buf, format='JPEG')
-    return buf.getvalue()
-
-
-async def test_orchestrator_records_borrowed_source_index_for_extend_and_ai(
-    async_db_session: AsyncSession, tmp_path: Path
+async def test_orchestrator_records_borrowed_source_index_for_both_ai_aspects(
+    async_db_session: AsyncSession, tmp_path: Path, stub_full_image_ai
 ):
     store = await mk_store(async_db_session, name='acme-borrow-orch')
     urls = [f'{CDN_BASE}/bsrc_{i}.png' for i in range(1, 4)]
@@ -70,13 +64,13 @@ async def test_orchestrator_records_borrowed_source_index_for_extend_and_ai(
         for i, (u, c) in enumerate(zip(urls, colors, strict=True), start=1)
     })
 
-    # Extend mode: slot 5 borrows source slot 2 (0-based source_index=1).
+    # A 3:4 slot 5 borrows source slot 2 (0-based source_index=1).
     res = await orchestrator.generate_candidates_for_item(
         async_db_session,
         store.id,
         ITEM_1,
         fetcher=fetcher,
-        output_dir=tmp_path / 'ext',
+        output_dir=tmp_path / 'portrait',
         target_slots=[5],
         borrow_source_slot=2,
     )
@@ -86,9 +80,11 @@ async def test_orchestrator_records_borrowed_source_index_for_extend_and_ai(
     assert cand.slot_index == 5
     assert cand.source_index == 1
     assert cand.source_url == urls[1]
-    assert cand.filename == f'1_{ITEM_1}_5.jpg'
+    assert cand.filename == f'1_{ITEM_1}_5_ai.jpg'
+    assert (cand.width, cand.height) == (1440, 1920)
     with Image.open(cand.image_path) as im:
-        rgb = im.convert('RGB').getpixel((720, 960))
+        assert im.size == (1440, 1920)
+        rgb = im.getpixel((720, 960))
         assert all(abs(rgb[k] - colors[1][k]) <= 6 for k in range(3))
 
     db_row = (
@@ -101,32 +97,41 @@ async def test_orchestrator_records_borrowed_source_index_for_extend_and_ai(
     assert db_row.slot_index == 5
     assert json.loads(db_row.reference_images) == [urls[1]]
 
-    # AI mode: slot 4 borrows source slot 1 (0-based source_index=0).
+    # A 1:1 slot 4 borrows source slot 1 (0-based source_index=0).
     item.status = WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
     await async_db_session.commit()
     fetcher.called_urls.clear()
-
-    async def _stub_ai(**_kwargs):
-        return _portrait_bytes()
 
     ai_wrapped = await generate_candidates_with_ai(
         async_db_session,
         store.id,
         ITEM_1,
         fetcher=fetcher,
-        output_dir=tmp_path / 'ai',
+        output_dir=tmp_path / 'square',
         target_slots=[4],
         borrow_source_slot=1,
         resume_missing_slots=True,
-        generation_method='ai',
-        ai_generate_fn=_stub_ai,
+        target_aspect='1:1',
     )
     assert fetcher.called_urls == [urls[0]]
+    assert len(ai_wrapped.result.candidates) == 1
     ai_cand = ai_wrapped.result.candidates[0]
     assert ai_cand.slot_index == 4
     assert ai_cand.source_index == 0
     assert ai_cand.source_url == urls[0]
-    assert ai_cand.filename == f'1_{ITEM_1}_4_ai.jpg'
+    assert ai_cand.filename == f'1_{ITEM_1}_4_1x1_ai.jpg'
+    assert (ai_cand.width, ai_cand.height) == (1440, 1440)
+    with Image.open(ai_cand.image_path) as im:
+        assert im.size == (1440, 1440)
+        rgb = im.getpixel((720, 720))
+        assert all(abs(rgb[k] - colors[0][k]) <= 6 for k in range(3))
+    square_row = await async_db_session.get(
+        Main34Candidate, ai_cand.candidate_id
+    )
+    assert square_row.slot_index == 4
+    assert square_row.target_aspect == '1:1'
+    assert square_row.generation_method == 'ai'
+    assert json.loads(square_row.reference_images) == [urls[0]]
 
     # Failure on borrowed slot reports actual source_index, never slot - 1.
     await mk_item(
@@ -154,7 +159,10 @@ async def test_orchestrator_records_borrowed_source_index_for_extend_and_ai(
 
 
 async def test_single_item_routes_borrow_auto_retry_review_and_writeback_plan(
-    authenticated_client, async_db_session: AsyncSession, ws_dir
+    authenticated_client,
+    async_db_session: AsyncSession,
+    ws_dir,
+    stub_full_image_ai,
 ):
     store = await mk_store(async_db_session, name='acme-borrow-routes')
     urls = [f'{CDN_BASE}/rt_{i}.png' for i in range(1, 5)]
@@ -178,15 +186,7 @@ async def test_single_item_routes_borrow_auto_retry_review_and_writeback_plan(
     )
     # 4 initial passes, then slot 5 rejects once -> auto-retry -> passes,
     # then 1 more pass after manual borrow switch on /retry.
-    reviewer = FakeReviewer([
-        pass_out,
-        pass_out,
-        pass_out,
-        pass_out,
-        reject_out,
-        pass_out,
-        pass_out,
-    ])
+    reviewer = FakeReviewer([pass_out] * 4 + [reject_out] + [pass_out] * 2)
     base = f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}'
 
     with dep_overrides(
@@ -203,6 +203,10 @@ async def test_single_item_routes_borrow_auto_retry_review_and_writeback_plan(
             4,
         ]
         assert g1.json()['slot_states'][4]['state'] == 'no_source'
+        assert {
+            (c['width'], c['height'], c['generation_method'])
+            for c in g1.json()['candidates']
+        } == {(1440, 1920, 'ai')}
 
         ar1 = await authenticated_client.post(f'{base}/ai-review', json={})
         assert ar1.status_code == 200
@@ -353,11 +357,17 @@ async def test_single_item_routes_borrow_auto_retry_review_and_writeback_plan(
 
 @pytest.mark.parametrize('target_verdict', [AV.PASS, AV.REJECT])
 async def test_scoped_review_does_not_regenerate_a_previously_rejected_sibling(
-    authenticated_client, async_db_session, ws_dir, target_verdict
+    authenticated_client,
+    async_db_session,
+    ws_dir,
+    target_verdict,
+    stub_full_image_ai,
 ):
     store = await mk_store(async_db_session)
     urls = [f'{CDN_BASE}/scope-{n}.png' for n in (1, 2)]
-    await mk_item(async_db_session, store.id, item_id=ITEM_1, source_images=urls)
+    await mk_item(
+        async_db_session, store.id, item_id=ITEM_1, source_images=urls
+    )
     fetcher = FakeFetcher(dict.fromkeys(urls, make_square_png()))
     reviewer = FakeReviewer([
         VisionReviewOutcome(verdict=AV.REJECT, reasons=('slot one',)),
@@ -387,7 +397,9 @@ async def test_scoped_review_does_not_regenerate_a_previously_rejected_sibling(
     assert result.status_code == 200, result.text
     retried = target_verdict is AV.REJECT
     assert fetcher.called_urls == ([urls[1]] if retried else [])
-    assert reviewer.calls[before_calls:] == [redone.json()['slot_states'][1]['candidate']['image_path']]
+    assert reviewer.calls[before_calls:] == [
+        redone.json()['slot_states'][1]['candidate']['image_path']
+    ]
     payload = result.json()
     assert payload['auto_retried'] is retried
     assert [r['slot_index'] for r in payload['reviews']] == [2]
@@ -397,18 +409,39 @@ async def test_scoped_review_does_not_regenerate_a_previously_rejected_sibling(
 
 
 async def test_batch_route_accepts_explicit_borrow_and_rejects_implicit(
-    multi_conn_env, ws_dir
+    multi_conn_env, ws_dir, stub_full_image_ai
 ):
     api, db = multi_conn_env
     store = await mk_store(db, name='acme-batch-borrow')
     urls = [f'{CDN_BASE}/bb_{i}.png' for i in range(1, 5)]
-    scan_driver = FakeSyncDriver([
-        _make_slots_payload(
-            ITEM_1,
-            urls,
-            {i: f'{CDN_BASE}/qn_{i}.jpg' for i in range(1, 5)},
-        )
-    ])
+    occupied_slots = [
+        {
+            'slot_index': i,
+            'occupied': True,
+            'src': f'{CDN_BASE}/qn_{i}.jpg',
+            'naturalWidth': 240,
+            'naturalHeight': 320,
+        }
+        for i in range(1, 5)
+    ]
+    scan_driver = FakeSyncDriver({
+        'page_url': 'https://myseller.taobao.test/all_sucai?current=1&pageSize=20',
+        'pagination_text': '共 1 件商品',
+        'rows': [
+            {
+                'td_count': 5,
+                'td1_text': f'Product {ITEM_1}\nID:{ITEM_1}',
+                'td2_images': urls,
+                'td3_images': occupied_slots,
+                'td3_empty_count': 1,
+                'td3_slots': [
+                    *occupied_slots,
+                    {'slot_index': 5, 'occupied': False},
+                ],
+                'td4_text': '发布',
+            }
+        ],
+    })
     fetcher = FakeFetcher({u: make_square_png(600, label='BB') for u in urls})
     reviewer = FakeReviewer(
         VisionReviewOutcome(
@@ -463,3 +496,7 @@ async def test_batch_route_accepts_explicit_borrow_and_rejects_implicit(
     assert slot5['state'] == 'candidate'
     assert slot5['source_image_url'] == urls[0]
     assert slot5['candidate']['reference_images'] == [urls[0]]
+    assert (slot5['candidate']['width'], slot5['candidate']['height']) == (
+        1440,
+        1920,
+    )

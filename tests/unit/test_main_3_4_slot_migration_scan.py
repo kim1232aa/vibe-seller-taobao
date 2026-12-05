@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import io
 import json
 import shutil
 import subprocess
 
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database as app_db
-from app.main_3_4 import orchestrator, repository as repo
+from app.main_3_4 import repository as repo
+from app.main_3_4.ai_orchestration import generate_candidates_with_ai
 from app.main_3_4.scanner import ALL_SUCAI_SCAN_JS, parse_all_sucai_payload
 from app.main_3_4.slot_utils import (
     UNPARSED_SLOT_NOTE,
@@ -388,13 +391,30 @@ async def test_workbench_item_out_ordering_deterministic_latest_and_unparsed_leg
         u: make_square_png(600, label=f'O{i}')
         for i, u in enumerate(urls, start=1)
     })
-    res = await orchestrator.generate_candidates_for_item(
-        async_db_session,
-        store.id,
-        ITEM_2,
-        fetcher=fetcher,
-        clock=lambda: FROZEN_NOW,
-    )
+
+    async def _stub_brief(*_args, **_kwargs) -> str:
+        return 'Recompose the product into a full-bleed 3:4 main image.'
+
+    async def _stub_ai_generate(**_kwargs) -> bytes:
+        img = Image.new('RGB', (1086, 1448), (242, 238, 232))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([220, 300, 866, 1148], fill=(45, 110, 190))
+        draw.rectangle([280, 1200, 806, 1280], fill=(220, 90, 60))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    res = (
+        await generate_candidates_with_ai(
+            async_db_session,
+            store.id,
+            ITEM_2,
+            fetcher=fetcher,
+            clock=lambda: FROZEN_NOW,
+            ai_generate_fn=_stub_ai_generate,
+            brief_fn=_stub_brief,
+        )
+    ).result
     assert res.produced_count == 5
 
     listing = await authenticated_client.get(
@@ -406,9 +426,11 @@ async def test_workbench_item_out_ordering_deterministic_latest_and_unparsed_leg
     assert [c['slot_index'] for c in row['candidates']] == [1, 2, 3, 4, 5]
     assert row['latest_candidate']['slot_index'] == 1
     for cand in row['candidates']:
-        assert cand['generation_method'] == 'extend'
-        assert cand['generation_note'] and 'extend:' in cand['generation_note']
-        assert cand['risk'] == 'none'
+        assert cand['generation_method'] == 'ai'
+        note = json.loads(cand['generation_note'])
+        assert note['generation_method'] == 'ai'
+        assert note['ai_mode'] == 'full_image'
+        assert cand['risk'] == 'full_image_text_distortion'
         assert cand['retry_count'] == 0
 
     # Approve slot 1 -> latest_candidate advances deterministically to slot 2.
@@ -420,6 +442,7 @@ async def test_workbench_item_out_ordering_deterministic_latest_and_unparsed_leg
             )
         )
     ).one()
+    c1_row.ai_review = json.dumps({'verdict': 'pass'})
     c1_row.human_review = json.dumps({'decision': 'approve', 'note': 'ok'})
     await async_db_session.commit()
 

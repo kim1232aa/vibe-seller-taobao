@@ -8,13 +8,8 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.main_3_4.generator import ExtensionMethod
 from app.main_3_4.slot_state import format_slot_failures_error
-from app.main_3_4.slot_utils import (
-    extract_source_url,
-    format_extend_generation_note,
-    invoke_source_fetcher,
-)
+from app.main_3_4.slot_utils import extract_source_url, invoke_source_fetcher
 from app.main_3_4.state import (
     ItemStateSnapshot,
     WorkbenchItemStatus,
@@ -123,10 +118,6 @@ async def persist_one_slot_candidate(
             await db.refresh(existing)
         return prod.model_copy(update={'candidate_id': existing.candidate_id})
 
-    method = prod.method or ExtensionMethod.FLAT_GRADIENT
-    note = format_extend_generation_note(
-        method, switched_from=prod.switched_from, retry_count=prod.retry_count
-    )
     refs = (
         list(prod.reference_urls) if prod.reference_urls else [prod.source_url]
     )
@@ -138,10 +129,10 @@ async def persist_one_slot_candidate(
         task_id=cfg.task_id,
         image_path=str(prod.image_path),
         prompt_version=cfg.prompt_version,
-        model=cfg.model,
-        generation_method='extend',
-        generation_note=note,
-        risk='none',
+        model=prod.model_used or cfg.model,
+        generation_method='ai',
+        generation_note='',
+        risk='full_image_text_distortion',
         retry_count=prod.retry_count,
         target_aspect=prod.target_aspect,
         reference_images=json.dumps(refs, ensure_ascii=False),

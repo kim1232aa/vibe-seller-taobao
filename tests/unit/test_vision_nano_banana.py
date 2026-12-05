@@ -81,10 +81,27 @@ async def test_generate_content_request_shape_and_last_image(tmp_path):
     body = call['json']
     assert body['generationConfig']['responseModalities'] == ['IMAGE', 'TEXT']
     assert body['generationConfig']['imageConfig']['aspectRatio'] == '3:4'
+    assert body['generationConfig']['imageConfig']['imageSize'] == '2K'
     parts = body['contents'][0]['parts']
     assert parts[0]['text'] == 'extend the background'
     assert parts[1]['inlineData']['mimeType'] == 'image/jpeg'
     assert base64.b64decode(parts[1]['inlineData']['data']) == b'jpeg-bytes'
+
+
+async def test_gemini_2_5_flash_image_omits_image_size(tmp_path):
+    client = _Client([_Resp(_payload_with_image())])
+    out = await vision_nano_banana.generate_nano_banana(
+        api_key='k1',
+        base_url='https://nano.example',
+        masked_key='',
+        prompt='p',
+        model='gemini-2.5-flash-image',
+        aspect_ratio='3:4',
+        client=client,
+    )
+    assert out
+    img_cfg = client.calls[0]['json']['generationConfig']['imageConfig']
+    assert img_cfg == {'aspectRatio': '3:4'}
 
 
 async def test_last_image_part_wins_over_earlier_parts():

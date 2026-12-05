@@ -139,6 +139,11 @@ def _ensure_added_columns(conn) -> None:
         ),
         # on_sale / in_stock / delisted, written by the all_sucai scan.
         ('main_3_4_items', 'shelf_status', 'TEXT'),
+        (
+            'main_3_4_items',
+            'video_status',
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        ),
         # The last sync's outcome, read by app/email/access.py: no error
         # (and no time yet) until the next sync records one.
         ('email_accounts', 'sync_error', 'TEXT'),

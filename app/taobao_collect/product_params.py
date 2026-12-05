@@ -1,10 +1,18 @@
 """Resolve recipe product parameters from the bound seller's product list."""
 
+import asyncio
 from collections.abc import Mapping
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
+
+from app.merchant_media.quota import configured_seller_for
+from app.open_platform import settings
+from app.open_platform.base import GatewayError
+from app.open_platform.service import CheckedTransport
+from app.open_platform.taobao_top import TaobaoClient
 from app.taobao_collect import rpa
 from app.taobao_collect.models import CdpSend, RpaError
 
@@ -87,6 +95,54 @@ def product_id_limit(raw: Mapping[str, Any], requested: int) -> int:
         if isinstance(maximum, int) and maximum > 0:
             limit = min(limit, maximum)
     return limit
+
+
+async def fetch_top_product_ids(store_id: str, *, limit: int) -> list[str]:
+    """Use the existing TOP store binding for the first page of item IDs."""
+    seller_id = configured_seller_for(store_id)
+    if seller_id is None:
+        return []
+    identity_method = 'taobao.user.seller.get'
+    items_method = 'taobao.items.onsale.get'
+    try:
+        credentials = await asyncio.to_thread(
+            settings.get_credentials, 'taobao'
+        )
+        if not credentials.session:
+            return []
+        async with httpx.AsyncClient(
+            timeout=5, follow_redirects=False, trust_env=False
+        ) as transport:
+            identity = TaobaoClient(
+                credentials,
+                CheckedTransport(transport, 'taobao', identity_method),
+            )
+            body = await identity.call(identity_method, {'fields': 'user_id'})
+            seller = body['user_seller_get_response'].get('user')
+            if (
+                not isinstance(seller, Mapping)
+                or str(seller.get('user_id')) != seller_id
+            ):
+                return []
+            client = TaobaoClient(
+                credentials, CheckedTransport(transport, 'taobao', items_method)
+            )
+            body = await client.items_onsale_get(
+                fields='num_iid', page_no=1, page_size=limit
+            )
+    except (GatewayError, httpx.HTTPError, ValueError):
+        return []
+    items = body['items_onsale_get_response'].get('items')
+    rows = items.get('item') if isinstance(items, Mapping) else items
+    if not isinstance(rows, list):
+        return []
+    ids = dict.fromkeys(
+        str(row['num_iid'])
+        for row in rows
+        if isinstance(row, Mapping)
+        and _PRODUCT_ID.fullmatch(str(row.get('num_iid')))
+    )
+    return list(ids)[:limit]
 
 
 async def fetch_product_ids(

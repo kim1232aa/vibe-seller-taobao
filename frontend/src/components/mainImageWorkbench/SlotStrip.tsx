@@ -6,12 +6,19 @@ import { HintTooltip } from './HintTooltip'
 import { Slot34Card } from './Slot34Card'
 import { slotAriaLabel, slotStateText, slotTooltipText } from './slotCardHelpers'
 import { SlotActionMenu } from './SlotActionMenu'
+import { SlotLibraryPicker } from './SlotLibraryPicker'
 import { SlotUploadPrecheckModal } from './SlotUploadPrecheckModal'
 import {
   precheckImageFile,
   type LocalPrecheckResult,
 } from './slotUploadHelpers'
-import { resolveItemSlots, type ResolvedSlot } from './statusConfig'
+import { SquareSlotStrip } from './SquareSlotStrip'
+import { actionHint, canApproveCandidate, canEditSlot, canOverrideCandidate, canRegenerateSlot, localizeReviewReason, needsAiReview } from './workbenchGuidance'
+import {
+  extractCandidateRejectReason,
+  resolveItemSlots,
+  type ResolvedSlot,
+} from './statusConfig'
 
 export interface SlotStripProps {
   variant: '1-1' | '3-4'
@@ -19,7 +26,11 @@ export interface SlotStripProps {
   slots: ResolvedSlot[]
   busy?: boolean
   onOpenLightbox: (item: Main34Item, slotIndex: number) => void
-  onRetrySlot?: (item: Main34Item, slotIndex: number) => void
+  onRetrySlot?: (
+    item: Main34Item,
+    slotIndex: number,
+    options?: { feedback?: string },
+  ) => void
   // M39 upload interaction layer (all optional; M36 layout works without them).
   // The third argument names a borrow source for a slot that has no 1:1 image
   // of its own; the server requires it explicitly and never infers one.
@@ -30,6 +41,7 @@ export interface SlotStripProps {
       borrowSourceSlot?: number
       referenceSlots?: number[]
       targetAspect?: '3:4' | '1:1'
+      feedback?: string
     },
   ) => Promise<void> | void
   onUploadSlot?: (
@@ -39,8 +51,14 @@ export interface SlotStripProps {
     onProgress: (percent: number) => void,
     options?: { targetAspect?: '1:1' | '3:4'; referenceSlots?: number[] },
   ) => Promise<CandidateOut | void>
+  onUseLibraryImage?: (item: Main34Item, slotIndex: number, imageId: string) => Promise<void>
   onWithdrawSlot?: (item: Main34Item, slotIndex: number, aspect?: '1:1' | '3:4') => Promise<void> | void
   onApproveSlot?: (
+    item: Main34Item,
+    candidateId: string,
+    slotIndex: number,
+  ) => Promise<void> | void
+  onOverrideSlot?: (
     item: Main34Item,
     candidateId: string,
     slotIndex: number,
@@ -62,8 +80,29 @@ interface PendingPrecheckItem {
 
 type SlotBusyAction = 'uploading' | 'approving' | 'rejecting' | 'withdrawing' | 'generating'
 
-export function SlotStrip({
-  variant,
+export function SlotStrip(props: SlotStripProps) {
+  if (props.variant === '1-1') {
+    return (
+      <SquareSlotStrip
+        item={props.item}
+        slots={props.slots}
+        busy={props.busy}
+        onOpenLightbox={props.onOpenLightbox}
+        onRetrySlot={props.onRetrySlot}
+        onGenerateSlot={props.onGenerateSlot}
+        onUploadSlot={props.onUploadSlot}
+        onWithdrawSlot={props.onWithdrawSlot}
+        onApproveSlot={props.onApproveSlot}
+        onOverrideSlot={props.onOverrideSlot}
+        onRejectSlot={props.onRejectSlot}
+        precheckFile={props.precheckFile}
+      />
+    )
+  }
+  return <PortraitSlotStrip {...props} />
+}
+
+function PortraitSlotStrip({
   item,
   slots: providedSlots,
   busy = false,
@@ -71,8 +110,10 @@ export function SlotStrip({
   onRetrySlot,
   onGenerateSlot,
   onUploadSlot,
+  onUseLibraryImage,
   onWithdrawSlot,
   onApproveSlot,
+  onOverrideSlot,
   onRejectSlot,
   precheckFile = precheckImageFile,
 }: SlotStripProps) {
@@ -82,8 +123,12 @@ export function SlotStrip({
     [providedSlots, item],
   )
   const interactive = Boolean(onUploadSlot)
+  const editable = canEditSlot(item)
+  const reviewable = item.status === 'pending_human_review' || item.status === 'pending_writeback'
+  const statusHint = !editable ? actionHint(item, t) : ''
 
   const [openMenuSlot, setOpenMenuSlot] = useState<number | null>(null)
+  const [librarySlot, setLibrarySlot] = useState<number | null>(null)
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null)
   const [slotBusy, setSlotBusy] = useState<Record<number, SlotBusyAction>>({})
   const [slotProgress, setSlotProgress] = useState<Record<number, number>>({})
@@ -130,18 +175,6 @@ export function SlotStrip({
 
   const activePrecheck = precheckQueue[0] ?? null
   const borrowableSourceSlots = slots.filter(s => s.sourceUrl).map(s => s.slotIndex)
-  const [squareRefPicks, setSquareRefPicks] = useState<number[]>(() => borrowableSourceSlots)
-
-  useEffect(() => {
-    setSquareRefPicks(borrowableSourceSlots)
-  }, [borrowableSourceSlots.join(',')])
-
-  const toggleSquareRef = (n: number) => {
-    setSquareRefPicks(prev => {
-      const next = prev.includes(n) ? prev.filter(x => x !== n) : [...prev, n]
-      return next.sort((a, b) => a - b)
-    })
-  }
 
   const runSlotAction = useCallback(
     async (slotIndex: number, kind: SlotBusyAction, fn: () => Promise<void>) => {
@@ -179,24 +212,27 @@ export function SlotStrip({
 
   const performUpload = useCallback(
     async (slotIndex: number, file: File) => {
-      if (!onUploadSlot) return
+      if (!onUploadSlot || !editable) return
       await runSlotAction(slotIndex, 'uploading', async () => {
         setSlotProgress(prev => ({ ...prev, [slotIndex]: 5 }))
-        await onUploadSlot(item, slotIndex, file, pct => {
-          setSlotProgress(prev => ({ ...prev, [slotIndex]: pct }))
-        }, {
-          targetAspect: variant === '1-1' ? '1:1' : '3:4',
-          ...(variant === '1-1' ? { referenceSlots: [...squareRefPicks] } : {}),
-        })
+        await onUploadSlot(
+          item,
+          slotIndex,
+          file,
+          pct => {
+            setSlotProgress(prev => ({ ...prev, [slotIndex]: pct }))
+          },
+          { targetAspect: '3:4' },
+        )
       })
     },
-    [item, onUploadSlot, runSlotAction, squareRefPicks, variant],
+    [editable, item, onUploadSlot, runSlotAction],
   )
 
   const handleSelectedFileForSlot = useCallback(
     async (slotIndex: number, file: File) => {
       if (busy || inFlightSlotsRef.current.has(slotIndex)) return
-      const check = await precheckFile(file, variant === '1-1' ? '1:1' : '3:4')
+      const check = await precheckFile(file, '3:4')
       if (!check.ok) {
         setPrecheckQueue(prev => [...prev, { slotIndex, file, result: check }])
         return
@@ -229,6 +265,10 @@ export function SlotStrip({
     e.stopPropagation()
     setDragOverSlot(null)
     if (busy || !onUploadSlot) return
+    if (!editable) {
+      setDropNotice(statusHint)
+      return
+    }
     const dropped = Array.from(e.dataTransfer?.files || [])
     if (dropped.length === 0) return
 
@@ -265,280 +305,14 @@ export function SlotStrip({
   }
 
   const effectiveGenerateHandler = onGenerateSlot ?? onRetrySlot
-  // The server receives exactly the reference slots checked in the menu.
-  if (variant === '1-1') {
-    return (
-      // Five 44px slots never fit one track at panel widths, so the strip
-      // wraps instead of clipping: every slot stays visible and clickable.
-      <div
-        ref={containerRef}
-        data-testid={`slot-strip-1-1-${item.id}`}
-        className="flex flex-wrap items-start gap-1"
-      >
-        {onUploadSlot && (
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/jpeg,image/png"
-            data-testid={`slot-file-input-square-${item.id}`}
-            onChange={handleFileInputChange}
-            className="hidden"
-          />
-        )}
-        {slots.map(slot => {
-          const sqCand = slot.squareCandidate
-          const sqUrl = slot.squareDisplayUrl
-          const isMenuOpen = openMenuSlot === slot.slotIndex
-          const canSupplement11 =
-            !slot.sourceUrl &&
-            Boolean(onUploadSlot || effectiveGenerateHandler) &&
-            (borrowableSourceSlots.length > 0 || Boolean(onUploadSlot))
-          const isSlotBusy = Boolean(slotBusy[slot.slotIndex])
-          const sqApproved = sqCand?.human_review?.decision === 'approve'
-          const sqRejected =
-            sqCand?.human_review?.decision === 'reject' ||
-            (sqCand?.ai_review as Record<string, unknown> | null)?.verdict === 'reject'
-          return (
-            <div key={slot.slotIndex} className="relative flex flex-col items-center gap-0.5 w-[44px] shrink-0">
-              {slotErrors[slot.slotIndex] && (
-                <div role="alert" className="self-start w-36 z-20 p-1.5 rounded bg-rose-50 border border-rose-300 text-rose-700 text-[10px] break-words shadow-sm">
-                  {slotErrors[slot.slotIndex]}
-                </div>
-              )}
-              <div
-                data-testid={`slot-11-${slot.slotIndex}`}
-                data-slot-state={slot.sourceUrl ? 'filled' : sqCand ? 'candidate' : 'empty'}
-                className={`w-[44px] h-[44px] aspect-square rounded relative overflow-hidden shrink-0 ${
-                  slot.sourceUrl
-                    ? 'border border-gray-200 bg-gray-100'
-                    : sqCand
-                      ? sqApproved
-                        ? 'border-2 border-emerald-500 bg-emerald-50'
-                        : sqRejected
-                          ? 'border-2 border-rose-400 bg-rose-50'
-                          : 'border-2 border-indigo-400 bg-indigo-50'
-                      : 'border border-dashed border-gray-300 bg-gray-50 flex flex-col items-center justify-center text-gray-400'
-                }`}
-              >
-                {slot.sourceUrl ? (
-                  <button
-                    type="button"
-                    data-testid={`slot-11-${slot.slotIndex}-img`}
-                    onClick={() => onOpenLightbox(item, slot.slotIndex)}
-                    className="w-full h-full block focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-zoom-in"
-                    title={t('mainImageWorkbench.lightbox.openZoom', '查看大图对比')}
-                  >
-                    <img
-                      src={slot.sourceUrl}
-                      alt={t('mainImageWorkbench.table.originalImageAlt', {
-                        index: slot.slotIndex,
-                        defaultValue: `原图 ${slot.slotIndex}`,
-                      })}
-                      className="w-full h-full object-cover"
-                    />
-                  </button>
-                ) : sqCand && sqUrl ? (
-                  <button
-                    type="button"
-                    data-testid={`slot-11-${slot.slotIndex}-trigger`}
-                    disabled={busy || isSlotBusy}
-                    onClick={() => toggleMenu(slot.slotIndex)}
-                    className="w-full h-full block focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-                    title={t('mainImageWorkbench.slotUpload.squareCandidateHint', '点击审核或重做 1:1 补图')}
-                  >
-                    <img
-                      src={sqUrl}
-                      data-testid={`slot-11-${slot.slotIndex}-cand-img`}
-                      alt={`1:1 #${slot.slotIndex}`}
-                      className="w-full h-full object-cover"
-                    />
-                  </button>
-                ) : canSupplement11 ? (
-                  <button
-                    type="button"
-                    data-testid={`slot-11-${slot.slotIndex}-trigger`}
-                    disabled={busy || isSlotBusy}
-                    onClick={() => toggleMenu(slot.slotIndex)}
-                    className="w-full h-full flex flex-col items-center justify-center text-[10px] font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-50"
-                    title={t('mainImageWorkbench.slotUpload.supplementSquareHint', {
-                      index: slot.slotIndex,
-                      defaultValue: `为第 ${slot.slotIndex} 格生成 1:1 主图`,
-                    })}
-                  >
-                    {isSlotBusy ? '…' : t('mainImageWorkbench.slotUpload.supplementSquareShort', '补1:1')}
-                  </button>
-                ) : (
-                  <span className="text-[10px] leading-tight">
-                    {t('mainImageWorkbench.table.slotEmptyShort', '空位')}
-                  </span>
-                )}
-                <span className="pointer-events-none absolute top-0.5 left-0.5 px-1 rounded bg-black/55 text-white text-[9px] leading-tight font-medium">
-                  #{slot.slotIndex}
-                </span>
-                {!slot.sourceUrl && sqCand && (
-                  <span
-                    className={`pointer-events-none absolute bottom-0 inset-x-0 text-center text-[8px] leading-tight font-medium text-white ${
-                      sqApproved ? 'bg-emerald-600/90' : sqRejected ? 'bg-rose-600/90' : 'bg-indigo-600/90'
-                    }`}
-                  >
-                    {sqApproved ? '1:1已确' : sqRejected ? '1:1重做' : '1:1待审'}
-                  </span>
-                )}
-              </div>
-
-              {slot.sourceUrl && sqCand && item.status !== 'done' && (
-                <button
-                  type="button"
-                  data-testid={`slot-11-stale-${slot.slotIndex}`}
-                  disabled={busy || isSlotBusy}
-                  onClick={() => toggleMenu(slot.slotIndex)}
-                  className="text-[10px] text-gray-600 hover:underline"
-                >
-                  {t('mainImageWorkbench.slotUpload.viewSavedSquare', '看候选')}
-                </button>
-              )}
-              {isMenuOpen && (!slot.sourceUrl || sqCand) && (
-                <div
-                  role="menu"
-                  data-testid={`slot-11-menu-${slot.slotIndex}`}
-                  className={`absolute top-full mt-1 z-30 min-w-[160px] rounded-lg bg-white border border-gray-200 shadow-lg p-2 text-left ${
-                    slot.slotIndex >= 4 ? 'right-0' : 'left-0'
-                  }`}
-                >
-                  {slot.sourceUrl && sqCand && (
-                    <div className="mb-1.5 space-y-1 text-[10px] text-gray-600">
-                      <p>{t('mainImageWorkbench.slotUpload.squareAlreadyFilled', '千牛已有方图，候选仅供查看')}</p>
-                      {sqUrl && <img src={sqUrl} alt={`1:1 #${slot.slotIndex}`} className="w-16 h-16 object-contain" />}
-                    </div>
-                  )}
-                  {!slot.sourceUrl && sqCand && onApproveSlot && !sqApproved && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid={`slot-11-approve-${slot.slotIndex}`}
-                      disabled={busy || isSlotBusy}
-                      onClick={() => {
-                        setOpenMenuSlot(null)
-                        void runSlotAction(slot.slotIndex, 'approving', async () => {
-                          await onApproveSlot(item, sqCand.candidate_id, slot.slotIndex)
-                        })
-                      }}
-                      className="w-full px-2 py-1 mb-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded text-left"
-                    >
-                      {t('mainImageWorkbench.slotUpload.confirmSquare', '确认这张 1:1')}
-                    </button>
-                  )}
-                  {!slot.sourceUrl && sqCand && onRejectSlot && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid={`slot-11-reject-${slot.slotIndex}`}
-                      disabled={busy || isSlotBusy}
-                      onClick={() => {
-                        setOpenMenuSlot(null)
-                        void runSlotAction(slot.slotIndex, 'rejecting', async () => {
-                          await onRejectSlot(item, sqCand.candidate_id, slot.slotIndex, '')
-                        })
-                      }}
-                      className="w-full px-2 py-1 mb-1 text-[11px] text-rose-700 hover:bg-rose-50 rounded text-left"
-                    >
-                      {t('mainImageWorkbench.slotUpload.rejectSquare', '退回 1:1')}
-                    </button>
-                  )}
-                  {sqCand && onWithdrawSlot && item.status !== 'done' && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid={`slot-11-withdraw-${slot.slotIndex}`}
-                      disabled={busy || isSlotBusy}
-                      onClick={() => {
-                        setOpenMenuSlot(null)
-                        void runSlotAction(slot.slotIndex, 'withdrawing', async () => {
-                          await onWithdrawSlot(item, slot.slotIndex, '1:1')
-                        })
-                      }}
-                      className="w-full px-2 py-1 mb-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 rounded text-left"
-                    >
-                      {t('mainImageWorkbench.slotUpload.withdrawSlot', '撤掉这一格')}
-                    </button>
-                  )}
-                  {!slot.sourceUrl && <>
-                  <div className="text-[10px] text-gray-500 mb-1">
-                    {t('mainImageWorkbench.slotUpload.squareRefPickLabel', '参考前面原图生成 1:1：')}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 mb-1.5">
-                    {borrowableSourceSlots.map(n => (
-                      <label key={n} className="inline-flex items-center gap-0.5 text-[10px] text-gray-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          data-testid={`slot-11-ref-${n}`}
-                          checked={squareRefPicks.includes(n)}
-                          onChange={() => toggleSquareRef(n)}
-                          className="rounded border-gray-300"
-                        />
-                        #{n}
-                      </label>
-                    ))}
-                  </div>
-                  {onUploadSlot && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid={`slot-11-upload-${slot.slotIndex}`}
-                      disabled={busy || isSlotBusy}
-                      onClick={() => openFilePickerForSlot(slot.slotIndex)}
-                      className="w-full px-2 py-1 mb-1 text-[11px] font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded text-left"
-                    >
-                      {t('mainImageWorkbench.slotUpload.uploadSquare', '上传本地 1:1 图片')}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid={`slot-11-generate-${slot.slotIndex}`}
-                    disabled={busy || isSlotBusy || !effectiveGenerateHandler || squareRefPicks.length === 0}
-                    onClick={() => {
-                      setOpenMenuSlot(null)
-                      if (!effectiveGenerateHandler) return
-                      const picked = [...squareRefPicks]
-                      void runSlotAction(slot.slotIndex, 'generating', async () => {
-                        await effectiveGenerateHandler(item, slot.slotIndex, {
-                          referenceSlots: picked,
-                          targetAspect: '1:1',
-                        })
-                      })
-                    }}
-                    className="w-full px-2 py-1 text-[11px] text-white bg-indigo-600 rounded hover:bg-indigo-700 disabled:opacity-40 whitespace-nowrap"
-                  >
-                    {sqCand
-                      ? t('mainImageWorkbench.slotUpload.regenerateSquare', '重做 1:1')
-                      : t('mainImageWorkbench.slotUpload.generateSquare', '生成 1:1')}
-                  </button>
-                  </>}
-                </div>
-              )}
-            </div>
-          )
-        })}
-        {activePrecheck && (
-          <SlotUploadPrecheckModal
-            slotIndex={activePrecheck.slotIndex}
-            targetAspect="1:1"
-            file={activePrecheck.file}
-            result={activePrecheck.result}
-            onCancel={() => setPrecheckQueue(prev => prev.slice(1))}
-            onConfirm={() => {
-              const current = activePrecheck
-              setPrecheckQueue(prev => prev.slice(1))
-              void performUpload(current.slotIndex, current.file)
-            }}
-          />
-        )}
-      </div>
-    )
-  }
-
   const unverifiedTotal = slots.filter(s => s.state === 'unverified').length
+  const rejectedSlotReasons = slots
+    .filter(s => s.state === 'candidate' && s.isRejected)
+    .map(s => {
+      const reason = s.humanNote || localizeReviewReason(s.aiReasons.join('；') || extractCandidateRejectReason(s.candidate), t)
+      return reason ? { slotIndex: s.slotIndex, reason } : null
+    })
+    .filter((entry): entry is { slotIndex: number; reason: string } => entry !== null)
 
   return (
     <div ref={containerRef} className="flex flex-col gap-1">
@@ -563,7 +337,6 @@ export function SlotStrip({
         className="flex flex-wrap items-start gap-1"
       >
         {slots.map(slot => {
-          const rejectReason = slot.humanNote || slot.aiReasons.join('；')
           const busyAction = slotBusy[slot.slotIndex]
           const isSlotBusy = Boolean(busyAction)
           const progressPct = slotProgress[slot.slotIndex]
@@ -573,20 +346,16 @@ export function SlotStrip({
           const hasImage = Boolean(slot.displayUrl)
           const isUploadCandidate =
             slot.state === 'candidate' && slot.candidate?.generation_method === 'upload'
-          const canWithdraw = Boolean(slot.candidate && onWithdrawSlot && item.status !== 'done')
-          const canApprove = Boolean(
-            slot.state === 'candidate' &&
-              slot.candidate &&
-              onApproveSlot &&
-              item.status !== 'done' &&
-              !slot.isApproved,
-          )
-          const canReject = Boolean(
-            slot.state === 'candidate' &&
-              slot.candidate &&
-              onRejectSlot &&
-              item.status !== 'done',
-          )
+          const candidate = slot.state === 'candidate' ? slot.candidate : null
+          const canWithdraw = Boolean(editable && slot.candidate && onWithdrawSlot && item.status !== 'done')
+          const canApprove = Boolean(reviewable && candidate && onApproveSlot && !slot.isApproved && canApproveCandidate(candidate))
+          const canOverride = Boolean(editable && candidate && onOverrideSlot && item.status !== 'done' && !slot.isApproved && canOverrideCandidate(candidate))
+          const canReject = Boolean(item.status === 'pending_human_review' && candidate && onRejectSlot && slot.aiVerdict !== 'reject')
+          const canGenerate = Boolean(effectiveGenerateHandler && canRegenerateSlot(item))
+          const editHint = statusHint || (candidate && needsAiReview(candidate)
+            ? t('mainImageWorkbench.guidance.aiMissing', { slots: `#${slot.slotIndex}` })
+            : !canGenerate && effectiveGenerateHandler ? t('mainImageWorkbench.guidance.editAfterState')
+              : hasImage && candidate && !slot.sourceUrl && !slot.referenceSlotIndex ? t('mainImageWorkbench.guidance.redoNoReference') : '')
           const resolutionLabel = slot.width && slot.height ? `${slot.width}×${slot.height}` : null
 
           const busyLabel =
@@ -595,7 +364,9 @@ export function SlotStrip({
                   percent: progressPct,
                   defaultValue: `上传中 ${progressPct}%`,
                 })
-              : t('mainImageWorkbench.slotUpload.processing', '处理中…')
+              : busyAction === 'generating'
+                ? t('mainImageWorkbench.slotUpload.generatingBusy', 'AI构思/生图…')
+                : t('mainImageWorkbench.slotUpload.processing', '处理中…')
 
           const slotBox = (
             <Slot34Card
@@ -701,34 +472,23 @@ export function SlotStrip({
                 </button>
               )}
 
-              {slot.state === 'candidate' && slot.isRejected && (
-                <>
-                  {rejectReason && (
-                    <span
-                      className="w-full text-[9px] text-rose-600 leading-tight truncate text-center"
-                      title={rejectReason}
-                    >
-                      {rejectReason}
-                    </span>
-                  )}
-                  {onRetrySlot && (
-                    <button
-                      type="button"
-                      data-testid={`retry-slot-btn-${slot.slotIndex}`}
-                      onClick={() =>
-                        interactive
-                          ? void runSlotAction(slot.slotIndex, 'generating', async () => {
-                              await onRetrySlot(item, slot.slotIndex)
-                            })
-                          : onRetrySlot(item, slot.slotIndex)
-                      }
-                      disabled={busy || isSlotBusy || !(slot.sourceUrl || slot.referenceSlotIndex)}
-                      className="w-full px-1 py-0.5 text-[9px] font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap leading-tight"
-                    >
-                      {t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
-                    </button>
-                  )}
-                </>
+              {slot.state === 'candidate' && slot.isRejected && onRetrySlot && (
+                <button
+                  type="button"
+                  data-testid={`retry-slot-btn-${slot.slotIndex}`}
+                  onClick={() =>
+                    interactive
+                      ? void runSlotAction(slot.slotIndex, 'generating', async () => {
+                          await onRetrySlot(item, slot.slotIndex)
+                        })
+                      : onRetrySlot(item, slot.slotIndex)
+                  }
+                  disabled={busy || isSlotBusy || !canGenerate || !(slot.sourceUrl || slot.referenceSlotIndex)}
+                  title={editHint || undefined}
+                  className="w-full px-1 py-0.5 text-[9px] font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap leading-tight"
+                >
+                  {t('mainImageWorkbench.actions.regenerateSlot', '重做这一格')}
+                </button>
               )}
 
               {interactive && isMenuOpen && (
@@ -738,13 +498,20 @@ export function SlotStrip({
                   isDone={item.status === 'done'}
                   busy={busy}
                   isSlotBusy={isSlotBusy}
-                  canUpload={Boolean(onUploadSlot)}
-                  canGenerate={Boolean(effectiveGenerateHandler)}
+                  canUpload={editable && Boolean(onUploadSlot)}
+                  canGenerate={canGenerate}
+                  editHint={editHint}
                   canWithdraw={canWithdraw}
                   canApprove={canApprove}
+                  canOverrideAiReject={canOverride}
                   canReject={canReject}
                   borrowSourceOptions={borrowableSourceSlots}
                   onUploadLocal={() => openFilePickerForSlot(slot.slotIndex)}
+                  onChooseLibrary={onUseLibraryImage && (() => {
+                    containerRef.current?.querySelector<HTMLElement>(`[data-menu-trigger="${slot.slotIndex}"]`)?.focus()
+                    setOpenMenuSlot(null)
+                    setLibrarySlot(slot.slotIndex)
+                  })}
                   onGenerateFromSource={() => {
                     setOpenMenuSlot(null)
                     if (!effectiveGenerateHandler) return
@@ -791,6 +558,14 @@ export function SlotStrip({
                       await onApproveSlot(item, cid, slot.slotIndex)
                     })
                   }}
+                  onOverrideAiReject={() => {
+                    setOpenMenuSlot(null)
+                    const cid = slot.candidate?.candidate_id
+                    if (!cid || !onOverrideSlot) return
+                    void runSlotAction(slot.slotIndex, 'approving', async () => {
+                      await onOverrideSlot(item, cid, slot.slotIndex)
+                    })
+                  }}
                   onReject={note => {
                     setOpenMenuSlot(null)
                     const cid = slot.candidate?.candidate_id
@@ -806,12 +581,33 @@ export function SlotStrip({
                       await effectiveGenerateHandler(item, slot.slotIndex)
                     })
                   }}
+                  onRedoWithFeedback={feedback => {
+                    setOpenMenuSlot(null)
+                    if (!effectiveGenerateHandler) return
+                    void runSlotAction(slot.slotIndex, 'generating', async () => {
+                      await effectiveGenerateHandler(item, slot.slotIndex, { feedback })
+                    })
+                  }}
                 />
               )}
             </div>
           )
         })}
       </div>
+
+      {rejectedSlotReasons.length > 0 && (
+        <div
+          data-testid={`slot-reject-reasons-${item.id}`}
+          className="w-full rounded bg-rose-50 border border-rose-200 px-2 py-1 text-[11px] text-rose-700 leading-snug space-y-0.5 break-words"
+        >
+          {rejectedSlotReasons.map(entry => (
+            <div key={entry.slotIndex} className="break-words">
+              <span className="font-semibold">#{entry.slotIndex}：</span>
+              <span>{entry.reason}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {interactive && dropNotice && (
         <div
@@ -828,6 +624,16 @@ export function SlotStrip({
             ×
           </button>
         </div>
+      )}
+
+      {librarySlot !== null && onUseLibraryImage && (
+        <SlotLibraryPicker
+          item={item}
+          slotIndex={librarySlot}
+          busy={busy || !editable || Boolean(slotBusy[librarySlot])}
+          onClose={() => setLibrarySlot(null)}
+          onUse={imageId => onUseLibraryImage(item, librarySlot, imageId)}
+        />
       )}
 
       {activePrecheck && (

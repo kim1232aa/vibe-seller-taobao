@@ -2,16 +2,28 @@ import asyncio
 
 from fastapi import HTTPException
 
+from app.ai.chatgpt_pool_profiles import (
+    get_pool_profile,
+    is_pool_profile,
+    is_pool_text_model,
+)
 from app.ai.profiles import DEFAULT_PROFILE_ID, ProfileManager
 from app.models.task import Task
 from app.schemas.task import TaskAISelection
 
 
 async def validate_model_profile(profile_id: str, model: str | None) -> None:
+    if is_pool_profile(profile_id):
+        if not await asyncio.to_thread(get_pool_profile, profile_id):
+            raise HTTPException(
+                status_code=422, detail='选择的 ChatGPT 号池账号当前不可用'
+            )
+        if model is not None and not is_pool_text_model(model):
+            raise HTTPException(status_code=422, detail='请选择号池对话模型')
+        return
     if (
         model is not None
-        and await asyncio.to_thread(ProfileManager.get_profile, profile_id)
-        is None
+        and await asyncio.to_thread(ProfileManager.get_profile, profile_id) is None
     ):
         raise HTTPException(
             status_code=422,
@@ -25,6 +37,9 @@ async def resolve_task_selection(
     current_profile = task.ai_profile_id or DEFAULT_PROFILE_ID
     profile_id = selection.profile_id or current_profile
     if 'model' in selection.model_fields_set:
-        await validate_model_profile(profile_id, selection.model)
-        return profile_id, selection.model
-    return profile_id, task.ai_model if profile_id == current_profile else None
+        model = selection.model
+    else:
+        model = task.ai_model if profile_id == current_profile else None
+    if 'model' in selection.model_fields_set or is_pool_profile(profile_id):
+        await validate_model_profile(profile_id, model)
+    return profile_id, model

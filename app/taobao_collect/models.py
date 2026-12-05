@@ -58,7 +58,13 @@ SUPPORTED_ACTIONS: frozenset[str] = CORE_ACTIONS | frozenset({
     'while',
 })
 
-SUPPORTED_CAPABILITIES: frozenset[str] = frozenset({'pdd_decrypt'})
+SUPPORTED_CAPABILITIES: frozenset[str] = frozenset({
+    'pdd_decrypt',
+    'inventory_context',
+    'inventory_capture',
+    'sycm_shop_context',
+    'sycm_top',
+})
 
 RPA_CODES: dict[str, str] = {
     'LOGIN_REQUIRED': 'LOGIN_REQUIRED',
@@ -72,6 +78,14 @@ RPA_CODES: dict[str, str] = {
     'INVALID_DSL': 'INVALID_DSL',
     'TARGET_NOT_AVAILABLE': 'TARGET_NOT_AVAILABLE',
     'NO_RUNNABLE_RECIPES': 'NO_RUNNABLE_RECIPES',
+    'PDD_FONT_DECRYPT_FAILED': 'PDD_FONT_DECRYPT_FAILED',
+    'PROTECTED_DATA_UNSUPPORTED': 'PROTECTED_DATA_UNSUPPORTED',
+    'INVENTORY_CAPTURE_FAILED': 'INVENTORY_CAPTURE_FAILED',
+    'SYCM_TOP_PARSE_FAILED': 'SYCM_TOP_PARSE_FAILED',
+    'INVALID_DOMAIN': 'INVALID_DOMAIN',
+    'UNKNOWN_METRIC_ID': 'UNKNOWN_METRIC_ID',
+    'CATALOG_VALIDATION_FAILED': 'CATALOG_VALIDATION_FAILED',
+    'RESTRICTED_ACCESS': 'RESTRICTED_ACCESS',
 }
 
 
@@ -108,6 +122,8 @@ class RpaResult:
     final_url: str = ''
     window: dict[str, str] = field(default_factory=dict)
     steps: list[dict[str, Any]] = field(default_factory=list)
+    preprocess: dict[str, Any] = field(default_factory=dict)
+    postprocess: dict[str, Any] = field(default_factory=dict)
 
     @property
     def dsl_id(self) -> str:
@@ -324,18 +340,23 @@ def parse_dsl(raw: Any) -> dict[str, Any]:
     tpl_map = tpl if isinstance(tpl, Mapping) else {}
     recipe_id = str(dsl.get('id') or tpl_map.get('name') or '').strip()
     steps = tpl_map.get('steps')
+    if steps is None:
+        steps = dsl.get('steps')
     if not isinstance(steps, list) or not steps:
         raise RpaError(
             f'DSL {recipe_id or "(missing id)"} has no steps',
             code=RPA_CODES['INVALID_DSL'],
             recipe_id=recipe_id,
         )
+    raw_defaults = tpl_map.get('defaults')
+    if not isinstance(raw_defaults, Mapping):
+        raw_defaults = dsl.get('defaults')
     defaults = {
         'timeoutMs': DEFAULT_TIMEOUT_MS,
         'retries': 0,
         'continueOnError': False,
         'stepGapMs': 0,
-        **(tpl_map.get('defaults') or {}),
+        **(raw_defaults if isinstance(raw_defaults, Mapping) else {}),
     }
     return {
         'id': recipe_id,
@@ -374,7 +395,10 @@ def build_execution(
     """Bind schedule dates, conditions, and defaults into recipe steps."""
     dsl = (
         dict(dsl_input)
-        if isinstance(dsl_input, Mapping) and 'steps' in dsl_input
+        if isinstance(dsl_input, Mapping)
+        and isinstance(dsl_input.get('raw'), Mapping)
+        and 'steps' in dsl_input
+        and 'defaults' in dsl_input
         else parse_dsl(dsl_input)
     )
     recipe_id = str(dsl.get('id') or '')

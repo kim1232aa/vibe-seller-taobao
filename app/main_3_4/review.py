@@ -16,7 +16,11 @@ from app.main_3_4.image_decode import (
     ReviewFormat,
     decode_image_bytes,
 )
-from app.main_3_4.qianniu_spec import VERIFIED_MODAL_MAX_BYTES
+from app.main_3_4.qianniu_spec import (
+    MIN_ACCEPTABLE_3_4_HEIGHT,
+    MIN_ACCEPTABLE_3_4_WIDTH,
+    VERIFIED_MODAL_MAX_BYTES,
+)
 from app.main_3_4.state import AIOutcome
 from app.taobao_publish.models import (
     DEFAULT_ASPECT_TOLERANCE,
@@ -24,19 +28,19 @@ from app.taobao_publish.models import (
     image_aspect,
 )
 
-MIN_WIDTH = 750
-MIN_HEIGHT = 1000
+# 平台最低可接受下限（1440x1920 为实测推荐生成目标，750x1000 为最低审核/上传底线，
+# 保留该下限以免把既有的合规 750x1000 老图或 800x800 方图误拒）。
+MIN_WIDTH = MIN_ACCEPTABLE_3_4_WIDTH
+MIN_HEIGHT = MIN_ACCEPTABLE_3_4_HEIGHT
 CONSERVATIVE_MAX_BYTES = 3 * 1024 * 1024  # 3 MB legacy fallback when unhinted
 # 2026-11 真店弹层实测上限为 20MB（「比例为3:4，图片大小不超过20MB」 /
-# 「文件大小不超过20MB」），替代旧 3MB 保守假设，避免 1440x1920 高清 PNG 被误拒。
+# 「文件大小不超过20MB」），替代旧 3MB 保守假设，避免高清 PNG 被误拒。
 DEFAULT_MAX_BYTES = VERIFIED_MODAL_MAX_BYTES
 SUPPORTED_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
 
-# Text-bearing main images risk character distortion (e.g. garbled quantity or
-# grade badges) and subject shrinkage when fed wholesale to image-edit models.
-# First version uses zero-edit border extension; any AI edit must crop text
-# bands first per upstream SOP.
-TEXT_OVERLAY_POLICY = 'zero_edit_outpaint_first'
+# Workbench generation always performs full-image AI generation guided by an
+# auto-written visual brief, followed by strict dual-image review.
+TEXT_OVERLAY_POLICY = 'ai_full_image_with_auto_brief'
 
 VISION_CHECK_KEYS: tuple[str, ...] = (
     'subject_intact',
@@ -46,6 +50,11 @@ VISION_CHECK_KEYS: tuple[str, ...] = (
     'no_extra_items',
     'no_prohibited_overlay',
     'no_artifacts',
+)
+COMPLIANCE_CHECK_KEYS: tuple[str, ...] = (
+    'ad_law_compliant',
+    'platform_rule_compliant',
+    'no_prohibited_hazardous',
 )
 
 AIReviewVerdict = AIOutcome
@@ -101,6 +110,7 @@ class VisionReviewOutcome(BaseModel):
     checks: tuple[VisionCheckItem, ...] = ()
     added_elements: tuple[str, ...] = ()
     corrupted_original_text: tuple[str, ...] = ()
+    compliance_issues: tuple[str, ...] = ()
     model: str | None = None
     raw_output: str | None = None
 
@@ -297,6 +307,39 @@ def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+def _failed_compliance_reasons(
+    checks: tuple[VisionCheckItem, ...],
+) -> tuple[str, ...]:
+    return tuple(
+        check.reason or f'合规检查未通过（{check.key}）'
+        for check in checks
+        if check.key in COMPLIANCE_CHECK_KEYS and check.passed is False
+    )
+
+
+def _merge_reasons(*groups: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(reason for group in groups for reason in group))
+
+
+def _with_compliance_enforcement(
+    outcome: VisionReviewOutcome,
+) -> VisionReviewOutcome:
+    failed_reasons = _failed_compliance_reasons(outcome.checks)
+    if not outcome.compliance_issues and not failed_reasons:
+        return outcome
+    reasons = _merge_reasons(
+        outcome.reasons, outcome.compliance_issues, failed_reasons
+    )
+    if (
+        outcome.verdict == AIReviewVerdict.REJECT
+        and reasons == outcome.reasons
+    ):
+        return outcome
+    return outcome.model_copy(
+        update={'verdict': AIReviewVerdict.REJECT, 'reasons': reasons}
+    )
+
+
 def parse_vision_response(
     raw: Any,
     *,
@@ -304,19 +347,27 @@ def parse_vision_response(
 ) -> VisionReviewOutcome:
     """Strictly parse vision output; anything unparseable yields NEEDS_HUMAN."""
     if isinstance(raw, VisionReviewOutcome):
-        if raw.verdict == AIReviewVerdict.PASS and any(
-            c.passed is False for c in raw.checks
-        ):
-            return VisionReviewOutcome(
-                verdict=AIReviewVerdict.NEEDS_HUMAN,
-                reasons=('vision_verdict_contradicts_failed_checks',),
-                checks=raw.checks,
-                added_elements=raw.added_elements,
-                corrupted_original_text=raw.corrupted_original_text,
-                model=raw.model or model,
-                raw_output=raw.raw_output,
+        failed = any(c.passed is False for c in raw.checks)
+        contradicts = raw.verdict == AIReviewVerdict.PASS and failed
+        reasons = (
+            _merge_reasons(
+                ('vision_verdict_contradicts_failed_checks',), raw.reasons
             )
-        return raw
+            if contradicts
+            else raw.reasons
+        )
+        outcome = raw.model_copy(
+            update={
+                'verdict': (
+                    AIReviewVerdict.NEEDS_HUMAN
+                    if contradicts
+                    else raw.verdict
+                ),
+                'reasons': reasons,
+                'model': raw.model or model,
+            }
+        )
+        return _with_compliance_enforcement(outcome)
 
     raw_text = raw if isinstance(raw, str) else None
     parsed: Any = raw
@@ -347,29 +398,41 @@ def parse_vision_response(
             raw_output=raw_text,
         )
 
+    checks = _parse_checks(parsed.get('checks'))
+    compliance_issues = _parse_str_tuple(parsed.get('compliance_issues'))
+    resolved_model = str(parsed.get('model') or model or '') or None
     raw_verdict = parsed.get('verdict')
+    bad_verdict_reason: str | None = None
     if not isinstance(raw_verdict, str):
-        return VisionReviewOutcome(
+        bad_verdict_reason = 'missing_vision_verdict'
+    else:
+        normalized = raw_verdict.strip().lower()
+        if normalized not in (
+            AIReviewVerdict.PASS.value,
+            AIReviewVerdict.REJECT.value,
+            AIReviewVerdict.NEEDS_HUMAN.value,
+        ):
+            bad_verdict_reason = 'invalid_vision_verdict'
+    if bad_verdict_reason is not None:
+        fallback = VisionReviewOutcome(
             verdict=AIReviewVerdict.NEEDS_HUMAN,
-            reasons=('missing_vision_verdict',),
-            model=model,
+            reasons=(bad_verdict_reason,),
+            checks=checks,
+            compliance_issues=compliance_issues,
+            model=resolved_model,
             raw_output=raw_text,
         )
-    normalized = raw_verdict.strip().lower()
-    if normalized not in (
-        AIReviewVerdict.PASS.value,
-        AIReviewVerdict.REJECT.value,
-        AIReviewVerdict.NEEDS_HUMAN.value,
-    ):
+        enforced = _with_compliance_enforcement(fallback)
+        if enforced.verdict == AIReviewVerdict.REJECT:
+            return enforced
         return VisionReviewOutcome(
             verdict=AIReviewVerdict.NEEDS_HUMAN,
-            reasons=('invalid_vision_verdict',),
+            reasons=(bad_verdict_reason,),
             model=model,
             raw_output=raw_text,
         )
 
     verdict = AIReviewVerdict(normalized)
-    checks = _parse_checks(parsed.get('checks'))
     added_elements = _parse_str_tuple(
         parsed.get('added_elements')
         if parsed.get('added_elements') is not None
@@ -390,18 +453,14 @@ def parse_vision_response(
     if isinstance(single_reason, str) and single_reason.strip():
         reasons.append(single_reason.strip())
 
-    if verdict == AIReviewVerdict.PASS and any(
-        c.passed is False for c in checks
-    ):
-        return VisionReviewOutcome(
-            verdict=AIReviewVerdict.NEEDS_HUMAN,
-            reasons=('vision_verdict_contradicts_failed_checks',),
-            checks=checks,
-            added_elements=added_elements,
-            corrupted_original_text=corrupted_original_text,
-            model=str(parsed.get('model') or model or '') or None,
-            raw_output=raw_text,
+    failed = any(c.passed is False for c in checks)
+    if verdict == AIReviewVerdict.PASS and failed:
+        reasons = list(
+            _merge_reasons(
+                ('vision_verdict_contradicts_failed_checks',), reasons
+            )
         )
+        verdict = AIReviewVerdict.NEEDS_HUMAN
 
     if verdict == AIReviewVerdict.REJECT and not reasons:
         if added_elements:
@@ -418,15 +477,17 @@ def parse_vision_response(
             ]
             reasons.extend(failed_reasons or ['vision_rejected'])
 
-    return VisionReviewOutcome(
+    outcome = VisionReviewOutcome(
         verdict=verdict,
         reasons=tuple(reasons),
         checks=checks,
         added_elements=added_elements,
         corrupted_original_text=corrupted_original_text,
+        compliance_issues=compliance_issues,
         model=str(parsed.get('model') or model or '') or None,
         raw_output=raw_text,
     )
+    return _with_compliance_enforcement(outcome)
 
 
 async def run_vision_review(

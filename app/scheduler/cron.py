@@ -33,7 +33,9 @@ from app.scheduler.fanout import (
 )
 from app.scheduler.finalize_reaper import reap_finalized_batches
 from app.scheduler.heartbeat import register_install_heartbeat
+from app.scheduler.main_3_4_review_sweep import sweep_parked_main_3_4_reviews
 from app.scheduler.plan_reaper import reap_stuck_planning_tasks
+from app.scheduler.price_watch import register_price_watch
 from app.scheduler.queue_reconciler import register_queue_reconciler
 from app.scheduler.stall_reaper import reap_stalled_running_tasks
 from app.scheduler.taobao_keepalive import register_taobao_keepalive
@@ -70,10 +72,12 @@ def start_scheduler(*, keepalive_timezone: str | None = None):
     register_queue_reconciler(scheduler)
     _register_idle_browser_sweeper()
     _register_finalize_reaper()
+    _register_main_3_4_review_sweep()
     _register_task_cleanup()
     register_install_heartbeat(scheduler)
     register_ai_setup_check(scheduler)
     register_taobao_keepalive(scheduler, timezone=keepalive_timezone)
+    register_price_watch(scheduler)
 
 
 def _register_waiting_checker():
@@ -162,6 +166,26 @@ def _register_stall_reaper():
         coalesce=True,
     )
     logger.info('Stall-reaper job registered (every 1 min)')
+
+
+def _register_main_3_4_review_sweep() -> None:
+    """Finish 3:4 reviews a dead job left parked in ``ai_reviewing``.
+
+    Boot recovery only covers a restart; a review that dies mid-flight in a
+    live process parks its item with nothing to move it on. The sweep keeps
+    the same age floor as the manual reset, so a review still running is
+    never taken over. Cheap: one indexed status query per interval.
+    """
+    scheduler.add_job(
+        sweep_parked_main_3_4_reviews,
+        'interval',
+        minutes=5,
+        id='main_3_4_review_sweep',
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    logger.info('3:4 parked-review sweeper registered (every 5 min)')
 
 
 def _register_finalize_reaper():

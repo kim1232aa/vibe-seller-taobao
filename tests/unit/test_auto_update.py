@@ -515,8 +515,9 @@ class TestDevNeverUpdates:
     test_release_channel.py; the release sources refuse dev in
     test_update_check.py and test_windows_update.py."""
 
+    @pytest.mark.parametrize('platform', ['linux', 'win32'])
     async def test_a_dev_build_is_never_offered_a_version(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, platform
     ):
         _pypi(
             tmp_path,
@@ -524,6 +525,12 @@ class TestDevNeverUpdates:
             {'info': {'version': '9.9.9'}, 'releases': {'9.9.9': [{}]}},
             '0.3.2.dev5+gabc1234',
         )
+        monkeypatch.setattr(au.sys, 'platform', platform)
+
+        def forbidden_release_check():
+            pytest.fail('A development build reached the Windows updater')
+
+        monkeypatch.setattr(wu, 'check_for_update', forbidden_release_check)
         warmed = []
         monkeypatch.setattr(au.pip_update, 'warm', lambda v: warmed.append(v))
         await au.run_cycle()
@@ -1012,6 +1019,7 @@ class TestPrefetchSafety:
     state machine reaches the install either."""
 
     async def test_cycles_never_restart_the_server(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(au.sys, 'platform', 'linux')
         _pypi(
             tmp_path,
             monkeypatch,
@@ -1039,6 +1047,7 @@ class TestPrefetchSafety:
     ):
         """``idle_watch`` is the only applier, and it is not running in
         this test."""
+        monkeypatch.setattr(au.sys, 'platform', 'linux')
         _pypi(
             tmp_path,
             monkeypatch,

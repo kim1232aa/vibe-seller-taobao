@@ -420,7 +420,7 @@ class TestStoreUpdate:
     async def test_update_platform_countries(self, admin_client):
         r = await admin_client.post('/api/stores', json={'name': 'PC Store'})
         sid = r.json()['id']
-        assert r.json()['platform_countries'] == {}
+        assert r.json()['platform_countries'] == {'taobao': ['CN']}
 
         pc = {'amazon': ['US', 'UK'], 'noon': ['EG']}
         r = await admin_client.put(
@@ -652,12 +652,12 @@ class TestStoreEmailBinding:
 
 
 class TestStoreMetadata:
-    async def test_new_store_empty_platform_countries(self, admin_client):
+    async def test_new_store_starts_with_taobao_cn(self, admin_client):
         r = await admin_client.post(
             '/api/stores', json={'name': 'Empty PC Store'}
         )
         assert r.status_code == 200
-        assert r.json()['platform_countries'] == {}
+        assert r.json()['platform_countries'] == {'taobao': ['CN']}
 
     async def test_create_store_with_platform_countries(self, admin_client):
         pc = {'amazon': ['US', 'UK']}
@@ -749,7 +749,7 @@ class TestStoreMetadata:
 
         # Store unchanged
         r = await admin_client.get(f'/api/stores/{sid}')
-        assert r.json()['platform_countries'] == {}
+        assert r.json()['platform_countries'] == {'taobao': ['CN']}
 
     async def test_metadata_sanitizes_values(
         self, admin_client, mock_workspace

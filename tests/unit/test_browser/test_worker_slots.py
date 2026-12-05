@@ -23,7 +23,6 @@ pin the properties that make that safe:
 
 import os
 from pathlib import Path
-import re
 import subprocess
 from unittest import mock
 
@@ -37,6 +36,7 @@ from app.browser.worker_slots import (
     max_worker_slots,
     worker_session_regex_fragment,
 )
+from tests.unit.test_browser.wrapper_shell import point_real_bu, wrapper_argv
 
 _TASK_ID = 'a1b2c3d4-0000-0000-0000-000000000000'
 _TASK8 = 'a1b2c3d4'
@@ -70,7 +70,7 @@ def _wrapper(tmp_path: Path, slots: int | None = None) -> Path:
         )
     path = bin_dir / 'test-store' / 'browser-use'
     text = path.read_text()
-    text = re.sub(r'REAL_BU="[^"]*"', f'REAL_BU="{_stub_bu(tmp_path)}"', text)
+    text = point_real_bu(text, _stub_bu(tmp_path))
     text = text.replace('curl ', '/usr/bin/true ')
     path.write_text(text)
     return path
@@ -83,7 +83,7 @@ def _run(wrapper: Path, *args: str, task: bool = True):
     if task:
         env['VIBE_TASK_ID'] = _TASK_ID
     return subprocess.run(
-        [str(wrapper), *args],
+        wrapper_argv(wrapper, *args),
         capture_output=True,
         text=True,
         timeout=30,

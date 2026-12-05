@@ -66,3 +66,4 @@ class TestStoreModel:
         await async_db_session.refresh(store)
 
         assert json.loads(store.platforms) == ['taobao']
+        assert json.loads(store.countries) == ['CN']

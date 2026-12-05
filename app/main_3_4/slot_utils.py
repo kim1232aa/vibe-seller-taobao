@@ -1,4 +1,4 @@
-"""Pure per-slot helpers and explicit-method zero-edit 3:4 rendering."""
+"""Pure per-slot helpers and candidate path/metadata utilities."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import inspect
 import json
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 
 from app.browser.wrapper import (
@@ -16,35 +15,20 @@ from app.browser.wrapper import (
     validate_store_slug,
 )
 from app.main_3_4.generator import (
-    DEFAULT_BLUR_RADIUS,
-    DEFAULT_EDGE_STRIP_PX,
-    DEFAULT_EDGE_VARIANCE_THRESHOLD,
-    DEFAULT_JPEG_QUALITY,
-    FALLBACK_JPEG_QUALITY,
     MAX_MAIN_3_4_SLOTS,
     MAX_OUTPUT_BYTES,
-    TARGET_ASPECT_RATIO,
+    MIN_TARGET_1_1_SIZE,
+    MIN_TARGET_HEIGHT,
+    MIN_TARGET_WIDTH,
+    TARGET_1_1_SIZE,
     TARGET_HEIGHT,
     TARGET_WIDTH,
-    EdgeAnalysis,
-    ExtensionMethod,
-    GeneratedImageResult,
-    GenerationError,
-    GenerationFailureReason,
-    _build_flat_gradient_background,
-    _encode_with_single_downshift,
-    _load_and_validate_source,
-    _load_pillow,
-    _RenderOptions,
-    _resolve_target_dir,
-    _to_opaque_rgb,
-    _verify_encoded_jpeg,
-    _write_bytes_atomic,
-    analyze_edge_strips,
-    candidate_filename,
-    generate_main_3_4_image,
 )
-from app.taobao_publish.models import DEFAULT_ASPECT_TOLERANCE
+from app.taobao_publish.models import (
+    DEFAULT_ASPECT_TOLERANCE,
+    ImageAspect,
+    image_aspect,
+)
 
 UNPARSED_SLOT_NOTE = (
     'slot_index_unparsed: filename does not match 1_<itemId>_<1..5>.<ext>'
@@ -124,7 +108,7 @@ def resolve_orchestrator_output_dir(
     *,
     vibe_seller_dir: Path,
 ) -> Path:
-    """Resolve and guard the output directory for generated 3:4 candidates."""
+    """Resolve and guard the output directory for generated main-image candidates."""
     if output_dir is not None:
         return ensure_dir_outside_repo(Path(output_dir))
     if store_slug is not None:
@@ -144,51 +128,21 @@ def resolve_orchestrator_output_dir(
     return ensure_dir_outside_repo(vibe_seller_dir / 'main_3_4' / slug)
 
 
-def generate_slot_from_bytes(
-    raw_bytes: bytes,
-    item_id: str,
-    slot_index: int,
-    output_dir: Path,
-    staging_dir: Path | None,
-    forced_method: ExtensionMethod | None = None,
-) -> GeneratedImageResult:
-    """Stage source bytes in a temp dir and render one 3:4 slot JPEG."""
-    if staging_dir is not None:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix='main34_src_', dir=staging_dir
-    ) as tmp_dir:
-        src_path = Path(tmp_dir) / f'slot_{slot_index}.img'
-        src_path.write_bytes(raw_bytes)
-        return generate_main_3_4_image_with_method(
-            src_path,
-            item_id,
-            slot_index,
-            forced_method=forced_method,
-            output_dir=output_dir,
-        )
-
-
 def build_slot_retry_plan(
     all_candidates: Sequence[Any],
     retry_slots: Sequence[int],
     *,
     increment_retry: bool = True,
-) -> tuple[dict[int, ExtensionMethod], dict[int, int]]:
-    """Compute per-slot switched extension method and next retry count."""
-    overrides: dict[int, ExtensionMethod] = {}
+) -> tuple[dict[int, Any], dict[int, int]]:
+    """Compute next per-slot retry counts."""
     retry_counts: dict[int, int] = {}
     for slot in retry_slots:
         hist = [c for c in all_candidates if effective_slot_index(c) == slot]
-        tried, last_method = tried_extension_methods(hist)
-        switched = choose_retry_extension_method(tried, last_method)
-        if switched is not None:
-            overrides[slot] = switched
         prev_max = max(
             (int(getattr(c, 'retry_count', 0) or 0) for c in hist), default=0
         )
         retry_counts[slot] = prev_max + (1 if increment_retry else 0)
-    return overrides, retry_counts
+    return {}, retry_counts
 
 
 def _cand_refs(cand: Any, parse_list_fn: Any = None) -> list[str]:
@@ -434,20 +388,20 @@ def build_human_review_record(
     checklist: dict[str, bool] | None,
     reviewer_id: str,
     reviewed_at: str,
+    *,
+    override_ai_reject: bool = False,
 ) -> str:
     """Serialize one per-candidate ``human_review`` JSON payload."""
-    import json as _json  # noqa: PLC0415
-
-    return _json.dumps(
-        {
-            'decision': decision,
-            'note': note,
-            'checklist': checklist or {},
-            'reviewer_id': reviewer_id,
-            'reviewed_at': reviewed_at,
-        },
-        ensure_ascii=False,
-    )
+    payload: dict[str, Any] = {
+        'decision': decision,
+        'note': note,
+        'checklist': checklist or {},
+        'reviewer_id': reviewer_id,
+        'reviewed_at': reviewed_at,
+    }
+    if override_ai_reject:
+        payload['override_ai_reject'] = True
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def select_primary_ai_review_candidate(
@@ -471,13 +425,11 @@ def filter_supported_kwargs(
     fn: Any, base_kwargs: dict[str, Any], optional: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Merge non-None optional kwargs supported by *fn*'s signature."""
-    import inspect as _inspect  # noqa: PLC0415
-
     merged = dict(base_kwargs)
     try:
-        sig = _inspect.signature(fn)
+        sig = inspect.signature(fn)
         accepts_kw = any(
-            p.kind == _inspect.Parameter.VAR_KEYWORD
+            p.kind == inspect.Parameter.VAR_KEYWORD
             for p in sig.parameters.values()
         )
         for key, val in optional.items():
@@ -569,267 +521,53 @@ def extract_source_url(entry: Any) -> str | None:
     return None
 
 
-def extract_extension_method_from_note(
-    note: str | None,
-) -> ExtensionMethod | None:
-    """Read the border-extension method recorded in ``generation_note``."""
-    if not note or not isinstance(note, str):
-        return None
-    lowered = note.lower()
-    for method in (
-        ExtensionMethod.FLAT_GRADIENT,
-        ExtensionMethod.BLURRED_COVER,
-    ):
-        token = f'extend:{method.value}'
-        if token in lowered:
-            return method
-    idx_flat = lowered.find(ExtensionMethod.FLAT_GRADIENT.value)
-    idx_blur = lowered.find(ExtensionMethod.BLURRED_COVER.value)
-    if idx_flat >= 0 and (idx_blur < 0 or idx_flat < idx_blur):
-        return ExtensionMethod.FLAT_GRADIENT
-    if idx_blur >= 0:
-        return ExtensionMethod.BLURRED_COVER
-    return None
-
-
-def alternate_extension_method(
-    previous: ExtensionMethod,
-) -> ExtensionMethod:
-    """Switch ``flat_gradient <-> blurred_cover`` for meaningful retries."""
-    if previous is ExtensionMethod.FLAT_GRADIENT:
-        return ExtensionMethod.BLURRED_COVER
-    return ExtensionMethod.FLAT_GRADIENT
-
-
-def tried_extension_methods(
-    candidates: Sequence[Any],
-) -> tuple[set[ExtensionMethod], ExtensionMethod | None]:
-    """Return all extension methods tried so far and the most recent one."""
-    tried: set[ExtensionMethod] = set()
-    last_method: ExtensionMethod | None = None
-    for cand in candidates:
-        method = extract_extension_method_from_note(
-            getattr(cand, 'generation_note', None)
-        )
-        if method is not None:
-            tried.add(method)
-            last_method = method
-    return tried, last_method
-
-
-def choose_retry_extension_method(
-    tried: set[ExtensionMethod],
-    last_method: ExtensionMethod | None,
-) -> ExtensionMethod | None:
-    """Pick the alternate extension method on retry when a prior one exists."""
-    if last_method is None:
-        return None
-    alt = alternate_extension_method(last_method)
-    if alt not in tried:
-        return alt
-    return alt
-
-
-def format_extend_generation_note(
-    method: ExtensionMethod,
-    *,
-    switched_from: ExtensionMethod | None = None,
-    retry_count: int = 0,
-) -> str:
-    """Build a non-empty, parseable ``generation_note`` for extend candidates."""
-    if switched_from is not None:
-        return (
-            f'extend:{method.value} '
-            f'(retry #{retry_count}, switched from {switched_from.value})'
-        )
-    if retry_count > 0:
-        return f'extend:{method.value} (retry #{retry_count})'
-    return f'extend:{method.value} (auto)'
-
-
 def probe_existing_candidate(
-    image_path: Path, *, output_root: Path | None = None
+    image_path: Path,
+    *,
+    output_root: Path | None = None,
+    target_aspect: str = '3:4',
+    max_bytes: int = MAX_OUTPUT_BYTES,
+    aspect_tolerance: float = DEFAULT_ASPECT_TOLERANCE,
 ) -> tuple[int, int, int] | None:
-    """Return ``(width, height, size_bytes)`` when a valid 3:4 JPEG exists."""
+    """Return ``(width, height, size_bytes)`` when a valid JPEG exists.
+
+    Accepts both legacy minimum-spec candidates (e.g. ``750x1000`` for 3:4,
+    ``750x750``/``800x800`` for 1:1) and recommended HD candidates
+    (``1440x1920`` / ``1440x1440``), requiring valid JPEG, matching aspect
+    ratio, dimensions >= minimum floor, and size <= *max_bytes* (20 MB).
+    """
     if output_root is not None and not image_path.resolve().is_relative_to(
         output_root.resolve()
     ):
         return None
-    if not image_path.is_file() or image_path.stat().st_size <= 0:
+    if not image_path.is_file():
         return None
     size_bytes = image_path.stat().st_size
+    if size_bytes <= 0 or size_bytes > max_bytes:
+        return None
+    is_square = target_aspect == '1:1'
+    fallback_size = (
+        (TARGET_1_1_SIZE, TARGET_1_1_SIZE)
+        if is_square
+        else (TARGET_WIDTH, TARGET_HEIGHT)
+    )
+    min_w = MIN_TARGET_1_1_SIZE if is_square else MIN_TARGET_WIDTH
+    min_h = MIN_TARGET_1_1_SIZE if is_square else MIN_TARGET_HEIGHT
+    expected_aspect = ImageAspect.SQUARE if is_square else ImageAspect.PORTRAIT
     try:
         from PIL import Image  # noqa: PLC0415 -- lazy: Pillow is optional
     except ImportError:
-        return (TARGET_WIDTH, TARGET_HEIGHT, size_bytes)
+        return (*fallback_size, size_bytes)
     try:
         with Image.open(image_path) as im:
             im.load()
-            if (im.format or '').upper() != 'JPEG' or im.size != (
-                TARGET_WIDTH,
-                TARGET_HEIGHT,
-            ):
+            if (im.format or '').upper() != 'JPEG':
                 return None
-            return (TARGET_WIDTH, TARGET_HEIGHT, size_bytes)
+            w, h = im.size
+            if w < min_w or h < min_h:
+                return None
+            if image_aspect(w, h, aspect_tolerance) != expected_aspect:
+                return None
+            return (w, h, size_bytes)
     except Exception:
         return None
-
-
-def generate_main_3_4_image_with_method(
-    source_path: str | Path,
-    item_id: str,
-    slot_index: int = 1,
-    *,
-    forced_method: ExtensionMethod | None = None,
-    store_slug: str | None = None,
-    output_dir: str | Path | None = None,
-    downloads_root: str | Path | None = None,
-    max_bytes: int = MAX_OUTPUT_BYTES,
-    initial_quality: int = DEFAULT_JPEG_QUALITY,
-    fallback_quality: int = FALLBACK_JPEG_QUALITY,
-    variance_threshold: float = DEFAULT_EDGE_VARIANCE_THRESHOLD,
-    blur_radius: float = DEFAULT_BLUR_RADIUS,
-    strip_height: int = DEFAULT_EDGE_STRIP_PX,
-    aspect_tolerance: float = DEFAULT_ASPECT_TOLERANCE,
-) -> GeneratedImageResult:
-    """Generate a 1440x1920 3:4 JPEG, optionally forcing the extension method.
-
-    Source pixels inside the placed central rectangle are never altered:
-    switching ``flat_gradient <-> blurred_cover`` only changes the top/bottom
-    padding bands.
-    """
-    if forced_method is None:
-        return generate_main_3_4_image(
-            source_path,
-            item_id,
-            slot_index,
-            store_slug=store_slug,
-            output_dir=output_dir,
-            downloads_root=downloads_root,
-            max_bytes=max_bytes,
-            initial_quality=initial_quality,
-            fallback_quality=fallback_quality,
-            variance_threshold=variance_threshold,
-            blur_radius=blur_radius,
-            strip_height=strip_height,
-            aspect_tolerance=aspect_tolerance,
-        )
-
-    Image, ImageFilter, ImageOps, _stat = _load_pillow()
-    if blur_radius < 0:
-        raise GenerationError(
-            GenerationFailureReason.INVALID_REQUEST,
-            f'blur_radius must be >= 0; got {blur_radius}',
-        )
-    target_dir = _resolve_target_dir(
-        store_slug=store_slug,
-        output_dir=output_dir,
-        downloads_root=downloads_root,
-    )
-    opts = _RenderOptions(
-        max_bytes=max_bytes,
-        initial_quality=initial_quality,
-        fallback_quality=fallback_quality,
-        variance_threshold=variance_threshold,
-        blur_radius=blur_radius,
-        strip_height=strip_height,
-        aspect_tolerance=aspect_tolerance,
-    )
-    src = Path(source_path)
-    filename = candidate_filename(item_id, slot_index)
-    rgb, src_w, src_h = _load_and_validate_source(
-        src, slot_index=slot_index, aspect_tolerance=opts.aspect_tolerance
-    )
-    source_rgb = _to_opaque_rgb(rgb, Image)
-    scaled_h = round(src_h * TARGET_WIDTH / src_w)
-    if scaled_h > TARGET_HEIGHT:
-        raise GenerationError(
-            GenerationFailureReason.SOURCE_NOT_SQUARE,
-            f'Scaled height {scaled_h} > {TARGET_HEIGHT}',
-            source_path=src,
-            slot_index=slot_index,
-            width=src_w,
-            height=src_h,
-        )
-    scaled = (
-        source_rgb
-        if (src_w, src_h) == (TARGET_WIDTH, scaled_h)
-        else source_rgb.resize(
-            (TARGET_WIDTH, scaled_h), Image.Resampling.LANCZOS
-        )
-    )
-    raw_analysis = analyze_edge_strips(
-        scaled,
-        strip_height=opts.strip_height,
-        variance_threshold=opts.variance_threshold,
-        blur_radius=opts.blur_radius,
-    )
-    analysis = EdgeAnalysis(
-        method=forced_method,
-        reason=(
-            f'forced {forced_method.value} '
-            f'(edge variance {raw_analysis.edge_variance:.2f})'
-        ),
-        edge_variance=raw_analysis.edge_variance,
-        top_variance=raw_analysis.top_variance,
-        bottom_variance=raw_analysis.bottom_variance,
-        variance_threshold=raw_analysis.variance_threshold,
-        strip_height_px=raw_analysis.strip_height_px,
-        top_mean_rgb=raw_analysis.top_mean_rgb,
-        bottom_mean_rgb=raw_analysis.bottom_mean_rgb,
-    )
-    top_pad = (TARGET_HEIGHT - scaled_h) // 2
-    placed_box = (0, top_pad, TARGET_WIDTH, top_pad + scaled_h)
-    if forced_method is ExtensionMethod.FLAT_GRADIENT:
-        canvas = _build_flat_gradient_background(
-            analysis, scaled_height=scaled_h, top_pad=top_pad
-        )
-    else:
-        cover = ImageOps.fit(
-            scaled,
-            (TARGET_WIDTH, TARGET_HEIGHT),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.5),
-        )
-        canvas = cover.filter(ImageFilter.GaussianBlur(radius=opts.blur_radius))
-    canvas.paste(scaled, (0, top_pad))
-    if canvas.size != (TARGET_WIDTH, TARGET_HEIGHT):
-        raise GenerationError(
-            GenerationFailureReason.OUTPUT_DIMENSIONS_INVALID,
-            f'Canvas size {canvas.size} != {(TARGET_WIDTH, TARGET_HEIGHT)}',
-            source_path=src,
-            slot_index=slot_index,
-            width=canvas.width,
-            height=canvas.height,
-        )
-    if canvas.crop(placed_box).tobytes() != scaled.tobytes():
-        raise AssertionError('Placed rectangle drifted from scaled source')
-
-    jpeg_bytes, quality_used, downshifted, attempts = (
-        _encode_with_single_downshift(
-            canvas, opts=opts, source_path=src, slot_index=slot_index
-        )
-    )
-    _verify_encoded_jpeg(jpeg_bytes, source_path=src, slot_index=slot_index)
-    out_path = _write_bytes_atomic(target_dir / filename, jpeg_bytes)
-    return GeneratedImageResult(
-        item_id=item_id.strip(),
-        slot_index=slot_index,
-        source_path=src,
-        output_path=out_path,
-        filename=filename,
-        source_width=src_w,
-        source_height=src_h,
-        width=TARGET_WIDTH,
-        height=TARGET_HEIGHT,
-        aspect_ratio=TARGET_ASPECT_RATIO,
-        size_bytes=len(jpeg_bytes),
-        placed_box=placed_box,
-        method=forced_method,
-        choice_reason=analysis.reason,
-        edge_analysis=analysis,
-        jpeg_quality=quality_used,
-        quality_downshifted=downshifted,
-        encode_attempts=attempts,
-        model_used=None,
-    )

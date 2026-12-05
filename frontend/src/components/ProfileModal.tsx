@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import type { Profile, ProfileApiFormat, ProfileBackend } from '../types'
 import { ApiKeyEyeButton } from './ApiKeyEyeButton'
+import { ProfileGatewayImport } from './ProfileGatewayImport'
 import { ProfileModalLinks } from './ProfileModalLinks'
 import {
   ProfileEngineFields,
@@ -40,6 +41,7 @@ interface ProfileModalProps {
     profile: Profile,
     opts: { setAsDefault: boolean }
   ) => void | Promise<void>
+  onGatewayImported?: () => void | Promise<void>
   editingProfile?: Profile
   /** Admins get the Show/Copy reveal buttons next to masked secrets
    *  (members never read a stored secret — they may only overwrite). */
@@ -93,6 +95,7 @@ export function ProfileModal({
   isOpen,
   onClose,
   onSave,
+  onGatewayImported,
   editingProfile,
   isAdmin = false,
 }: ProfileModalProps) {
@@ -105,6 +108,7 @@ export function ProfileModal({
         editingProfile={editingProfile}
         onClose={onClose}
         onSave={onSave}
+        onGatewayImported={onGatewayImported}
         isAdmin={isAdmin}
       />
     </div>
@@ -116,6 +120,7 @@ function ProfileForm({
   editingProfile,
   onClose,
   onSave,
+  onGatewayImported,
   isAdmin = false,
 }: {
   editingProfile?: Profile
@@ -124,6 +129,7 @@ function ProfileForm({
     profile: Profile,
     opts: { setAsDefault: boolean }
   ) => void | Promise<void>
+  onGatewayImported?: () => void | Promise<void>
   isAdmin?: boolean
 }) {
   const { t, i18n } = useTranslation()
@@ -470,6 +476,16 @@ function ProfileForm({
         )}
 
         <div className="space-y-4">
+          {!editingProfile && isAdmin && (
+            <ProfileGatewayImport
+              setAsDefault={setAsDefault}
+              onImported={async () => {
+                await onGatewayImported?.()
+                onClose()
+              }}
+            />
+          )}
+
           {!editingProfile && (
             <ProfileModalPresets
               presets={presets}

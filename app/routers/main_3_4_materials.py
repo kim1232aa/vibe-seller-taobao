@@ -1,5 +1,6 @@
 """Live refresh and local reads of Qianniu material and image-test pages."""
 
+import asyncio
 import logging
 from typing import Annotated, Any
 
@@ -8,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
 from app.database import get_db
+from app.main_3_4.gateway_models import refresh_gateway_catalog
 from app.main_3_4.material_storage import (
     StoredMaterialPage,
     load_material_page,
@@ -254,12 +256,11 @@ async def refresh_material_entry(
 async def list_ai_models(
     response: Response,
     _store: _DepStore,
+    refresh: bool = Query(False),
 ) -> dict[str, object]:
-    """The model ids the workbench may send, from the server's own lists.
-
-    Read from `vision_models_export` so a picker can never offer an id the
-    enforcement layer would reject, and can never fall behind a newly
-    available model. No browser and no Qianniu call are involved.
-    """
+    """The model ids the workbench may send, discovered from configured gateways."""
     response.headers.update(_NO_CACHE)
-    return all_model_options()
+    await refresh_gateway_catalog(force=refresh)
+    return await asyncio.to_thread(
+        all_model_options, include_generation_pool=True
+    )

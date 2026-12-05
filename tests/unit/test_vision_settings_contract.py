@@ -218,7 +218,7 @@ async def test_d_invalid_default_provider_is_400_and_leaves_file_byte_identical(
             assert cfg_path.read_bytes() == before
 
 
-async def test_e_non_https_base_url_rejected_and_empty_clears(monkeypatch):
+async def test_e_base_url_scheme_validation_and_empty_clears(monkeypatch):
     cfg_path = vision.VISION_CONFIG_PATH
     vision.save_vision_config(
         magpie_api_key=_PLACEHOLDER_MAGPIE_KEY,
@@ -227,8 +227,19 @@ async def test_e_non_https_base_url_rejected_and_empty_clears(monkeypatch):
     before = cfg_path.read_bytes()
 
     async with _make_client() as client:
+        # http(s) are both accepted: a gateway on this machine uses http://.
+        ok = await client.put(
+            '/api/vision/config',
+            json={'magpie_base_url': 'http://127.0.0.1:34251/v1'},
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()['magpie_base_url'] == 'http://127.0.0.1:34251'
+
+        # Restore the seeded URL before checking the still-rejected schemes.
+        await client.put(
+            '/api/vision/config', json={'magpie_base_url': 'https://magpie.test'}
+        )
         for bad, expected_scheme in (
-            ('http://magpie.test', 'http'),
             ('ftp://magpie.test', 'ftp'),
             ('magpie.test', 'none'),
         ):
@@ -237,7 +248,6 @@ async def test_e_non_https_base_url_rejected_and_empty_clears(monkeypatch):
             )
             assert r.status_code == 400, bad
             detail = r.json()['detail'].lower()
-            assert 'https' in detail
             assert expected_scheme in detail
             assert cfg_path.read_bytes() == before
 
@@ -252,18 +262,15 @@ async def test_e_non_https_base_url_rejected_and_empty_clears(monkeypatch):
         assert vision.get_magpie_base_url() is None
         assert vision.get_magpie_api_key() == _PLACEHOLDER_MAGPIE_KEY
 
-    # Env var with http:// is also rejected before any network call.
+    # An http(s) env var passes validation; a non-http(s) one still raises.
     monkeypatch.setenv('MAGPIE_BASE_URL', 'http://env.test')
+    assert vision.validate_magpie_base_url(vision.get_magpie_base_url()) == (
+        'http://env.test'
+    )
+    monkeypatch.setenv('MAGPIE_BASE_URL', 'ftp://env.test')
     with pytest.raises(vision.VisionConfigError) as exc:
-        await vision.generate_image(
-            prompt='p',
-            model='auto/MiniMax-Image',
-            reference_images=[],
-            task_dir=cfg_path.parent,
-            provider='magpie',
-        )
+        vision.validate_magpie_base_url(vision.get_magpie_base_url())
     assert exc.value.status_code == 400
-    assert 'https' in str(exc.value).lower()
 
 
 async def test_f_magpie_requests_carry_browser_user_agent(

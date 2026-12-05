@@ -18,6 +18,7 @@
 
 import asyncio
 import json
+import re
 
 import pytest
 
@@ -26,6 +27,23 @@ from app.events.bus import event_bus
 from app.workspace import manager as mgr
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ('cwd', 'name'),
+    [
+        (
+            r'C:\Users\a_b\.vibe-seller\tasks\t1',
+            'C--Users-a-b--vibe-seller-tasks-t1',
+        ),
+        ('/home/a b/.vibe-seller/tasks/t1', '-home-a-b--vibe-seller-tasks-t1'),
+    ],
+)
+def test_the_transcript_dir_is_a_name_never_a_path(
+    tmp_path, monkeypatch, cwd, name
+):
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path))
+    assert mgr._claude_project_dir(cwd) == tmp_path / 'projects' / name
 
 
 def test_reset_task_runtime_state_wipes_residue_keeps_uploads(
@@ -55,7 +73,7 @@ def test_reset_task_runtime_state_wipes_residue_keeps_uploads(
     store = claude / 'tasks' / f'vibe-{tid[:8]}'
     store.mkdir(parents=True)
     (store / '1.json').write_text('{"subject": "为产品图1生成白底主图"}')
-    cwd_key = str(ws).replace('/', '-').replace('.', '-')
+    cwd_key = re.sub(r'[^a-zA-Z0-9]', '-', str(ws))
     proj = claude / 'projects' / cwd_key
     proj.mkdir(parents=True)
     (proj / 'session.jsonl').write_text('stale transcript')
@@ -80,7 +98,7 @@ def _write_transcript(
     monkeypatch.setattr(mgr, 'VIBE_SELLER_DIR', vibe)
     monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(claude))
     ws = vibe / 'tasks' / task_id
-    cwd_key = str(ws).replace('/', '-').replace('.', '-')
+    cwd_key = re.sub(r'[^a-zA-Z0-9]', '-', str(ws))
     proj = claude / 'projects' / cwd_key
     proj.mkdir(parents=True)
     (proj / f'{session_id}.jsonl').write_text(body, encoding='utf-8')

@@ -29,7 +29,7 @@ Once it's installed, three steps get you going: set up AI, add a store, create a
 
 ## 2. Set up AI
 
-1. Click the gear at the top of the sidebar to open **Settings → AI**, then click **Add Model**;
+1. Open **Settings → AI** at the bottom of the sidebar and click **Add Model**. Choose a direct API, Claude Code CLI or Kimi Code CLI.
 2. Under **Provider**, pick the one your key is from, and paste the key into **API Key**;
 3. Click **Create**.
 
@@ -63,11 +63,9 @@ What each browser needs and how they differ: [Browsers](browsers.md).
 
 ## 4. Create your first task
 
-1. Select the store on the left and click **+ New Task**;
-2. Say what you want done in one sentence, for example:
-    - “Export the past 7 days of sales reports.”
-    - “Check ads and pause any keyword with ACOS over 30%.”
-3. Click **Create & Run**.
+1. Select the store in the sidebar and start a new conversation.
+2. Use the message box at the bottom. For example, ask for the 3:4 main images awaiting review or for the last seven days of sales reports. Attach images or a spreadsheet if needed. The model button opens the task options.
+3. Click **Send**. Return from recent conversations or search your conversation history.
 
 The AI opens the browser and does the work itself, then hands you a report. Every step and screenshot stays visible in the task.
 

@@ -1,42 +1,9 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useEffect, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  api,
-  buildMain34MethodBody,
-  main34Api,
-  runMain34GenerateAndReview,
-  type Main34AiGenerationMode,
-  type Main34AiModels,
-  type Main34BannerNotice,
-  type Main34MethodOptions,
-  type Main34ReviewLoopEntry,
-} from '../api'
-import type {
-  BatchJobOut,
-  GenerationMethod,
-  Main34Counts,
-  Main34Item,
-  ScanJobOut,
-  Store,
-  WritebackPlanSlot,
-} from '../types'
-import {
-  activeBatchItemIds,
-  applyJobItems,
-  batchJobOutcome,
-  batchJobSlotStats,
-  canResumeBatch,
-  isBatchEligibleStatus,
-  isBatchJobActive,
-} from '../components/mainImageWorkbench/batchJobHelpers'
-import { isBatchSseConnected, watchBatchProgress } from '../components/mainImageWorkbench/batchLiveProgress'
-import {
-  canResumeScanJob,
-  isScanJobActive,
-  scanJobOutcomeNotice,
-  scanJobResumeSummary,
-} from '../components/mainImageWorkbench/scanJobHelpers'
-import { isScanSseConnected, watchScanProgress } from '../components/mainImageWorkbench/scanLiveProgress'
+import { main34Api, runMain34GenerateAndReview, type Main34MethodOptions, type Main34ReviewLoopEntry } from '../api'
+import type { AuthUser, Main34Item, Store } from '../types'
+import { batchJobSlotStats } from '../components/mainImageWorkbench/batchJobHelpers'
+import { scanJobResumeSummary } from '../components/mainImageWorkbench/scanJobHelpers'
 import { HumanReviewModal } from '../components/mainImageWorkbench/HumanReviewModal'
 import { ImageLightboxModal } from '../components/mainImageWorkbench/ImageLightboxModal'
 import { ManualFallbackBanner } from '../components/mainImageWorkbench/ManualFallbackBanner'
@@ -44,30 +11,25 @@ import { QianniuMaterialEntries } from '../components/mainImageWorkbench/Qianniu
 import { ReasonModal, EvidenceModal } from '../components/mainImageWorkbench/WorkbenchModals'
 import { WorkbenchTable } from '../components/mainImageWorkbench/WorkbenchTable'
 import { WorkbenchToolbar } from '../components/mainImageWorkbench/WorkbenchToolbar'
-import { REVIEW_MODEL_OPTIONS } from '../components/mainImageWorkbench/workbenchOptions'
-import type { PromptStyleValue } from '../components/mainImageWorkbench/workbenchOptions'
-import { countItemTargetSlots, resolveItemSlots } from '../components/mainImageWorkbench/statusConfig'
 import { applyStatusDeltaToCounts } from '../components/mainImageWorkbench/slotUploadHelpers'
+import { modelAspectFeedback } from '../components/mainImageWorkbench/modelAspectFeedback'
+import { checkImageModelAspect } from '../constants/modelImageSizes'
+import { useDirectWriteback } from '../components/mainImageWorkbench/useDirectWriteback'
+import { useMainWorkbenchState } from '../components/mainImageWorkbench/useMainWorkbenchState'
+import { useWorkbenchScanning } from '../components/mainImageWorkbench/useWorkbenchScanning'
+import { useWorkbenchBatches } from '../components/mainImageWorkbench/useWorkbenchBatches'
+import { workbenchReviewActions } from '../components/mainImageWorkbench/workbenchReviewActions'
+import { statusLabel, writebackPlanBlocker } from '../components/mainImageWorkbench/workbenchGuidance'
+import { videoStudioApi } from '../videoStudioApi'
 
-const INITIAL_COUNTS: Main34Counts = {
-  missing_3_4: 0, generating: 0, ai_rejected: 0,
-  pending_human_review: 0, pending_writeback: 0, readback_failed: 0, done: 0,
-}
-
-export const BATCH_CONCURRENCY = 5
-
-// Manual captcha clearing: the human drags the slider in the opened
-// challenge page, so the workbench can only watch for the result.
-const CAPTCHA_POLL_INTERVAL_MS = 3000
-const CAPTCHA_POLL_MAX_ATTEMPTS = 40
-const DEFAULT_PAGE_SIZE = 50
-
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
-
+export { BATCH_CONCURRENCY } from '../components/mainImageWorkbench/useWorkbenchBatches'
 
 export interface MainImageWorkbenchProps {
   store: Store
+  currentUser?: Pick<AuthUser, 'id' | 'role'>
   onOpenTask?: (taskId: string) => void
+  onOpenVideoStudio?: (itemId: string, projectId?: string) => void
+  initialItemId?: string
   className?: string
 }
 
@@ -79,139 +41,36 @@ function formatDate(dateStr?: string | null): string {
   return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-export function MainImageWorkbench({
+export function MainImageWorkbench(props: MainImageWorkbenchProps) {
+  return <StoreImageWorkbench key={`${props.store.id}/${props.initialItemId || ''}/${props.currentUser?.id || ''}`} {...props} />
+}
+
+function StoreImageWorkbench({
   store,
+  currentUser,
   onOpenTask,
+  onOpenVideoStudio,
+  initialItemId = '',
   className = '',
 }: MainImageWorkbenchProps) {
   const { t } = useTranslation()
 
-  const [items, setItems] = useState<Main34Item[]>([])
-  const [totalItems, setTotalItems] = useState(0)
-  const [counts, setCounts] = useState<Main34Counts>(INITIAL_COUNTS)
-  const [shelfCounts, setShelfCounts] = useState<Record<string, number>>({})
-  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null)
-  const [lastBatchSupported, setLastBatchSupported] = useState(false)
-  const [lastScanJobsSupported, setLastScanJobsSupported] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [scanning, setScanning] = useState(false)
-  const [activeScanJob, setActiveScanJob] = useState<ScanJobOut | null>(null)
-  const [resumableScanJob, setResumableScanJob] = useState<ScanJobOut | null>(null)
-  const [cancellingScan, setCancellingScan] = useState(false)
-  const [statusFilter, setStatusFilter] = useState<string>('all')
-  const [shelfStatusFilter, setShelfStatusFilter] = useState<string>('all')
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
-  const [generationMethod, setGenerationMethod] = useState<GenerationMethod>('ai')
-  const [aiMode, setAiMode] = useState<Main34AiGenerationMode>('outpaint')
-  const [promptStyle, setPromptStyle] = useState<PromptStyleValue>('extend')
-  const [aiModel, setAiModel] = useState<string>('')
-  const [reviewModel, setReviewModel] = useState<string>(REVIEW_MODEL_OPTIONS[0].value)
-  // The server owns the model catalogue; an empty list means "use the
-  // toolbar's built-in fallback" so a failed fetch never blocks the UI.
-  const [aiModels, setAiModels] = useState<Main34AiModels | null>(null)
+  const state = useMainWorkbenchState(store, initialItemId)
+  const {
+    items, setItems, totalItems, setTotalItems, counts, setCounts, shelfCounts, setShelfCounts,
+    lastScannedAt, setLastScannedAt, lastBatchSupported, setLastBatchSupported, setLastScanJobsSupported,
+    loading, setLoading, scanning, activeScanJob, resumableScanJob, cancellingScan, statusFilter,
+    setStatusFilter, shelfStatusFilter, setShelfStatusFilter, page, setPage, pageSize, setPageSize,
+    searchQuery, setSearchQuery, debouncedQuery, setDebouncedQuery, selectedIds, setSelectedIds,
+    aiModel, setAiModel, reviewModel, setReviewModel, aiModels, setAiModels, modelsLoading,
+    setModelsLoading, bannerNotice, setBannerNotice, captchaBusy, openingBrowser, batchProgress,
+    activeBatchJob, interruptedBatch, cancellingBatch, reviewLoops, setReviewLoops, writebackPlans,
+    setWritebackPlans, reviewState, setReviewState, lightboxState, setLightboxState, evidenceItem,
+    setEvidenceItem, reasonItem, setReasonItem, actionLoading, setActionLoading, inFlightActionsRef,
+    mountedRef, activeStoreIdRef, humanChecks, setHumanChecks, rejectNote, setRejectNote,
+    submittingReview, setSubmittingReview, abortCtrlRef, requestIdRef, reviewPicked, setReviewPicked,
+  } = state
 
-  const [bannerNotice, setBannerNotice] = useState<Main34BannerNotice | null>(null)
-  const [captchaBusy, setCaptchaBusy] = useState(false)
-  const [openingBrowser, setOpeningBrowser] = useState(false)
-  const [batchProgress, setBatchProgress] = useState<{ submitted: number; total: number } | null>(null)
-  const [activeBatchJob, setActiveBatchJob] = useState<BatchJobOut | null>(null)
-  const [interruptedBatch, setInterruptedBatch] = useState<BatchJobOut | null>(null)
-  const [cancellingBatch, setCancellingBatch] = useState(false)
-  const [reviewLoops, setReviewLoops] = useState<Record<string, Main34ReviewLoopEntry>>({})
-  const [writebackPlans, setWritebackPlans] = useState<Record<string, WritebackPlanSlot[]>>({})
-
-  const [reviewState, setReviewState] = useState<{ item: Main34Item; slotIndex?: number } | null>(null)
-  const [lightboxState, setLightboxState] = useState<{ item: Main34Item; slotIndex: number } | null>(null)
-  const [evidenceItem, setEvidenceItem] = useState<Main34Item | null>(null)
-  const [reasonItem, setReasonItem] = useState<Main34Item | null>(null)
-  const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
-
-  const inFlightActionsRef = useRef<Set<string>>(new Set())
-  const mountedRef = useRef(true)
-  const activeStoreIdRef = useRef(store.id)
-  const activeBatchJobRef = useRef<BatchJobOut | null>(null)
-  const batchWatchRef = useRef<AbortController | null>(null)
-  const resumedStoreIdRef = useRef<string | null>(null)
-  const activeScanJobRef = useRef<ScanJobOut | null>(null)
-  const scanWatchRef = useRef<AbortController | null>(null)
-  const scanResumedStoreIdRef = useRef<string | null>(null)
-  // Bumped by every captcha run and on unmount / store switch, so a
-  // poll loop that is no longer the current one stops instead of
-  // calling setState on an unmounted component.
-  const captchaRunTokenRef = useRef(0)
-
-  const [humanChecks, setHumanChecks] = useState({ check1: false, check2: false, check3: false })
-  const [rejectNote, setRejectNote] = useState('')
-  const [submittingReview, setSubmittingReview] = useState(false)
-
-  const abortCtrlRef = useRef<AbortController | null>(null)
-  const requestIdRef = useRef(0)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      batchWatchRef.current?.abort()
-      scanWatchRef.current?.abort()
-    }
-  }, [])
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedQuery(prev => {
-        if (prev !== searchQuery) setPage(1)
-        return searchQuery
-      })
-    }, 300)
-    return () => clearTimeout(timer)
-  }, [searchQuery])
-
-  useEffect(() => {
-    activeStoreIdRef.current = store.id
-    abortCtrlRef.current?.abort()
-    inFlightActionsRef.current.clear()
-    captchaRunTokenRef.current++
-    batchWatchRef.current?.abort()
-    scanWatchRef.current?.abort()
-    setInterruptedBatch(null)
-    resumedStoreIdRef.current = null
-    activeBatchJobRef.current = null
-    setActiveScanJob(null)
-    activeScanJobRef.current = null
-    setResumableScanJob(null)
-    scanResumedStoreIdRef.current = null
-    setScanning(false)
-    setCancellingScan(false)
-    setCaptchaBusy(false)
-    setOpeningBrowser(false)
-    setItems([])
-    setTotalItems(0)
-    setShelfCounts({})
-    setLastScannedAt(null)
-    setLastBatchSupported(false)
-    setLastScanJobsSupported(false)
-    setSelectedIds(new Set())
-    setStatusFilter('all')
-    setShelfStatusFilter('all')
-    setPage(1)
-    setSearchQuery('')
-    setDebouncedQuery('')
-    setBannerNotice(null)
-    setBatchProgress(null)
-    setActiveBatchJob(null)
-    setCancellingBatch(false)
-    setReviewLoops({})
-    setWritebackPlans({})
-    setReviewState(null)
-    setLightboxState(null)
-    setEvidenceItem(null)
-    setReasonItem(null)
-    setActionLoading({})
-  }, [store.id])
 
   const loadData = useCallback(async (
     filter?: string,
@@ -270,7 +129,7 @@ export function MainImageWorkbench({
         setLoading(false)
       }
     }
-  }, [store.id, statusFilter, shelfStatusFilter, debouncedQuery, page, pageSize])
+  }, [abortCtrlRef, requestIdRef, setLoading, statusFilter, debouncedQuery, page, pageSize, shelfStatusFilter, store.id, setTotalItems, setLastBatchSupported, setLastScanJobsSupported, setItems, setCounts, setShelfCounts, setLastScannedAt, setBannerNotice])
 
   useEffect(() => {
     loadData(statusFilter, debouncedQuery, page, pageSize, shelfStatusFilter)
@@ -279,23 +138,53 @@ export function MainImageWorkbench({
         abortCtrlRef.current.abort()
       }
     }
-  }, [loadData, statusFilter, debouncedQuery, page, pageSize, shelfStatusFilter])
+  }, [loadData, statusFilter, debouncedQuery, page, pageSize, shelfStatusFilter, abortCtrlRef])
 
+  const fetchAiModels = useCallback(async (targetStoreId: string, forceRefresh = false) => {
+    if (forceRefresh) setModelsLoading(true)
+    try {
+      const models = await main34Api.getAiModels(targetStoreId, forceRefresh)
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setAiModels(models)
+      }
+    } catch {
+      // Server-side defaults still apply if the model catalogue cannot load.
+    } finally {
+      if (forceRefresh && mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        setModelsLoading(false)
+      }
+    }
+  }, [activeStoreIdRef, mountedRef, setAiModels, setModelsLoading])
+
+  // Re-read on focus too: the lists are edited in Settings, usually in
+  // another tab, and a picker offering a removed id would only earn a 400.
   useEffect(() => {
     const targetStoreId = store.id
-    let cancelled = false
-    void main34Api
-      .getAiModels(targetStoreId)
-      .then(models => {
-        if (!cancelled && mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-          setAiModels(models)
-        }
-      })
-      .catch(() => {
-        // The pickers fall back to their built-in list; nothing to report.
-      })
-    return () => { cancelled = true }
-  }, [store.id])
+    void fetchAiModels(targetStoreId, false)
+    const onFocus = () => {
+      void fetchAiModels(targetStoreId, false)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [store.id, fetchAiModels])
+
+  // Follow the server's default until the seller picks a reviewer, and
+  // drop a pick that was removed from the list in Settings.
+  const pickReviewModel = useCallback((value: string) => {
+    setReviewPicked(true)
+    setReviewModel(value)
+  }, [setReviewModel, setReviewPicked])
+  const effectiveAiModel =
+    aiModel && (!aiModels || aiModels.generation_models.includes(aiModel)) ? aiModel : ''
+  const effectiveReviewModel = useMemo(() => {
+    const ids = aiModels?.review_models ?? []
+    if (ids.length === 0) return ''
+    const fallback = aiModels?.default_review_model || ids[0]
+    if (reviewPicked && reviewModel && ids.includes(reviewModel)) return reviewModel
+    return fallback
+  }, [aiModels, reviewModel, reviewPicked])
 
   useEffect(() => {
     const pendingItems = items.filter(i => i.status === 'pending_writeback')
@@ -308,7 +197,7 @@ export function MainImageWorkbench({
         try {
           const plan = await main34Api.getWritebackPlan(targetStoreId, item.item_id)
           if (!cancelled && mountedRef.current && activeStoreIdRef.current === targetStoreId && plan?.slots) {
-            setWritebackPlans(prev => ({ ...prev, [item.item_id]: plan.slots }))
+            setWritebackPlans(prev => ({ ...prev, [item.item_id]: { updatedAt: item.updated_at, plan } }))
           }
         } catch {
           // Optional endpoint until M34/M35 merges; local fallback already lists 1_<itemId>_<n>.jpg
@@ -317,240 +206,14 @@ export function MainImageWorkbench({
     )
 
     return () => { cancelled = true }
-  }, [items, store.id])
+  }, [activeStoreIdRef, items, mountedRef, setWritebackPlans, store.id])
 
-  const runScanPolling = useCallback(async (
-    targetStoreId: string,
-    initialJob: ScanJobOut,
-    opts?: { waitForUpdate?: boolean },
-  ) => {
-    scanWatchRef.current?.abort()
-    const ctrl = new AbortController()
-    scanWatchRef.current = ctrl
-    const watcher = watchScanProgress(initialJob.job_id, ctrl.signal)
-    const isCurrent = () =>
-      mountedRef.current &&
-      activeStoreIdRef.current === targetStoreId &&
-      !ctrl.signal.aborted
-
-    setScanning(true)
-    setActiveScanJob(initialJob)
-    activeScanJobRef.current = initialJob
-    setResumableScanJob(null)
-
-    let waitNext = opts?.waitForUpdate ?? true
-    let lastPersisted = initialJob.persisted_count
-    let lastCompletedPage = initialJob.last_completed_page
-    let consecutivePollErrors = 0
-
-    try {
-      while (isCurrent()) {
-        if (waitNext) {
-          await watcher.wait()
-        }
-        waitNext = true
-        if (!isCurrent()) return
-        let job: ScanJobOut
-        try {
-          job = await main34Api.getScanJob(targetStoreId, initialJob.job_id)
-          consecutivePollErrors = 0
-        } catch (err) {
-          if (!isCurrent()) return
-          consecutivePollErrors += 1
-          if (consecutivePollErrors < 4) {
-            await sleep(1500)
-            continue
-          }
-          throw err
-        }
-        if (!isCurrent()) return
-        setActiveScanJob(job)
-        activeScanJobRef.current = job
-        const progressed =
-          job.persisted_count !== lastPersisted ||
-          job.last_completed_page !== lastCompletedPage
-        if (progressed) {
-          lastPersisted = job.persisted_count
-          lastCompletedPage = job.last_completed_page
-          void loadData()
-        }
-        if (isScanJobActive(job)) continue
-
-        setActiveScanJob(null)
-        activeScanJobRef.current = null
-        setScanning(false)
-        setResumableScanJob(canResumeScanJob(job) ? job : null)
-        const notice = scanJobOutcomeNotice(job, t)
-        if (notice) setBannerNotice(notice)
-        await loadData()
-        return
-      }
-    } catch (err: unknown) {
-      if (isCurrent()) {
-        const msg = err instanceof Error ? err.message : String(err)
-        setBannerNotice({
-          type: 'error',
-          text: t('mainImageWorkbench.scanJob.pollFailed', {
-            detail: msg,
-            defaultValue: `盘点状态查询暂时中断：${msg}。已保存的商品已保留，可稍后刷新页面或点击「继续盘点」。`,
-          }),
-        })
-        await loadData()
-      }
-    } finally {
-      watcher.stop()
-      if (isCurrent()) {
-        setActiveScanJob(null)
-        activeScanJobRef.current = null
-        setScanning(false)
-      }
-    }
-  }, [loadData, t])
-
-  useEffect(() => {
-    if (!lastScanJobsSupported || scanResumedStoreIdRef.current === store.id) return
-    scanResumedStoreIdRef.current = store.id
-    const targetStoreId = store.id
-    void main34Api.getLatestScanJob(targetStoreId)
-      .then(latest => {
-        if (
-          !mountedRef.current ||
-          activeStoreIdRef.current !== targetStoreId ||
-          !latest ||
-          activeScanJobRef.current !== null
-        ) {
-          return
-        }
-        if (isScanJobActive(latest)) {
-          void runScanPolling(targetStoreId, latest, { waitForUpdate: !isScanSseConnected() })
-        } else if (canResumeScanJob(latest)) {
-          setResumableScanJob(latest)
-        }
-      })
-      .catch(() => null)
-  }, [lastScanJobsSupported, store.id, runScanPolling])
-
-  const startScanJob = async (resume: boolean) => {
-    if (scanning || activeScanJobRef.current !== null) return
-    const targetStoreId = store.id
-    if (lastScanJobsSupported) {
-      try {
-        setScanning(true)
-        setBannerNotice(null)
-        const job = await main34Api.createScanJob(targetStoreId, {
-          mode: 'auto',
-          resume,
-        })
-        if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-        setResumableScanJob(null)
-        if (isScanJobActive(job)) {
-          await runScanPolling(targetStoreId, job, { waitForUpdate: true })
-        } else {
-          setScanning(false)
-          setResumableScanJob(canResumeScanJob(job) ? job : null)
-          const notice = scanJobOutcomeNotice(job, t)
-          if (notice) setBannerNotice(notice)
-          await loadData()
-        }
-      } catch (err: unknown) {
-        console.error('Failed to start scan job:', err)
-        if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-          const msg = err instanceof Error ? err.message : String(err)
-          setBannerNotice({ type: 'error', text: msg })
-          setScanning(false)
-          await loadData()
-        }
-      }
-      return
-    }
-    try {
-      setScanning(true)
-      setBannerNotice(null)
-      const res = await main34Api.scan(targetStoreId, [], {
-        mode: 'auto',
-        ...(resume ? { resume: true } : {}),
-      })
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      if (res && res.gate_resolution === 'human_required') {
-        setBannerNotice({
-          type: 'info',
-          text: res.detail || t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要滑块验证或人工确认，系统已为您准备好合规图片：'),
-        })
-      } else if (res && res.detail) {
-        setBannerNotice({
-          type: res.ok ? 'info' : 'error',
-          text: res.detail,
-        })
-      }
-      await loadData()
-    } catch (err: unknown) {
-      console.error('Failed to scan store images:', err)
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        const msg = err instanceof Error ? err.message : String(err)
-        setBannerNotice({ type: 'error', text: msg })
-        await loadData()
-      }
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setScanning(false)
-      }
-    }
-  }
-
-  const handleOpenBrowser = async () => {
-    if (openingBrowser) return
-    const targetStoreId = store.id
-    setOpeningBrowser(true)
-    setBannerNotice(null)
-    try {
-      await api.post(`/api/stores/${targetStoreId}/browser/start?open_home=1`)
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      setBannerNotice({
-        type: 'info',
-        text: t('taobaoQuick.browserStarted', '已启动该店铺浏览器，如未登录请在弹出的窗口中扫码或登录千牛。'),
-      })
-    } catch (err: unknown) {
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      setBannerNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : t('taobaoQuick.browserStartFailed', '启动店铺浏览器失败'),
-      })
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setOpeningBrowser(false)
-      }
-    }
-  }
-
-  const handleScan = () => startScanJob(false)
-  const handleResumeScan = () => startScanJob(true)
-
-  const handleCancelScan = async () => {
-    const currentJob = activeScanJobRef.current
-    if (!currentJob || cancellingScan) return
-    const targetStoreId = store.id
-    setCancellingScan(true)
-    try {
-      const cancelled = await main34Api.cancelScanJob(targetStoreId, currentJob.job_id)
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      scanWatchRef.current?.abort()
-      setActiveScanJob(null)
-      activeScanJobRef.current = null
-      setScanning(false)
-      setResumableScanJob(canResumeScanJob(cancelled) ? cancelled : null)
-      const notice = scanJobOutcomeNotice(cancelled, t)
-      if (notice) setBannerNotice(notice)
-      await loadData()
-    } catch (err: unknown) {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-      }
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setCancellingScan(false)
-      }
-    }
-  }
+  const activePlans = Object.fromEntries(items.flatMap(item => {
+    const entry = writebackPlans[item.item_id]
+    return entry?.updatedAt === item.updated_at ? [[item.item_id, entry.plan] as const] : []
+  }))
+  const planSlots = Object.fromEntries(Object.entries(activePlans).map(([id, plan]) => [id, plan.slots]))
+  const planBlockers = Object.fromEntries(Object.entries(activePlans).map(([id, plan]) => [id, writebackPlanBlocker(plan, t)]))
 
   const patchItemInList = useCallback((updated: Main34Item) => {
     const matches = (row: Main34Item) =>
@@ -563,7 +226,7 @@ export function MainImageWorkbench({
       return prev.map(row => (matches(row) ? updated : row))
     })
     setReviewState(prev => (prev && matches(prev.item) ? { ...prev, item: updated } : prev))
-  }, [])
+  }, [setCounts, setItems, setReviewState])
 
   // M39: slot upload / withdraw / per-slot confirm from a row updates the row
   // in place and refreshes the top stat cards without a full manual reload.
@@ -582,7 +245,7 @@ export function MainImageWorkbench({
       }
       return { ...prev, [itemId]: entry }
     })
-  }, [])
+  }, [setReviewLoops])
 
   const withRowAction = async (
     itemId: string,
@@ -609,20 +272,36 @@ export function MainImageWorkbench({
     }
   }
 
-  // Always name the method the toolbar is showing. `undefined` here used to
-  // mean "let the server keep each slot's previous method", which made 智能扩边
-  // a no-op on any slot that had ever run as AI.
-  const methodOptions: Main34MethodOptions = generationMethod === 'ai'
-    ? { generationMethod, aiMode, promptStyle, aiModel: aiModel || undefined }
-    : { generationMethod }
-  // The reviewer model applies to every candidate, however it was produced.
-  const reviewOptions = { reviewModel }
+  const handleOpenVideoStudio = (item: Main34Item) =>
+    withRowAction(item.id, 'open product video', async targetStoreId => {
+      const project = await videoStudioApi.createProjectFromItem({
+        store_id: targetStoreId, item_id: item.item_id, reuse_existing: true,
+      })
+      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        onOpenVideoStudio?.(item.item_id, project.id)
+      }
+    })
+
+  // Pure AI full-image generation with AI-written briefs is always used;
+  // only the chosen generation/review model ids vary.
+  const defaultModel = aiModels?.default_generation_model
+  // A retry without ai_model can inherit a different model from an old candidate.
+  const checkedModel = effectiveAiModel || (checkImageModelAspect(defaultModel, '3:4').state !== 'unknown' ? defaultModel : undefined)
+  const methodOptions: Main34MethodOptions = checkedModel ? { aiModel: checkedModel } : {}
+  const reviewOptions = effectiveReviewModel ? { reviewModel: effectiveReviewModel } : {}
+
+  const generationAllowed = (aspect = '3:4') => {
+    const check = modelAspectFeedback(t, effectiveAiModel || aiModels?.default_generation_model, aspect)
+    if (check.blocked) setBannerNotice({ type: 'error', text: check.text })
+    return !check.blocked
+  }
 
   const handleGenerateOrRetry = (item: Main34Item) =>
     withRowAction(
       item.id,
       'generate/retry item',
       async targetStoreId => {
+        if (!generationAllowed()) return
         const outcome = await runMain34GenerateAndReview(
           targetStoreId,
           item,
@@ -647,12 +326,14 @@ export function MainImageWorkbench({
       borrowSourceSlot?: number
       referenceSlots?: number[]
       targetAspect?: '3:4' | '1:1'
+      feedback?: string
     },
   ) =>
     withRowAction(
       item.id,
       `retry slot ${slotIndex}`,
       async targetStoreId => {
+        if (!generationAllowed(options?.targetAspect)) return
         const outcome = await runMain34GenerateAndReview(
           targetStoreId,
           item,
@@ -670,6 +351,7 @@ export function MainImageWorkbench({
               ? { referenceSlots: options.referenceSlots }
               : {}),
             ...(options?.targetAspect ? { targetAspect: options.targetAspect } : {}),
+            ...(options?.feedback?.trim() ? { feedback: options.feedback.trim() } : {}),
             ...methodOptions,
             ...reviewOptions,
           },
@@ -688,534 +370,31 @@ export function MainImageWorkbench({
       async targetStoreId => {
         const updated = await main34Api.resetStuck(targetStoreId, item.item_id)
         if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-        setBannerNotice({
-          type: 'success',
-          text:
-            updated.status === 'pending_human_review'
-              ? t('mainImageWorkbench.actions.resetToHumanReview', '已重置：候选图已生成，已转为待人工看图')
-              : t('mainImageWorkbench.actions.resetToMissing', '已重置：可以重新生成'),
-        })
+        patchItemInList(updated)
+        const message = updated.status === 'pending_human_review' ? 'mainImageWorkbench.actions.resetToHumanReview'
+          : updated.status === 'ai_reviewing' ? 'mainImageWorkbench.guidance.resetToReviewing'
+            : updated.status === 'ai_rejected' ? 'mainImageWorkbench.guidance.resetToRejected'
+              : 'mainImageWorkbench.actions.resetToMissing'
+        setBannerNotice({ type: 'success', text: t(message) })
         await loadData()
       },
       true,
     )
 
-  const clearBatchBusy = useCallback((ids: Iterable<string>) => {
-    const idList = Array.from(ids)
-    for (const id of idList) inFlightActionsRef.current.delete(id)
-    if (!mountedRef.current) return
-    setActionLoading(prev => {
-      const next = { ...prev }
-      for (const id of idList) next[id] = false
-      return next
-    })
-  }, [])
-
-  const syncBatchBusy = useCallback((job: BatchJobOut, trackedIds: Set<string>) => {
-    const active = new Set(activeBatchItemIds(job))
-    const finished = new Set(job.items.filter(row => !active.has(row.id)).map(row => row.id))
-    for (const id of finished) inFlightActionsRef.current.delete(id)
-    for (const id of active) inFlightActionsRef.current.add(id)
-    if (!mountedRef.current) return
-    setActionLoading(prev => {
-      const next = { ...prev }
-      for (const id of trackedIds) {
-        if (finished.has(id)) next[id] = false
-        else if (active.has(id)) next[id] = true
-      }
-      for (const id of active) next[id] = true
-      for (const id of finished) next[id] = false
-      return next
-    })
-  }, [])
-
-  const runBatchPolling = useCallback(async (
-    targetStoreId: string,
-    initialJob: BatchJobOut,
-    trackedIds: Iterable<string>,
-    options?: { extraSkipped?: number; waitForUpdate?: boolean },
-  ) => {
-    batchWatchRef.current?.abort()
-    const controller = new AbortController()
-    batchWatchRef.current = controller
-    const watcher = watchBatchProgress(initialJob.job_id, controller.signal)
-    const isCurrent = () => !controller.signal.aborted && mountedRef.current && activeStoreIdRef.current === targetStoreId
-    const busySet = new Set(trackedIds)
-    const extraSkipped = options?.extraSkipped ?? 0
-    for (const id of busySet) inFlightActionsRef.current.add(id)
-    setActiveBatchJob(initialJob)
-    activeBatchJobRef.current = initialJob
-    const initStats = batchJobSlotStats(initialJob)
-    setBatchProgress({ submitted: initStats.slotsCompleted, total: initStats.slotsTotal })
-    syncBatchBusy(initialJob, busySet)
-
-    let firstPoll = true
-    try {
-      for (;;) {
-        if (!firstPoll || options?.waitForUpdate) await watcher.wait()
-        if (!isCurrent()) return
-        const job = firstPoll && !isBatchJobActive(initialJob)
-          ? initialJob
-          : await main34Api.getBatchJob(targetStoreId, initialJob.job_id)
-        firstPoll = false
-        if (!isCurrent()) return
-        for (const row of job.items) busySet.add(row.id)
-        setItems(prev => applyJobItems(prev, job))
-        setActiveBatchJob(job)
-        activeBatchJobRef.current = job
-        const stats = batchJobSlotStats(job)
-        setBatchProgress({ submitted: stats.slotsCompleted, total: stats.slotsTotal })
-        syncBatchBusy(job, busySet)
-        if (isBatchJobActive(job)) continue
-        setInterruptedBatch(canResumeBatch(job) ? job : null)
-        const finalSummary = extraSkipped > 0
-          ? { ...job, skipped: job.skipped + extraSkipped }
-          : job
-        setBannerNotice(batchJobOutcome(finalSummary, t))
-        clearBatchBusy(busySet)
-        setActiveBatchJob(null)
-        activeBatchJobRef.current = null
-        setBatchProgress(null)
-        setLoading(false)
-        await loadData()
-        return
-      }
-    } catch (err) {
-      // A rejected poll (backend restart, batch evicted from memory, network
-      // blip) used to die silently: rows stayed stuck on 生成中 with no
-      // explanation. Say so, and let the operator retry the item.
-      if (isCurrent()) {
-        setBannerNotice({
-          type: 'error',
-          text: t('mainImageWorkbench.batchNotice.pollFailed', {
-            detail: err instanceof Error ? err.message : String(err),
-            defaultValue: `批次进度中断：${err instanceof Error ? err.message : String(err)}。已完成的部分保留，可重新提交这些商品。`,
-          }),
-        })
-      }
-    } finally {
-      watcher.stop()
-      if (isCurrent()) {
-        clearBatchBusy(busySet)
-        setActiveBatchJob(null)
-        activeBatchJobRef.current = null
-        setBatchProgress(null)
-        setLoading(false)
-      }
-    }
-  }, [clearBatchBusy, loadData, syncBatchBusy, t])
-
-  useEffect(() => {
-    if (!lastBatchSupported || resumedStoreIdRef.current === store.id) return
-    resumedStoreIdRef.current = store.id
-    const targetStoreId = store.id
-    void main34Api.getLatestBatchJob(targetStoreId)
-      .then(latest => {
-        if (
-          !mountedRef.current ||
-          activeStoreIdRef.current !== targetStoreId ||
-          !latest ||
-          activeBatchJobRef.current !== null
-        ) {
-          return
-        }
-        if (isBatchJobActive(latest)) {
-          void runBatchPolling(targetStoreId, latest, activeBatchItemIds(latest), { waitForUpdate: !isBatchSseConnected() })
-        } else if (canResumeBatch(latest)) {
-          setInterruptedBatch(latest)
-        }
-      })
-      .catch(() => null)
-  }, [lastBatchSupported, store.id, runBatchPolling])
-
-  const handleCancelBatch = async () => {
-    const currentJob = activeBatchJobRef.current
-    if (!currentJob || cancellingBatch) return
-    const targetStoreId = store.id
-    setCancellingBatch(true)
-    try {
-      const cancelled = await main34Api.cancelBatchJob(targetStoreId, currentJob.job_id)
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      batchWatchRef.current?.abort()
-      clearBatchBusy([
-        ...currentJob.items.map(row => row.id),
-        ...cancelled.items.map(row => row.id),
-      ])
-      setActiveBatchJob(null)
-      activeBatchJobRef.current = null
-      setBatchProgress(null)
-      setLoading(false)
-      setBannerNotice(batchJobOutcome(cancelled, t))
-      await loadData()
-    } catch (err: unknown) {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-      }
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setCancellingBatch(false)
-      }
-    }
-  }
-
-  const handleResumeBatch = async () => {
-    if (!interruptedBatch || loading || activeBatchJobRef.current) return
-    const targetStoreId = store.id
-    setLoading(true)
-    try {
-      const job = await main34Api.resumeBatchJob(targetStoreId, interruptedBatch.job_id)
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      setInterruptedBatch(null)
-      await runBatchPolling(targetStoreId, job, activeBatchItemIds(job))
-    } catch (err) {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-      }
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) setLoading(false)
-    }
-  }
-
-  const handleBatchGenerate = async () => {
-    if (selectedIds.size === 0 || batchProgress !== null || activeBatchJobRef.current !== null) return
-    const targetStoreId = store.id
-    const loadedById = new Map(items.map(i => [i.id, i]))
-    const selectedIdList = Array.from(selectedIds)
-
-    if (lastBatchSupported) {
-      const idsToSubmit: string[] = []
-      let skippedLoadedCount = 0
-      for (const id of selectedIdList) {
-        const loaded = loadedById.get(id)
-        if (!loaded || isBatchEligibleStatus(loaded.status)) {
-          idsToSubmit.push(id)
-        } else {
-          skippedLoadedCount++
-        }
-      }
-      if (idsToSubmit.length === 0) {
-        if (skippedLoadedCount > 0) {
-          setBannerNotice({
-            type: 'info',
-            text: t('mainImageWorkbench.batchNotice.allSkipped', {
-              count: skippedLoadedCount,
-              defaultValue: `所选 ${skippedLoadedCount} 件商品当前状态均不支持生成操作`,
-            }),
-          })
-        }
-        setSelectedIds(new Set())
-        return
-      }
-      const busyPatch: Record<string, boolean> = {}
-      for (const id of idsToSubmit) {
-        busyPatch[id] = true
-        inFlightActionsRef.current.add(id)
-      }
+  const handleResumeAiReview = (item: Main34Item, candidateId: string) =>
+    withRowAction(item.id, 'resume AI review', async targetStoreId => {
+      setSubmittingReview(true)
       try {
-        setLoading(true)
-        setBannerNotice(null)
-        setActionLoading(prev => ({ ...prev, ...busyPatch }))
-        const job = await main34Api.createBatchJob(targetStoreId, {
-          item_ids: idsToSubmit,
-          ...(buildMain34MethodBody(methodOptions) || {}),
-          review_model: reviewModel || undefined,
-        })
-        if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-        setSelectedIds(new Set())
-        setInterruptedBatch(null)
-        await runBatchPolling(targetStoreId, job, idsToSubmit, {
-          extraSkipped: skippedLoadedCount,
-        })
-      } catch (err: unknown) {
-        console.error('Failed to batch generate:', err)
-        if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-          setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-        }
-      } finally {
-        clearBatchBusy(idsToSubmit)
-        if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-          setBatchProgress(null)
-          setLoading(false)
-        }
-      }
-      return
-    }
-
-    const selectedItems = items.filter(i => selectedIds.has(i.id))
-    const eligibleItems = selectedItems.filter(i => isBatchEligibleStatus(i.status))
-    const skippedCount = selectedItems.length - eligibleItems.length
-
-    if (eligibleItems.length === 0) {
-      if (skippedCount > 0) {
-        setBannerNotice({
-          type: 'info',
-          text: t('mainImageWorkbench.batchNotice.allSkipped', {
-            count: skippedCount,
-            defaultValue: `所选 ${skippedCount} 件商品当前状态均不支持生成操作`,
-          }),
-        })
-      }
-      setSelectedIds(new Set())
-      return
-    }
-
-    const totalSlots = eligibleItems.reduce((sum, item) => sum + countItemTargetSlots(item), 0)
-    const batchBusyPatch: Record<string, boolean> = {}
-    for (const item of eligibleItems) {
-      batchBusyPatch[item.id] = true
-      inFlightActionsRef.current.add(item.id)
-    }
-
-    try {
-      setLoading(true)
-      setBannerNotice(null)
-      setBatchProgress({ submitted: 0, total: totalSlots })
-      setActionLoading(prev => ({ ...prev, ...batchBusyPatch }))
-
-      const errors: string[] = []
-      const loopNotices: Main34BannerNotice[] = []
-      let submittedItems = 0
-
-      // Legacy servers have no durable batch API; cap their client-side queue.
-      const queue = [...eligibleItems]
-      const processNext = async (): Promise<void> => {
-        for (let item = queue.shift(); item; item = queue.shift()) {
-          const expectedSlots = countItemTargetSlots(item)
-          try {
-            const outcome = await runMain34GenerateAndReview(
-              targetStoreId,
-              item,
-              {
-                isActive: () => mountedRef.current && activeStoreIdRef.current === targetStoreId,
-                onItemUpdate: patchItemInList,
-                onDispatched: (slotCount = expectedSlots) => {
-                  submittedItems++
-                  setBatchProgress(prev => {
-                    if (!prev) return null
-                    const nextSubmitted = prev.submitted + slotCount
-                    const nextTotal = Math.max(prev.total + (slotCount - expectedSlots), nextSubmitted)
-                    return { submitted: nextSubmitted, total: nextTotal }
-                  })
-                },
-                onReviewLoopChange: updateReviewLoop,
-              },
-              { ...methodOptions, ...reviewOptions },
-            )
-            if (outcome?.notice) {
-              if (outcome.notice.type === 'error') errors.push(`${item.item_id}: ${outcome.notice.text}`)
-              else loopNotices.push(outcome.notice)
-            }
-          } catch (e: unknown) {
-            errors.push(`${item.item_id}: ${e instanceof Error ? e.message : String(e)}`)
-          } finally {
-            inFlightActionsRef.current.delete(item.id)
-            if (mountedRef.current) setActionLoading(prev => ({ ...prev, [item.id]: false }))
-          }
-          if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-        }
-      }
-      await Promise.all(
-        Array.from(
-          { length: Math.min(BATCH_CONCURRENCY, eligibleItems.length) },
-          () => processNext(),
-        ),
-      )
-
-      if (!mountedRef.current || activeStoreIdRef.current !== targetStoreId) return
-      const partialText = skippedCount > 0
-        ? t('mainImageWorkbench.batchNotice.partial', {
-            submitted: submittedItems,
-            skipped: skippedCount,
-            defaultValue: `已提交 ${submittedItems} 件，跳过 ${skippedCount} 件（状态不允许）`,
-          })
-        : ''
-      if (errors.length > 0) {
-        setBannerNotice({
-          type: 'error',
-          text: errors.slice(0, 3).join('; ') + (partialText ? ` · ${partialText}` : ''),
-        })
-      } else if (submittedItems > 0 && skippedCount > 0) {
-        setBannerNotice({ type: 'info', text: partialText })
-      } else if (loopNotices.length === 1 && submittedItems === 1) {
-        setBannerNotice(loopNotices[0])
-      } else if (submittedItems > 0) {
-        setBannerNotice({
-          type: 'success',
-          text: t('mainImageWorkbench.batchNotice.success', {
-            submitted: submittedItems,
-            defaultValue: `已成功提交 ${submittedItems} 件商品处理`,
-          }),
-        })
-      }
-
-      setSelectedIds(new Set())
-      await loadData()
-    } catch (err: unknown) {
-      console.error('Failed to batch generate:', err)
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-      }
-    } finally {
-      clearBatchBusy(eligibleItems.map(item => item.id))
-      if (mountedRef.current) {
-        setBatchProgress(null)
-        setLoading(false)
-      }
-    }
-  }
-
-  const handleBatchClearCandidates = async () => {
-    if (selectedIds.size === 0 || isBatchRunning) return
-    if (!window.confirm(t(
-      'mainImageWorkbench.actions.batchClearCandidatesConfirm',
-      {
-        count: selectedIds.size,
-        defaultValue: `确定清空已选 ${selectedIds.size} 件商品的全部候选图吗？清空后可重新生成。`,
-      },
-    ))) return
-    const targetStoreId = store.id
-    const idList = Array.from(selectedIds)
-    const errors: string[] = []
-    setLoading(true)
-    setBannerNotice(null)
-    try {
-      for (const id of idList) {
-        const item = items.find(i => i.id === id)
-        if (!item) continue
-        try {
-          const updated = await main34Api.clearItemCandidates(targetStoreId, item.item_id)
-          patchItemInList(updated)
-        } catch (err) {
-          errors.push(`${item.item_id}: ${err instanceof Error ? err.message : String(err)}`)
-        }
-      }
-      if (errors.length > 0) {
-        setBannerNotice({ type: 'error', text: errors.slice(0, 3).join('; ') })
-      } else {
-        setBannerNotice({
-          type: 'success',
-          text: t('mainImageWorkbench.actions.batchClearCandidatesDone', {
-            count: idList.length,
-            defaultValue: `已清空 ${idList.length} 件商品的候选图，可重新生成`,
-          }),
-        })
-      }
-      setSelectedIds(new Set())
-      await loadData()
-    } finally {
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
-        setLoading(false)
-      }
-    }
-  }
-
-  const handleWriteback = (item: Main34Item) => {
-    // Send every approved candidate via candidate_ids when multiple slots are
-    // approved, and omit candidate_id because the backend gives candidate_id
-    // priority over candidate_ids and would silently downgrade to 1 slot.
-    // Only send candidate_id when 0 (fallback to primary) or 1 slot is approved.
-    const occupiedSquare = new Set(resolveItemSlots(item).flatMap(slot =>
-      slot.sourceUrl && slot.squareCandidate ? [slot.squareCandidate.candidate_id] : [],
-    ))
-    const available = (item.candidates ?? []).filter(c => !occupiedSquare.has(c.candidate_id))
-    const ids = available
-      .filter(c => c.human_review?.decision === 'approve')
-      .map(c => c.candidate_id || c.id)
-      .filter((id): id is string => Boolean(id))
-    const primary = [item.latest_candidate, item.current_candidate, ...available]
-      .find(c => c && !occupiedSquare.has(c.candidate_id))
-    const body =
-      ids.length > 1
-        ? { candidate_ids: ids }
-        : { candidate_id: ids[0] || primary?.candidate_id || primary?.id }
-    return withRowAction(item.id, 'write back to Qianniu', async targetStoreId => {
-      const res = await main34Api.writeback(targetStoreId, item.item_id, body)
-      if (res && res.gate_resolution === 'human_required') {
-        setBannerNotice({
-          type: 'error',
-          text:
-            res.gate?.detail ||
-            t(
-              'mainImageWorkbench.honest.writebackHumanRequired',
-              '千牛要求人工验证，本次未写入，请处理后再点一次',
-            ),
-        })
-      }
-      await loadData()
-    })
-  }
-
-  const handleReadback = (item: Main34Item) => {
-    const candidate = item.latest_candidate || item.current_candidate || item.candidates?.[0]
-    return withRowAction(item.id, 'readback from Qianniu', async targetStoreId => {
-      const res = await main34Api.readback(targetStoreId, item.item_id, {
-        candidate_id: candidate?.candidate_id || candidate?.id,
-      })
-      if (res) {
-        if (res.gate_resolution === 'human_required' || res.readback_status === 'not_run') {
-          setBannerNotice({
-            type: 'info',
-            text: res.gate?.detail || res.writeback?.error || t('mainImageWorkbench.honest.humanRequiredDesc', '千牛后台需要人工确认或千牛接口未接入，请手动核对或下载图片处理。'),
-          })
-        } else if (res.readback_status === 'mismatch') {
-          setBannerNotice({
-            type: 'error',
-            text: res.writeback?.error || t('mainImageWorkbench.honest.readbackFailedDesc', '千牛页面读取到的图片与上传候选图不一致或未生效，已保留现场证据，禁止自动重复上传以防损坏商品数据。'),
-          })
-        } else if (res.readback_status === 'matched') {
-          setBannerNotice({
-            type: 'success',
-            text: t('mainImageWorkbench.status.done', '已完成'),
-          })
-        }
-      }
-      await loadData()
-    })
-  }
-
-  const handleUnlockReadback = (item: Main34Item) => {
-    if (!window.confirm(t(
-      'mainImageWorkbench.actions.unlockReadbackConfirm',
-      '请先在千牛核对该商品实际保存的主图。解锁后必须重新人工审核，才可以再次补图。确认已核对？',
-    ))) return
-    return withRowAction(item.id, 'unlock readback', async targetStoreId => {
-      await main34Api.unlockReadback(targetStoreId, item.item_id)
-      if (mountedRef.current && activeStoreIdRef.current === targetStoreId) {
+        const updated = await main34Api.resumeAiReview(targetStoreId, item.item_id, candidateId)
+        if (mountedRef.current && activeStoreIdRef.current === targetStoreId) patchItemInList(updated)
         await loadData()
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err)
+        throw new Error(t('mainImageWorkbench.guidance.resumeFailed', { detail }), { cause: err })
+      } finally {
+        if (mountedRef.current) setSubmittingReview(false)
       }
     }, true)
-  }
-
-  const openReviewPanel = (item: Main34Item, slotIndex?: number) => {
-    setReviewState({ item, slotIndex })
-    setHumanChecks({ check1: false, check2: false, check3: false })
-    setRejectNote('')
-  }
-
-  const submitHumanDecision = async (decision: 'approve' | 'reject', candidateIds: string[]) => {
-    if (!reviewState || candidateIds.length === 0) return
-    const targetItem = reviewState.item
-    try {
-      setSubmittingReview(true)
-      setBannerNotice(null)
-      const updated = await main34Api.submitHumanReview(store.id, targetItem.item_id, {
-        decision,
-        note: rejectNote || undefined,
-        candidate_id: candidateIds.length === 1 ? candidateIds[0] : undefined,
-        candidate_ids: candidateIds,
-        checklist: humanChecks,
-      })
-      if (updated) {
-        patchItemInList(updated)
-      }
-      await loadData()
-    } catch (err: unknown) {
-      console.error('Failed to submit human review:', err)
-      setBannerNotice({ type: 'error', text: err instanceof Error ? err.message : String(err) })
-    } finally {
-      setSubmittingReview(false)
-    }
-  }
 
   const toggleSelectAll = () => {
     if (items.length === 0) return
@@ -1260,6 +439,27 @@ export function MainImageWorkbench({
     setSelectedIds(new Set())
   }
 
+  const clearFilters = () => {
+    setStatusFilter('all')
+    setShelfStatusFilter('all')
+    setSearchQuery('')
+    handleCommitSearch('')
+  }
+
+  const locateBlocked = (item: Main34Item) => {
+    setStatusFilter('all')
+    setShelfStatusFilter('all')
+    setSearchQuery(item.item_id)
+    handleCommitSearch(item.item_id)
+    setBannerNotice(null)
+  }
+
+  const filterParts = [
+    statusFilter !== 'all' ? statusLabel(statusFilter, t) : '',
+    shelfStatusFilter !== 'all' ? t(`mainImageWorkbench.shelfFilters.${shelfStatusFilter}`, shelfStatusFilter) : '',
+    debouncedQuery,
+  ].filter(Boolean)
+
   const handlePageSizeChange = (nextSize: number) => {
     setPageSize(nextSize)
     setPage(1)
@@ -1289,63 +489,20 @@ export function MainImageWorkbench({
         })
       : ''
 
-  const solveCaptchaNow = async () => {
-    // Token identity, not a boolean: a stale loop from an earlier click
-    // (or the previous store) must not be revived by a new run resetting
-    // a shared flag.
-    const token = ++captchaRunTokenRef.current
-    const cancelled = () => !mountedRef.current || captchaRunTokenRef.current !== token
+  const {
+    handleOpenBrowser, handleScan, handleResumeScan, handleCancelScan, solveCaptchaNow, openBrowserForChallenge,
+  } = useWorkbenchScanning(store, state, loadData, t)
+  const { handleBatchGenerate, handleResumeBatch, handleCancelBatch } = useWorkbenchBatches(
+    store, state, loadData, patchItemInList, updateReviewLoop, methodOptions, effectiveReviewModel, t, generationAllowed,
+  )
+  const {
+    handleBatchClearCandidates, handleWriteback, handleBatchApprove, handleBatchWriteback,
+    handleReadback, handleUnlockReadback, openReviewPanel, submitHumanDecision, submitOverrideAiReject,
+  } = workbenchReviewActions(store, state, loadData, patchItemInList, withRowAction, openBrowserForChallenge, isBatchRunning, t)
+  const directWriteback = useDirectWriteback(store, currentUser, state, loadData, patchItemInList, withRowAction, isBatchRunning, t)
 
-    setCaptchaBusy(true)
-    try {
-      const opened = await main34Api.openChallenge(store.id)
-      if (cancelled()) return
-      if (!opened?.opened) {
-        setBannerNotice({
-          type: 'info',
-          text: opened?.reason || t('mainImageWorkbench.captchaNone', '当前页面没有验证挑战'),
-        })
-        return
-      }
-
-      setBannerNotice({
-        type: 'info',
-        text: t(
-          'mainImageWorkbench.captchaManualHint',
-          '已打开验证页，请在浏览器里拖动滑块，我会自动检测结果',
-        ),
-      })
-
-      for (let attempt = 0; attempt < CAPTCHA_POLL_MAX_ATTEMPTS; attempt++) {
-        await sleep(CAPTCHA_POLL_INTERVAL_MS)
-        if (cancelled()) return
-
-        const status = await main34Api.challengeStatus(store.id)
-        if (cancelled()) return
-
-        if (status?.cleared) {
-          setBannerNotice({
-            type: 'success',
-            text: t('mainImageWorkbench.captchaCleared', '验证已通过，可以重试上传'),
-          })
-          return
-        }
-      }
-
-      if (cancelled()) return
-      setBannerNotice({
-        type: 'info',
-        text: t('mainImageWorkbench.captchaTimeout', '还没检测到通过，可以再点一次'),
-      })
-    } catch (e) {
-      if (cancelled()) return
-      setBannerNotice({ type: 'error', text: (e as Error)?.message || '过验证失败' })
-    } finally {
-      if (!cancelled()) setCaptchaBusy(false)
-    }
-  }
-
-  return (    <div className={`flex flex-col h-full min-h-0 bg-gray-50 overflow-y-auto ${className}`}>
+  return (
+    <div className={`flex flex-col h-full min-h-0 bg-gray-50 overflow-y-auto ${className}`}>
       <WorkbenchToolbar
         storeName={store.name}
         lastScannedText={lastScannedText}
@@ -1368,20 +525,24 @@ export function MainImageWorkbench({
         cancellingBatch={cancellingBatch}
         onCancelBatch={handleCancelBatch}
         batchSubmittingText={batchSubmittingText}
-        generationMethod={generationMethod}
-        setGenerationMethod={setGenerationMethod}
-        aiMode={aiMode}
-        setAiMode={setAiMode}
-        promptStyle={promptStyle}
-        setPromptStyle={setPromptStyle}
-        aiModel={aiModel}
+        aiModel={effectiveAiModel}
         setAiModel={setAiModel}
         generationModelIds={aiModels?.generation_models}
+        providerNames={aiModels?.provider_names}
+        modelLabels={aiModels?.model_labels}
         defaultGenerationModel={aiModels?.default_generation_model}
-        reviewModel={reviewModel}
-        setReviewModel={setReviewModel}
+        reviewModelIds={aiModels?.review_models}
+        modelsLoading={modelsLoading}
+        onRefreshModels={() => void fetchAiModels(store.id, true)}
+        onManageModels={() => {
+          window.open('/settings/ai#workbench-models', '_blank', 'noopener')
+        }}
+        reviewModel={effectiveReviewModel}
+        setReviewModel={pickReviewModel}
         bannerNotice={bannerNotice}
         onDismissBanner={() => setBannerNotice(null)}
+        onLocateBlocked={locateBlocked}
+        onReviewBlocked={item => openReviewPanel(items.find(row => row.id === item.id) ?? item)}
         reviewLoops={Object.values(reviewLoops)}
         activeScanJob={activeScanJob}
         cancellingScan={cancellingScan}
@@ -1389,10 +550,15 @@ export function MainImageWorkbench({
         openingBrowser={openingBrowser}
         onOpenBrowser={handleOpenBrowser}
         captchaBusy={captchaBusy}
-        onSolveCaptcha={solveCaptchaNow}
+        onSolveCaptcha={() => {
+          void solveCaptchaNow()
+        }}
         onScan={handleScan}
         onBatchGenerate={handleBatchGenerate}
         onBatchClearCandidates={handleBatchClearCandidates}
+        onBatchApprove={handleBatchApprove}
+        onBatchWriteback={handleBatchWriteback}
+        directWritebackBatch={directWriteback.batch}
       />
 
       {resumableScanJob && !activeScanJob && (
@@ -1455,7 +621,9 @@ export function MainImageWorkbench({
       <ManualFallbackBanner
         storeId={store.id}
         items={items}
-        writebackPlans={writebackPlans}
+        writebackPlans={planSlots}
+        opening={captchaBusy || openingBrowser}
+        onOpenStore={code => void openBrowserForChallenge(store.id, code)}
       />
 
       <WorkbenchTable
@@ -1463,9 +631,12 @@ export function MainImageWorkbench({
         items={items}
         loading={loading}
         selectedIds={selectedIds}
-        writebackPlans={writebackPlans}
+        writebackPlans={planSlots}
+        writebackBlockers={planBlockers}
         actionLoading={actionLoading}
         activeBatchJob={activeBatchJob}
+        activeFilters={filterParts.join(' · ')}
+        onClearFilters={clearFilters}
         pagination={{
           total: totalItems,
           page,
@@ -1480,11 +651,13 @@ export function MainImageWorkbench({
         onRetrySlot={handleRetrySlot}
         onResetItem={handleResetItem}
         onOpenTask={onOpenTask}
+        onOpenVideoStudio={onOpenVideoStudio ? handleOpenVideoStudio : undefined}
         onViewReason={setReasonItem}
         onOpenReview={openReviewPanel}
         onItemUpdated={handleRowItemUpdated}
         onOpenLightbox={(targetItem, slotIdx) => setLightboxState({ item: targetItem, slotIndex: slotIdx })}
         onWriteback={handleWriteback}
+        onDirectWriteback={directWriteback.directItem}
         onReadback={handleReadback}
         onUnlockReadback={handleUnlockReadback}
         onViewEvidence={setEvidenceItem}
@@ -1497,6 +670,10 @@ export function MainImageWorkbench({
           initialSlotIndex={reviewState.slotIndex}
           onClose={() => setReviewState(null)}
           onSubmit={submitHumanDecision}
+          onOverrideAiReject={submitOverrideAiReject}
+          onResumeAiReview={handleResumeAiReview}
+          reviewError={bannerNotice?.type === 'error' ? bannerNotice.text : undefined}
+          writebackBlocker={planBlockers[reviewState.item.item_id]}
           onWriteback={handleWriteback}
           onRetrySlot={handleRetrySlot}
           onOpenLightbox={(targetItem, slotIdx) => setLightboxState({ item: targetItem, slotIndex: slotIdx })}

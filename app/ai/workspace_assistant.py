@@ -41,20 +41,44 @@ from app.workspace.manager import VIBE_SELLER_DIR, workspace_manager
 
 logger = logging.getLogger(__name__)
 
-# The workspace assistant may manage SKILLS, nothing task-only. It
-# launches the same stdio MCP the task agents run, restricted to this
-# allowlist (app.mcp_server --tools): skill writes then go through
-# the skills-manager guards instead of hand-written files — hand-
-# writing was the bug class (the UI's 「让助手从URL安装」 promise had
-# no code path: the assistant could only curl and Write, bypassing
-# slug rules, size caps, symlink refusal, the overwrite gate and the
-# lockfile provenance). save_skill stays text authoring; import_skill
-# installs whole directories/URLs byte-for-byte.
+# The workspace assistant may manage SKILLS plus read-only or
+# generation-only business queries. It launches the same stdio MCP the
+# task agents run, restricted by --tools. Write operations are left to
+# the task Agent and to humans. Skill writes still go through the
+# skills-manager guards (slug rules, size caps, lockfile provenance).
+# Read-only workbenches in this list do not bind a store: without
+# --task-id the price-watch and competitor routes are user-scoped, and
+# a mutating action is refused rather than guessed.
+# vibe_seller_generate_image writes only generated_images/.
 ASSISTANT_SKILL_TOOLS = ','.join((
     'vibe_seller_list_skills',
     'vibe_seller_save_skill',
     'vibe_seller_import_skill',
+    'vibe_seller_list_stores',
+    'vibe_seller_list_tasks',
+    'vibe_seller_list_cron_jobs',
+    'vibe_seller_generate_image',
+    'vibe_seller_taobao_price_watch',
+    'vibe_seller_taobao_competitor_watch',
+    'vibe_seller_taobao_image_library',
 ))
+
+# Monitor / library actions that stay read-only in a store-less
+# assistant session. list/scan drives the store browser, so it is a
+# task action here.
+ASSISTANT_READONLY_WORKBENCH_ACTIONS = {
+    'vibe_seller_taobao_price_watch': frozenset(('list', 'alerts', 'history')),
+    'vibe_seller_taobao_competitor_watch': frozenset((
+        'list',
+        'snapshots',
+        'snapshot',
+        'diff',
+    )),
+    'vibe_seller_taobao_image_library': frozenset((
+        'list',
+        'get',
+    )),
+}
 
 
 class WorkspaceAgentSession(AgentSession):

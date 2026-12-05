@@ -4,16 +4,20 @@ import { collectApi } from '../../api'
 import type {
   CollectedItemDetail,
   CollectedItemSummary,
+  CollectItemResponse,
   PublishedStoreSummary,
   Store,
 } from '../../types'
 import { CollectedItemDetailPanel } from './CollectedItemDetailPanel'
+import { HumanTakeover } from './HumanTakeover'
+import { collectItemWithTakeover, humanPage, retryTakeover, type CollectTakeoverBlock } from './humanTakeoverApi'
 import { formatShortTime, platformBadge, publishStatusBadge } from './collectUiHelpers'
 
 export interface CollectItemPaneProps {
   mode?: 'sidebar' | 'detail' | 'full'
   stores?: Store[]
   selectedStore?: Store | null
+  canTakeOver?: boolean
   selectedRecordId?: string | null
   onSelectRecordId?: (id: string | null) => void
   refreshTick?: number
@@ -26,6 +30,7 @@ export function CollectItemPane({
   mode = 'full',
   stores = [],
   selectedStore = null,
+  canTakeOver = true,
   selectedRecordId: controlledRecordId,
   onSelectRecordId,
   refreshTick = 0,
@@ -37,6 +42,11 @@ export function CollectItemPane({
   const [url, setUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [takeover, setTakeover] = useState<{
+    storeId?: string
+    block: CollectTakeoverBlock
+  } | null>(null)
+  const visibleTakeover = takeover?.storeId === selectedStore?.id ? takeover?.block : null
   const [records, setRecords] = useState<CollectedItemSummary[]>([])
   const [totalRecords, setTotalRecords] = useState(0)
   const [listLoading, setListLoading] = useState(false)
@@ -105,23 +115,36 @@ export function CollectItemPane({
     }
   }, [activeRecordId, loadDetail, mode, refreshTick])
 
+  const showCollection = async (
+    res: CollectItemResponse | CollectTakeoverBlock,
+    { clearInput = false, selectRecord = false, storeId = selectedStore?.id } = {},
+  ) => {
+    if (!('record_id' in res)) {
+      setTakeover({ storeId, block: res })
+      return
+    }
+    setTakeover(null)
+    if (clearInput) setUrl('')
+    if (selectRecord) setActiveRecordId(res.record_id)
+    onCollected?.(res.record_id)
+    await loadList()
+    if (mode !== 'sidebar') await loadDetail(res.record_id)
+  }
+
+  const collectItem = canTakeOver ? collectItemWithTakeover : collectApi.collectItem
+
   const submitCollect = async (targetInput?: string) => {
     const raw = (targetInput ?? url).trim()
     if (!raw || busy) return
     setBusy(true)
     setError(null)
+    setTakeover(null)
     try {
-      const res = await collectApi.collectItem({
+      const res = await collectItem({
         url: raw,
         store_id: selectedStore?.id,
       })
-      if (!targetInput) setUrl('')
-      setActiveRecordId(res.record_id)
-      onCollected?.(res.record_id)
-      await loadList()
-      if (mode !== 'sidebar') {
-        await loadDetail(res.record_id)
-      }
+      await showCollection(res, { clearInput: !targetInput, selectRecord: true })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -133,20 +156,40 @@ export function CollectItemPane({
     setRefreshingId(rec.id)
     setError(null)
     try {
-      const res = await collectApi.collectItem({
+      const res = await collectItem({
         url: rec.source_url || rec.canonical_url,
         item_id: rec.item_id,
         store_id: selectedStore?.id,
       })
-      onCollected?.(res.record_id)
-      await loadDetail(res.record_id)
-      await loadList()
+      await showCollection(res)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setRefreshingId(null)
     }
   }
+
+  const retryCollection = async (id: string) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await retryTakeover<CollectItemResponse | CollectTakeoverBlock>(id)
+      await showCollection(res, { selectRecord: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const takeoverCard = visibleTakeover && (
+    <HumanTakeover
+      key={visibleTakeover.takeover_id}
+      access={visibleTakeover}
+      canTakeOver={canTakeOver}
+      disabled={busy || Boolean(refreshingId)}
+      openPage={humanPage}
+      retry={retryCollection}
+    />
+  )
 
   const handleRecordUpdated = (
     recordId: string,
@@ -208,8 +251,11 @@ export function CollectItemPane({
             <option value="tmall">天猫</option>
             <option value="1688">1688</option>
             <option value="douyin">抖音</option>
+            <option value="jd">京东</option>
+            <option value="kuaishou">快手</option>
           </select>
         </div>
+        {takeoverCard}
         {error && (
           <div className="p-2 bg-red-50 border border-red-200 text-red-700 text-xs rounded">
             {error}
@@ -303,15 +349,18 @@ export function CollectItemPane({
     }
     if (activeDetail) {
       return (
-        <CollectedItemDetailPanel
-          record={activeDetail}
-          stores={stores}
-          selectedStore={selectedStore}
-          refreshing={refreshingId === activeDetail.id}
-          onRefreshCollect={handleRefreshRecord}
-          onRecordUpdated={handleRecordUpdated}
-          onClose={onClose}
-        />
+        <>
+          {mode === 'detail' && takeoverCard && <div className="p-3">{takeoverCard}</div>}
+          <CollectedItemDetailPanel
+            record={activeDetail}
+            stores={stores}
+            selectedStore={selectedStore}
+            refreshing={refreshingId === activeDetail.id}
+            onRefreshCollect={handleRefreshRecord}
+            onRecordUpdated={handleRecordUpdated}
+            onClose={onClose}
+          />
+        </>
       )
     }
     return (
@@ -357,6 +406,7 @@ export function CollectItemPane({
               {busy ? t('collect.collecting', '采集中…') : t('collect.start', '开始采集')}
             </button>
           </div>
+          {mode === 'detail' && takeoverCard}
           {error && (
             <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded text-left">
               {error}

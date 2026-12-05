@@ -1,21 +1,24 @@
-"""Unit tests for empty-slot-only generation, method-switch retry, and ledger resumability."""
+"""Unit tests for empty-slot-only generation, pure-AI slot retry, and ledger resumability."""
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageStat
+from PIL import Image, ImageDraw
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.main_3_4.generator import ExtensionMethod
+from app.main_3_4.ai_orchestration import generate_candidates_with_ai
+from app.main_3_4.orchestrator import OrchestrationResult, ProducedCandidate
 from app.main_3_4.review import (
     AIReviewVerdict as AV,
     VisionCheckItem,
     VisionReviewOutcome,
 )
-from app.main_3_4.slot_utils import generate_main_3_4_image_with_method
 from app.main_3_4.state import WorkbenchItemStatus
 from app.models.main_3_4 import Main34Candidate
 from tests.unit.test_main_3_4_wiring_helpers import (
@@ -84,52 +87,191 @@ def _make_slots_payload(
     }
 
 
-def test_forced_method_switches_border_without_altering_source_pixels(tmp_path):
-    """Pure white edge (edge_var==0) can still force blurred_cover while preserving center."""
-    src = tmp_path / 'flat_white.png'
-    img = Image.new('RGB', (1440, 1440), (255, 255, 255))
+async def _stub_brief(*_args, **_kwargs) -> str:
+    return (
+        'Recompose the product photo into a full-bleed 3:4 main image '
+        'while keeping the product and all existing copy intact.'
+    )
+
+
+async def _stub_ai_generate(**kwargs) -> bytes:
+    center_color = (30, 110, 200)
+    ref_images = kwargs.get('reference_images') or []
+    task_dir = kwargs.get('task_dir')
+    if ref_images and task_dir:
+        ref_path = Path(task_dir) / ref_images[0]
+        with Image.open(ref_path) as ref_im:
+            center_color = ref_im.convert('RGB').getpixel((
+                ref_im.width // 2,
+                ref_im.height // 2,
+            ))
+    aspect = kwargs.get('aspect_ratio', '3:4')
+    width, height = (1024, 1024) if aspect == '1:1' else (1086, 1448)
+    img = Image.new('RGB', (width, height), (248, 248, 248))
     draw = ImageDraw.Draw(img)
-    # Leave a pure-white 24px edge strip (edge_var == 0.0) while placing vivid
-    # subject blocks close enough that cover-scale + blur tints the top/bottom.
-    draw.rectangle([24, 24, 1416, 1416], fill=(20, 90, 210))
-    draw.rectangle([200, 120, 1240, 320], fill=(220, 35, 35))
-    img.save(src, format='PNG')
-
-    out_flat = tmp_path / 'out_flat'
-    out_blur = tmp_path / 'out_blur'
-    res_flat = generate_main_3_4_image_with_method(
-        src,
-        ITEM_1,
-        1,
-        forced_method=ExtensionMethod.FLAT_GRADIENT,
-        output_dir=out_flat,
+    draw.rectangle(
+        [width // 5, height // 5, 4 * width // 5, 4 * height // 5],
+        fill=center_color,
     )
-    res_blur = generate_main_3_4_image_with_method(
-        src,
-        ITEM_1,
-        1,
-        forced_method=ExtensionMethod.BLURRED_COVER,
-        output_dir=out_blur,
-    )
-    assert res_flat.method is ExtensionMethod.FLAT_GRADIENT
-    assert res_blur.method is ExtensionMethod.BLURRED_COVER
-    assert res_flat.placed_box == res_blur.placed_box == (0, 240, 1440, 1680)
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
 
-    with (
-        Image.open(res_flat.output_path) as im_flat,
-        Image.open(res_blur.output_path) as im_blur,
+
+def _path_is_file(raw_path: str) -> bool:
+    return Path(raw_path).is_file()
+
+
+def _make_ai_candidate_generator():
+    async def _generate(
+        db: AsyncSession,
+        store_id: str,
+        item_id: str,
+        **kwargs: Any,
+    ) -> OrchestrationResult:
+        wrapped = await generate_candidates_with_ai(
+            db,
+            store_id,
+            item_id,
+            ai_generate_fn=_stub_ai_generate,
+            brief_fn=_stub_brief,
+            **kwargs,
+        )
+        assert isinstance(wrapped.result, OrchestrationResult)
+        assert all(
+            isinstance(cand, ProducedCandidate)
+            for cand in wrapped.result.candidates
+        )
+        return wrapped.result
+
+    return _generate
+
+
+async def test_manual_slot_retry_preserves_pure_ai_and_increments_auto_retry(
+    authenticated_client, async_db_session: AsyncSession, ws_dir
+):
+    """Pure-AI slot retry preserves method/mode, rejects extend/outpaint, and caps auto-retry."""
+    store = await mk_store(async_db_session, name='acme-slot-retry')
+    urls = [f'{CDN_BASE}/sr_{i}.png' for i in range(1, 3)]
+    await mk_item(
+        async_db_session,
+        store.id,
+        item_id=ITEM_1,
+        status=WorkbenchItemStatus.MISSING_3_4.value,
+        source_images=urls,
+    )
+    fetcher = FakeFetcher({
+        u: make_square_png(600, label=f'SR{i}')
+        for i, u in enumerate(urls, start=1)
+    })
+    pass_out = VisionReviewOutcome(
+        verdict=AV.PASS,
+        checks=(VisionCheckItem(key='subject_intact', passed=True),),
+    )
+    reject_out = VisionReviewOutcome(
+        verdict=AV.REJECT, reasons=('border distortion',)
+    )
+    reviewer = FakeReviewer([
+        pass_out,
+        pass_out,
+        reject_out,
+        pass_out,
+    ])
+    base = f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}'
+
+    with dep_overrides(
+        get_candidate_generator=_make_ai_candidate_generator,
+        get_source_fetcher=lambda: fetcher,
+        get_vision_reviewer=lambda: reviewer,
     ):
-        # Top padding band genuinely differs (white flat vs blurred blue/red tint).
-        top_diff = ImageChops.difference(
-            im_flat.convert('RGB').crop((0, 0, 1440, 220)),
-            im_blur.convert('RGB').crop((0, 0, 1440, 220)),
-        )
-        assert sum(ImageStat.Stat(top_diff).mean) / 3.0 > 5.0
-        # Placed source rectangle stays bit-identical across both methods.
+        gen = await authenticated_client.post(f'{base}/generate')
+        assert gen.status_code == 200
+        initial = {c['slot_index']: c for c in gen.json()['candidates']}
+        for slot in (1, 2):
+            assert (
+                Path(initial[slot]['image_path']).name
+                == f'1_{ITEM_1}_{slot}_ai.jpg'
+            )
+            assert initial[slot]['generation_method'] == 'ai'
+            note = json.loads(initial[slot]['generation_note'])
+            assert note['generation_method'] == 'ai'
+            assert note['ai_mode'] == 'full_image'
+            assert note['prompt_style'] == 'auto'
+
+        rev1 = await authenticated_client.post(f'{base}/ai-review', json={})
+        assert rev1.status_code == 200
         assert (
-            im_flat.convert('RGB').crop(res_flat.placed_box).tobytes()
-            == im_blur.convert('RGB').crop(res_blur.placed_box).tobytes()
+            rev1.json()['item']['status']
+            == WorkbenchItemStatus.PENDING_HUMAN_REVIEW.value
         )
+
+        await authenticated_client.post(
+            f'{base}/human-review',
+            json={
+                'decision': 'reject',
+                'candidate_ids': [initial[2]['candidate_id']],
+                'note': 'redo slot 2',
+            },
+        )
+        for bad_payload in (
+            {'slot_indices': [2], 'generation_method': 'extend'},
+            {'slot_indices': [2], 'ai_modes': {'2': 'outpaint'}},
+        ):
+            bad = await authenticated_client.post(
+                f'{base}/retry', json=bad_payload
+            )
+            assert bad.status_code == 422
+
+        fetcher.called_urls.clear()
+        manual_ret = await authenticated_client.post(
+            f'{base}/retry',
+            json={'slot_indices': [2], 'ai_model': 'gptfree-pool/gpt-image-2.6-flare'},
+        )
+        assert manual_ret.status_code == 200
+        assert fetcher.called_urls == [urls[1]]
+        after_manual = {
+            c['slot_index']: c for c in manual_ret.json()['candidates']
+        }
+        assert after_manual[1]['candidate_id'] == initial[1]['candidate_id']
+        assert after_manual[2]['candidate_id'] != initial[2]['candidate_id']
+        assert after_manual[2]['generation_method'] == 'ai'
+        assert after_manual[2]['model'] == 'gptfree-pool/gpt-image-2.6-flare'
+        assert (
+            Path(after_manual[2]['image_path']).name
+            == f'1_{ITEM_1}_2_ai.jpg'
+        )
+        assert after_manual[2]['image_path'] != initial[2]['image_path']
+        assert _path_is_file(initial[2]['image_path'])
+        assert _path_is_file(after_manual[2]['image_path'])
+        manual_note = json.loads(after_manual[2]['generation_note'])
+        assert manual_note['generation_method'] == 'ai'
+        assert manual_note['ai_mode'] == 'full_image'
+
+        # Reject slot 2 in AI review with auto_retry=False, then test /retry automatic=True.
+        rev2 = await authenticated_client.post(
+            f'{base}/ai-review', json={'auto_retry': False}
+        )
+        assert rev2.status_code == 200
+        assert (
+            rev2.json()['item']['status']
+            == WorkbenchItemStatus.AI_REJECTED.value
+        )
+
+        auto_ret = await authenticated_client.post(
+            f'{base}/retry', json={'slot_indices': [2], 'automatic': True}
+        )
+        assert auto_ret.status_code == 200
+        assert auto_ret.json()['auto_retry_count'] == 1
+        after_auto = {
+            c['slot_index']: c for c in auto_ret.json()['candidates']
+        }
+        assert after_auto[2]['retry_count'] == 1
+        assert after_auto[2]['generation_method'] == 'ai'
+        assert after_auto[2]['model'] == 'gptfree-pool/gpt-image-2.6-flare'
+        auto_note = json.loads(after_auto[2]['generation_note'])
+        assert auto_note['generation_method'] == 'ai'
+        assert auto_note['ai_mode'] == 'full_image'
+        assert auto_note['prompt_style'] == 'auto'
 
 
 async def test_generate_only_fills_empty_qianniu_slots_and_preserves_i_to_i(
@@ -160,6 +302,7 @@ async def test_generate_only_fills_empty_qianniu_slots_and_preserves_i_to_i(
     with dep_overrides(
         get_scan_driver=lambda: scan_driver,
         get_source_fetcher=lambda: fetcher,
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         scan_resp = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/scan', json={}
@@ -185,9 +328,15 @@ async def test_generate_only_fills_empty_qianniu_slots_and_preserves_i_to_i(
     for cand in body['candidates']:
         slot = cand['slot_index']
         assert cand['reference_images'] == [urls[slot - 1]]
-        assert Path(cand['image_path']).name == f'1_{ITEM_1}_{slot}.jpg'
+        assert Path(cand['image_path']).name == f'1_{ITEM_1}_{slot}_ai.jpg'
+        assert cand['generation_method'] == 'ai'
+        note = json.loads(cand['generation_note'])
+        assert note['generation_method'] == 'ai'
+        assert note['ai_mode'] == 'full_image'
+        assert note['prompt_style'] == 'auto'
         with Image.open(cand['image_path']) as im:
-            rgb = im.convert('RGB').getpixel((720, 960))
+            assert im.size == (1086, 1448)
+            rgb = im.convert('RGB').getpixel((543, 724))
             expected = colors[slot - 1]
             assert all(abs(rgb[k] - expected[k]) <= 6 for k in range(3))
 
@@ -205,6 +354,7 @@ async def test_fewer_sources_than_5_never_pads_missing_slots(
     with dep_overrides(
         get_scan_driver=lambda: scan_driver,
         get_source_fetcher=lambda: fetcher,
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/scan', json={}
@@ -216,6 +366,10 @@ async def test_fewer_sources_than_5_never_pads_missing_slots(
     body = gen_resp.json()
     assert fetcher.called_urls == urls[1:]
     assert [c['slot_index'] for c in body['candidates']] == [2, 3]
+    assert [Path(c['image_path']).name for c in body['candidates']] == [
+        f'1_{ITEM_2}_2_ai.jpg',
+        f'1_{ITEM_2}_3_ai.jpg',
+    ]
     assert [s['state'] for s in body['slot_states']] == [
         'filled_on_qianniu',
         'candidate',
@@ -266,6 +420,7 @@ async def test_ledger_resume_after_partial_3_slots_and_rescan_preserves_first_3(
         get_scan_driver=lambda: scan_driver,
         get_source_fetcher=lambda: partial_fetcher,
         get_vision_reviewer=lambda: reviewer,
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/scan', json={}
@@ -275,6 +430,9 @@ async def test_ledger_resume_after_partial_3_slots_and_rescan_preserves_first_3(
         )
         assert g1.status_code == 200
         assert [c['slot_index'] for c in g1.json()['candidates']] == [1, 2, 3]
+        assert [
+            Path(c['image_path']).name for c in g1.json()['candidates']
+        ] == [f'1_{ITEM_1}_{s}_ai.jpg' for s in (1, 2, 3)]
         first3_ids = {
             c['slot_index']: c['candidate_id'] for c in g1.json()['candidates']
         }
@@ -317,6 +475,7 @@ async def test_ledger_resume_after_partial_3_slots_and_rescan_preserves_first_3(
     with dep_overrides(
         get_source_fetcher=lambda: full_fetcher,
         get_vision_reviewer=lambda: reviewer,
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         g2 = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_1}/generate'
@@ -354,11 +513,11 @@ async def test_ledger_resume_after_partial_3_slots_and_rescan_preserves_first_3(
         ]
 
 
-async def test_auto_retry_switches_method_and_only_redoes_rejected_slot(
+async def test_auto_retry_keeps_pure_ai_and_only_redoes_rejected_slot(
     authenticated_client, async_db_session: AsyncSession, ws_dir
 ):
-    """Auto-retry switches flat_gradient -> blurred_cover and never touches passing slots."""
-    store = await mk_store(async_db_session, name='acme-switch')
+    """Auto-retry keeps pure-AI full_image mode and never touches passing slots."""
+    store = await mk_store(async_db_session, name='acme-pure-ai-retry')
     urls = [f'{CDN_BASE}/sw_{i}.png' for i in range(1, 4)]
     await mk_item(
         async_db_session,
@@ -376,7 +535,7 @@ async def test_auto_retry_switches_method_and_only_redoes_rejected_slot(
         checks=(VisionCheckItem(key='subject_intact', passed=True),),
     )
     reject_out = VisionReviewOutcome(
-        verdict=AV.REJECT, reasons=('visible border seam',)
+        verdict=AV.REJECT, reasons=('visible distortion',)
     )
     # Round 1: slot 1 PASS, slot 2 REJECT, slot 3 PASS -> retries ONLY slot 2
     # Round 2: slot 2 PASS -> item moves to pending_human_review
@@ -385,13 +544,22 @@ async def test_auto_retry_switches_method_and_only_redoes_rejected_slot(
     with dep_overrides(
         get_source_fetcher=lambda: fetcher,
         get_vision_reviewer=lambda: reviewer,
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         gen = await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_3}/generate'
         )
         assert gen.status_code == 200
         initial_by_slot = {c['slot_index']: c for c in gen.json()['candidates']}
-        assert 'extend:flat_gradient' in initial_by_slot[2]['generation_note']
+        for slot in (1, 2, 3):
+            assert (
+                Path(initial_by_slot[slot]['image_path']).name
+                == f'1_{ITEM_3}_{slot}_ai.jpg'
+            )
+            init_note = json.loads(initial_by_slot[slot]['generation_note'])
+            assert init_note['generation_method'] == 'ai'
+            assert init_note['ai_mode'] == 'full_image'
+            assert init_note['prompt_style'] == 'auto'
         fetcher.called_urls.clear()
 
         r1 = await authenticated_client.post(
@@ -411,8 +579,15 @@ async def test_auto_retry_switches_method_and_only_redoes_rejected_slot(
         assert after_r1[1]['candidate_id'] == initial_by_slot[1]['candidate_id']
         assert after_r1[3]['candidate_id'] == initial_by_slot[3]['candidate_id']
         assert after_r1[2]['candidate_id'] != initial_by_slot[2]['candidate_id']
-        assert 'extend:blurred_cover' in after_r1[2]['generation_note']
-        assert 'switched from flat_gradient' in after_r1[2]['generation_note']
+        assert after_r1[2]['generation_method'] == 'ai'
+        assert (
+            Path(after_r1[2]['image_path']).name == f'1_{ITEM_3}_2_ai.jpg'
+        )
+        assert after_r1[2]['image_path'] != initial_by_slot[2]['image_path']
+        retry_note = json.loads(after_r1[2]['generation_note'])
+        assert retry_note['generation_method'] == 'ai'
+        assert retry_note['ai_mode'] == 'full_image'
+        assert retry_note['prompt_style'] == 'auto'
         assert after_r1[2]['retry_count'] == 1
 
         # Round 2 reviews ONLY slot 2 (reviewer called 1 more time -> total 4).
@@ -476,6 +651,7 @@ async def test_per_slot_ai_review_persists_each_slot_before_next_slot(
     with dep_overrides(
         get_source_fetcher=lambda: fetcher,
         get_vision_reviewer=lambda: _CheckingReviewer(),
+        get_candidate_generator=_make_ai_candidate_generator,
     ):
         await authenticated_client.post(
             f'/api/stores/{store.id}/main-3-4/items/{ITEM_2}/generate'

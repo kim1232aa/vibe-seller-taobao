@@ -4,6 +4,7 @@ launchctl is never called: a fake runner keeps the "loaded" state, and
 every path points at tmp dirs, so these run on any OS.
 """
 
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -63,6 +64,7 @@ def test_label_is_per_port():
     assert mac_label(8080) == 'com.vibe-seller.start.8080'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='macOS paths and os.getuid')
 def test_plist_runs_start_at_login_and_outlives_the_job(tmp_path):
     plist = build_plist(CLI, 7777, tmp_path)
     assert plist['Label'] == 'com.vibe-seller.start'
@@ -249,6 +251,7 @@ def test_other_platforms_are_refused(monkeypatch, capsys, platform):
     assert login_autostart.DOCS_URL in capsys.readouterr().err
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='macOS paths and os.getuid')
 def test_mac_cli_off_when_nothing_installed(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, 'platform', 'darwin')
     monkeypatch.setattr(login_autostart.Path, 'home', lambda: tmp_path)

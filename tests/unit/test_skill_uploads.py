@@ -454,7 +454,15 @@ class TestInstallThroughSaveSkill:
         skill_dir = tmp_path / 'ws' / '.claude' / 'skills' / 'upload-skill'
         assert (skill_dir / 'SKILL.md').read_bytes() == SKILL_MD.encode()
         assert (skill_dir / 'assets' / 'template.png').read_bytes() == PNG
-        assert os.stat(skill_dir / 'scripts' / 'run.py').st_mode & 0o111
+        run_py = skill_dir / 'scripts' / 'run.py'
+        if os.name == 'posix':
+            # POSIX: the executable bit must actually be set.
+            assert os.stat(run_py).st_mode & 0o111
+        # Windows (nt) has no POSIX exec bit: os.chmod only toggles the
+        # read-only flag, so st_mode & 0o111 is always false even after
+        # chmod(0o755). Executability there is by extension; assert the
+        # file was written instead of a bit the filesystem cannot store.
+        assert run_py.is_file()
 
     async def test_overwrite_gate_applies(self, tmp_path):
         manager = _workspace(tmp_path)
