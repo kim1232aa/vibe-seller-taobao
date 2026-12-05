@@ -75,6 +75,13 @@ def pytest_collection_modifyitems(items):
     Path(os.environ['R8_COLLECTED']).write_text(
         '\\n'.join(item.nodeid for item in items), encoding='utf-8'
     )
+
+
+def pytest_collectstart(collector):
+    seen = os.environ.get('R8_DIRS')
+    if seen and isinstance(collector, pytest.Directory):
+        with open(seen, 'a', encoding='utf-8') as handle:
+            handle.write(str(collector.path) + chr(10))
 '''
 
 _TEST_FILE = '''"""Synthetic suite: sleeps of measured lengths, no server, no LLM."""
@@ -133,7 +140,8 @@ def _pytest(
     cwd is the repo so the suite's conftest can ``import
     tests.e2e.conftest`` (``python -m pytest`` puts cwd first on
     sys.path); the suite itself stays OUTSIDE the repo, so no repo
-    conftest, ini or collection touches it.
+    conftest, ini or collection touches it.  ``--confcutdir`` keeps
+    collection from walking the directories above the suite.
     """
     return subprocess.run(
         [
@@ -145,6 +153,7 @@ def _pytest(
             'no:cacheprovider',
             '-p',
             'r8_order_plugin',
+            f'--confcutdir={root}',
             *args,
             str(root),
         ],
@@ -236,6 +245,31 @@ def _run_ordered(root: Path, env: dict[str, str]) -> None:
         env,
     )
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]
+
+
+def test_the_child_run_walks_no_directory_above_the_suite(tmp_path):
+    """The suite lives under the system temp dir, which others write to.
+
+    Collecting an ancestor lists and stats every entry in it, so an
+    unrelated process removing one mid-walk fails the child run with
+    ``FileNotFoundError``.
+    """
+    root = _suite(tmp_path).resolve()
+    env = _env(tmp_path, None, root)
+    env['R8_DIRS'] = str(tmp_path / 'dirs.txt')
+    assert _pytest(root, ['--collect-only', '-q'], env).returncode == 0
+
+    walked = {
+        Path(line).resolve()
+        for line in (tmp_path / 'dirs.txt')
+        .read_text(encoding='utf-8')
+        .splitlines()
+        if line
+    }
+    assert root in walked, walked
+    assert not [p for p in walked if p != root and root not in p.parents], (
+        walked
+    )
 
 
 def test_measured_durations_order_the_collection_longest_first(tmp_path):

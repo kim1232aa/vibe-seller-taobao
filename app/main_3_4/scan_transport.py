@@ -353,8 +353,10 @@ async def upsert_scan_entries(
             touched.append(existing)
 
     await db.commit()
-    for row in touched:
-        await db.refresh(row)
+    if touched:
+        ids = [row.id for row in touched]
+        reload = select(Main34Item).where(Main34Item.id.in_(ids))
+        await db.execute(reload.execution_options(populate_existing=True))
     return touched
 
 

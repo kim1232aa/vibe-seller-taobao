@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main_3_4 import repository as repo
@@ -113,6 +114,31 @@ class TestUpsertStaleOccupancy:
         )
         assert rows[0].slot_occupancy is not None
         assert rows[0].status == WorkbenchItemStatus.MISSING_3_4.value
+
+
+class TestUpsertQueryCount:
+    async def test_a_page_costs_two_reads_however_many_rows(
+        self, async_db_session: AsyncSession
+    ):
+        db = async_db_session
+        reads: list[str] = []
+
+        def _record(_conn, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith('SELECT'):
+                reads.append(statement)
+
+        engine = db.get_bind()
+        entries = [ScanItemInput(item_id=f'w{i}') for i in range(20)]
+        event.listen(engine, 'before_cursor_execute', _record)
+        try:
+            rows = await upsert_scan_entries(db, 's1', entries, _NOW)
+        finally:
+            event.remove(engine, 'before_cursor_execute', _record)
+
+        assert len(rows) == 20
+        assert all(row.id and row.status for row in rows)
+        # One lookup of the page's existing rows, one reload after commit.
+        assert len(reads) == 2, len(reads)
 
 
 class TestWritebackPlanFileCheck:
